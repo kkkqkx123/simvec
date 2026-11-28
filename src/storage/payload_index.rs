@@ -180,6 +180,9 @@ pub(crate) struct PersistedIndexes {
     pub generation: u64,
     pub lsn: u64,
     pub capacity: usize,
+    /// Packed live-slot mask; ANDed into planned pre-masks after restore.
+    #[serde(default)]
+    pub live_mask: Vec<u64>,
     pub fields: Vec<PersistedField>,
 }
 
@@ -228,6 +231,34 @@ fn unpack_bits(words: &[u64], capacity: usize) -> BitVec {
     bits
 }
 
+/// Estimated number of points a filter will admit.
+///
+/// `min`/`max` follow Qdrant's cardinality contract: the true count is always
+/// inside `[min, max]`. When an exact pre-filter mask exists the two coincide;
+/// without a mask the estimate falls back to `[0, capacity]`. Planning only
+/// reads `max` (a candidate upper bound), so the estimate can never exclude a
+/// matching point from consideration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Cardinality {
+    pub min: usize,
+    pub max: usize,
+}
+
+impl Cardinality {
+    /// Exact estimate (both bounds equal).
+    pub(crate) fn exact(n: usize) -> Self {
+        Self { min: n, max: n }
+    }
+
+    /// No information: anywhere from zero to `capacity`.
+    pub(crate) fn unknown(capacity: usize) -> Self {
+        Self {
+            min: 0,
+            max: capacity,
+        }
+    }
+}
+
 /// One filter condition that stays a post-filter after planning.
 ///
 /// The search path reassembles a reduced [`VectorFilter`] from these plus
@@ -241,6 +272,17 @@ pub(crate) struct FilterPlan {
     /// Accelerated conditions, formatted `<field>(<kind>)` for explain /
     /// metrics.
     pub indexes_used: Vec<String>,
+    /// Estimated candidate cardinality. `min == max` when a pre-filter mask
+    /// made the estimate exact.
+    pub cardinality: Cardinality,
+}
+
+impl FilterPlan {
+    /// Candidate upper bound used by the sparse planner to decide between a
+    /// filtered full scan and posting accumulation.
+    pub(crate) fn cardinality_max(&self) -> usize {
+        self.cardinality.max
+    }
 }
 
 /// Manager for every payload index declared on one collection.
@@ -248,6 +290,10 @@ pub(crate) struct FilterPlan {
 pub(crate) struct PayloadIndexManager {
     indexes: BTreeMap<String, ManagedIndex>,
     capacity: usize,
+    /// Explicit live-slot mask. Set on `register_slot` for a live point,
+    /// cleared on unregister/tombstone. ANDed into planned pre-masks so a
+    /// deleted slot can never be a candidate. Persisted with the index content.
+    live_mask: BitVec,
 }
 
 impl PayloadIndexManager {
@@ -303,6 +349,9 @@ impl PayloadIndexManager {
     /// lengths move).
     pub(crate) fn resize(&mut self, capacity: usize) {
         self.capacity = self.capacity.max(capacity);
+        if self.live_mask.len() < capacity {
+            self.live_mask.resize(capacity, false);
+        }
         for m in self.indexes.values_mut() {
             m.index.resize(capacity);
             m.shape.resize(capacity);
@@ -310,7 +359,24 @@ impl PayloadIndexManager {
     }
 
     /// Re-register a slot across all indexes based on its current payload.
+    ///
+    /// The slot address space can grow after an index is declared (new points
+    /// are appended past the capacity captured at declaration time). Grow the
+    /// bitmaps on demand so a late slot never indexes out of bounds. This is a
+    /// no-op on dense stores, which resize explicitly on segment growth, and
+    /// keeps named/kind stores — which append slots without a size pass —
+    /// correct without requiring every caller to pre-size the index.
     pub(crate) fn register_slot(&mut self, slot: u32, payload: Option<&Payload>) {
+        let needed = (slot as usize).saturating_add(1);
+        if needed > self.capacity {
+            self.resize(needed);
+        }
+        // register_slot is called only for a live point (payload may still be
+        // None when the point has no payload map), so it is the liveness
+        // signal for the explicit mask.
+        if (slot as usize) < self.live_mask.len() {
+            self.live_mask.set(slot as usize, true);
+        }
         for (field, m) in self.indexes.iter_mut() {
             let value = payload.and_then(|p| p.get(field));
             m.index.register_slot(slot, value);
@@ -320,6 +386,9 @@ impl PayloadIndexManager {
 
     /// Remove every registration of a slot across all indexes.
     pub(crate) fn unregister_slot(&mut self, slot: u32) {
+        if (slot as usize) < self.live_mask.len() {
+            self.live_mask.set(slot as usize, false);
+        }
         for m in self.indexes.values_mut() {
             m.index.register_slot(slot, None);
             m.shape.register_slot(slot, None);
@@ -338,6 +407,8 @@ impl PayloadIndexManager {
             m.index.resize(capacity);
             m.shape.resize(capacity);
         }
+        self.capacity = self.capacity.max(capacity);
+        self.live_mask = bitvec![0; capacity.max(1)];
         for slot in slots {
             let p = payload(slot);
             self.register_slot(slot, p.as_ref());
@@ -443,6 +514,7 @@ impl PayloadIndexManager {
             pre_mask: None,
             remaining_must: Vec::new(),
             indexes_used: Vec::new(),
+            cardinality: Cardinality::unknown(capacity),
         };
         let mut acc: Option<BitVec> = None;
         if let Some(must) = filter.must.as_ref() {
@@ -502,6 +574,20 @@ impl PayloadIndexManager {
                 });
             }
         }
+        // Intersect with the explicit live mask so tombstoned slots are never
+        // candidates. The mask is sized to capacity; grow it defensively.
+        if let Some(mask) = acc.as_mut() {
+            if mask.len() < self.live_mask.len() {
+                mask.resize(self.live_mask.len(), false);
+            }
+            if self.live_mask.len() >= mask.len() {
+                *mask &= &self.live_mask[..mask.len()];
+            }
+        }
+        plan.cardinality = match acc.as_ref() {
+            Some(mask) => Cardinality::exact(mask.count_ones()),
+            None => Cardinality::unknown(capacity),
+        };
         plan.pre_mask = acc;
         plan
     }
@@ -513,6 +599,7 @@ impl PayloadIndexManager {
             generation,
             lsn,
             capacity: self.capacity,
+            live_mask: pack_bits(&self.live_mask),
             fields: self
                 .indexes
                 .iter()
@@ -570,6 +657,13 @@ impl PayloadIndexManager {
         }
         self.indexes = restored;
         self.capacity = self.capacity.max(persisted.capacity);
+        if persisted.live_mask.is_empty() {
+            // No mask was persisted: treat every slot as potentially live so
+            // the restored index does not silently drop candidates.
+            self.live_mask = BitVec::repeat(true, self.capacity.max(1));
+        } else {
+            self.live_mask = unpack_bits(&persisted.live_mask, self.capacity);
+        }
         true
     }
 
@@ -627,6 +721,22 @@ mod tests {
             m.register_slot(slot, Some(&payload));
         }
         m
+    }
+
+    #[test]
+    fn cardinality_is_exact_with_mask_and_unknown_without() {
+        let m = manager();
+        // Indexed "tag=red" matches two of four slots -> exact [2, 2].
+        let filter = VectorFilter::new().must(FilterCondition::match_value("tag", "red"));
+        let plan = m.plan_filter(&filter, 4);
+        assert_eq!(plan.cardinality, Cardinality::exact(2));
+        assert_eq!(plan.cardinality_max(), 2);
+
+        // An unindexed field cannot be accelerated -> unknown [0, 4].
+        let filter = VectorFilter::new().must(FilterCondition::match_value("nope", "x"));
+        let plan = m.plan_filter(&filter, 4);
+        assert_eq!(plan.cardinality, Cardinality::unknown(4));
+        assert_eq!(plan.cardinality_max(), 4);
     }
 
     #[test]

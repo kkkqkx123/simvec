@@ -9,7 +9,8 @@ use crate::types::{
 };
 
 use super::{
-    prefer_posting_scan, score_view_with_norm, sparse_candidate_scores, truncate_topk, KindStore,
+    prefer_posting_scan, score_view_with_norm, sparse_candidate_scores_pruned, truncate_topk,
+    KindStore,
 };
 
 impl KindStore {
@@ -143,15 +144,44 @@ impl KindStore {
             ));
         }
         reject_exact_query_controls(query)?;
-        let owned = data.clone().normalized();
+        let mut owned = data.clone().normalized();
         self.validate_data(&owned)?;
 
         let inner = self.inner.lock();
+        // Apply the sparse query-weight modifier once, up front, so both the
+        // posting-accumulation and full-scan paths score with identical
+        // weights. Only the query side changes; norms/postings stay raw.
+        if let VectorData::Sparse { indices, values } = &mut owned {
+            let adjusted = crate::kind_store::apply_idf_weights(
+                self.modifier,
+                indices.as_slice(),
+                values.as_slice(),
+                &self.postings.load(),
+                inner.live_count,
+            );
+            *values = adjusted;
+        }
         let limit = query.effective_limit();
         let offset = query.offset.unwrap_or(0);
         if limit == 0 {
             return Ok(Vec::new());
         }
+        // Derived field indexes may narrow the candidate set via a pre-filter
+        // mask. The mask is only an upper bound: the full filter still runs on
+        // every surviving candidate.
+        let filter_plan = query.filter.as_ref().and_then(|filter| {
+            if inner.payload_indexes.is_empty() {
+                None
+            } else {
+                Some(
+                    inner
+                        .payload_indexes
+                        .plan_filter(filter, inner.points.len()),
+                )
+            }
+        });
+        let filter_cardinality_max = filter_plan.as_ref().map(|plan| plan.cardinality_max());
+        let pre_mask = filter_plan.and_then(|plan| plan.pre_mask);
         // Filter verdicts are computed lazily and cached per slot: only slots
         // that a posting actually reaches (or that a full scan visits) are
         // tested, never the whole slot table up front.
@@ -159,6 +189,14 @@ impl KindStore {
         let mut accept = |slot: u32| -> Result<bool> {
             if let Some(verdict) = verdicts.get(&slot) {
                 return Ok(*verdict);
+            }
+            // A slot excluded by the index mask cannot satisfy the filter;
+            // skip the JSON parse entirely.
+            if let Some(mask) = &pre_mask {
+                if slot as usize >= mask.len() || !mask[slot as usize] {
+                    verdicts.insert(slot, false);
+                    return Ok(false);
+                }
             }
             let verdict = match (&query.filter, inner.points[slot as usize].as_ref()) {
                 (Some(filter), Some(point)) => {
@@ -179,17 +217,24 @@ impl KindStore {
         let mut candidates: Vec<(u32, f32)> = Vec::new();
         let mut full_scan = false;
         if let VectorData::Sparse { indices, values } = &owned {
-            full_scan = !prefer_posting_scan(&self.postings.load(), indices, inner.live_count);
-            if !full_scan {
-                candidates = sparse_candidate_scores(
-                    &self.postings.load(),
-                    &inner.norms,
-                    indices,
-                    values,
-                    self.distance,
-                    Some(&mut accept),
-                )?;
-            }
+            full_scan = !prefer_posting_scan(
+                &self.postings.load(),
+                indices,
+                inner.live_count,
+                filter_cardinality_max,
+            );
+                if !full_scan {
+                    let top_k = offset.saturating_add(limit);
+                    candidates = sparse_candidate_scores_pruned(
+                        &self.postings.load(),
+                        &inner.norms,
+                        indices,
+                        values,
+                        self.distance,
+                        top_k,
+                        Some(&mut accept),
+                    )?;
+                }
         }
         if full_scan || !matches!(owned, VectorData::Sparse { .. }) {
             candidates = (0..inner.points.len() as u32)

@@ -172,12 +172,14 @@ impl NamedStore {
                 WalRecord::Delete { point_id } => {
                     if let Some(slot) = inner.reverse.get_str(&point_id) {
                         inner.tombstone_slot(slot);
+                        self.unregister_slot_index(inner, slot);
                     }
                 }
                 WalRecord::DeleteBatch { point_ids } => {
                     for point_id in point_ids {
                         if let Some(slot) = inner.reverse.get_str(&point_id) {
                             inner.tombstone_slot(slot);
+                            self.unregister_slot_index(inner, slot);
                         }
                     }
                 }
@@ -192,6 +194,7 @@ impl NamedStore {
                             .transpose()?;
                         point.replace_payload(payload);
                     }
+                    self.sync_slot_index(inner, slot);
                 }
                 WalRecord::DeletePayloadKeys { point_id, keys } => {
                     let Some(slot) = inner.reverse.get_str(&point_id) else {
@@ -205,6 +208,7 @@ impl NamedStore {
                         }
                         point.touch_payload();
                     }
+                    self.sync_slot_index(inner, slot);
                 }
                 WalRecord::SetPayloadField {
                     point_id,
@@ -220,6 +224,7 @@ impl NamedStore {
                         payload.insert(key, value);
                         point.touch_payload();
                     }
+                    self.sync_slot_index(inner, slot);
                 }
                 WalRecord::Upsert { .. } | WalRecord::Compact | WalRecord::Quantize => {
                     return Err(VectorSearchError::Internal(
@@ -401,4 +406,75 @@ pub fn named_upsert_record(point: &VectorPoint) -> Result<WalRecord> {
             .map(serde_json::to_string)
             .transpose()?,
     })
+}
+
+impl NamedStore {
+    /// Create a payload field index, populated synchronously from live points.
+    pub fn create_payload_index(
+        &self,
+        field: &str,
+        schema: crate::types::PayloadSchemaType,
+    ) -> Result<()> {
+        if field == "_id" {
+            return Err(VectorSearchError::InvalidConfig(
+                "payload index on reserved field '_id' is not allowed".to_string(),
+            ));
+        }
+        let mut inner = self.inner.lock();
+        let capacity = inner.points.len();
+        inner
+            .payload_indexes
+            .declare(field, schema, capacity)?;
+        let slots: Vec<u32> = (0..inner.points.len() as u32)
+            .filter(|slot| inner.points[*slot as usize].is_some())
+            .collect();
+        for slot in slots {
+            let payload = inner.points[slot as usize]
+                .as_ref()
+                .and_then(|p| p.payload.clone());
+            inner.payload_indexes.register_slot(slot, payload.as_ref());
+        }
+        inner.payload_indexes.save_defs(&self.dir)?;
+        Ok(())
+    }
+
+    /// Drop a payload field index.
+    pub fn delete_payload_index(&self, field: &str) -> Result<bool> {
+        let mut inner = self.inner.lock();
+        if !inner.payload_indexes.delete(field) {
+            return Ok(false);
+        }
+        inner.payload_indexes.save_defs(&self.dir)?;
+        Ok(true)
+    }
+
+    /// All declared field indexes.
+    pub fn list_payload_indexes(&self) -> Vec<(String, crate::types::PayloadSchemaType)> {
+        self.inner
+            .lock()
+            .payload_indexes
+            .defs()
+            .into_iter()
+            .map(|d| (d.field, d.schema))
+            .collect()
+    }
+
+    pub(super) fn sync_slot_index(&self, inner: &mut Inner, slot: u32) {
+        if inner.payload_indexes.is_empty() {
+            return;
+        }
+        let payload = inner
+            .points
+            .get(slot as usize)
+            .and_then(|p| p.as_ref())
+            .and_then(|p| p.payload.clone());
+        inner.payload_indexes.register_slot(slot, payload.as_ref());
+    }
+
+    pub(super) fn unregister_slot_index(&self, inner: &mut Inner, slot: u32) {
+        if inner.payload_indexes.is_empty() {
+            return;
+        }
+        inner.payload_indexes.unregister_slot(slot);
+    }
 }

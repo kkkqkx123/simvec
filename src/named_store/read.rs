@@ -192,21 +192,56 @@ impl NamedStore {
         let max_vectors = space
             .multi_config
             .map_or(1, |multi| multi.max_vectors_per_point);
-        let owned = data.clone().normalized();
+        let mut owned = data.clone().normalized();
         owned.validate(space.vector_size, max_vectors)?;
 
         let inner = self.inner.lock();
+        // Apply the sparse query-weight modifier once, up front, so the
+        // posting and full-scan paths score with identical weights.
+        if let VectorData::Sparse { indices, values } = &mut owned {
+            if let Some(postings) = self.postings_of(target) {
+                let adjusted = crate::kind_store::apply_idf_weights(
+                    space.modifier,
+                    indices.as_slice(),
+                    values.as_slice(),
+                    &postings,
+                    inner.live_count,
+                );
+                *values = adjusted;
+            }
+        }
         let limit = query.effective_limit();
         let offset = query.offset.unwrap_or(0);
         if limit == 0 {
             return Ok(Vec::new());
         }
+        // Derived field indexes may narrow candidates via a pre-filter mask;
+        // the full filter still runs on every surviving candidate.
+        let filter_plan = query.filter.as_ref().and_then(|filter| {
+            if inner.payload_indexes.is_empty() {
+                None
+            } else {
+                Some(
+                    inner
+                        .payload_indexes
+                        .plan_filter(filter, inner.points.len()),
+                )
+            }
+        });
+        let filter_cardinality_max = filter_plan.as_ref().map(|plan| plan.cardinality_max());
+        let pre_mask = filter_plan.and_then(|plan| plan.pre_mask);
         // Filter verdicts are computed lazily and cached per slot; only slots
         // a posting reaches (or a full scan visits) are ever tested.
         let mut verdicts: HashMap<u32, bool> = HashMap::new();
         let mut accept = |slot: u32| -> Result<bool> {
             if let Some(verdict) = verdicts.get(&slot) {
                 return Ok(*verdict);
+            }
+            if let Some(mask) = &pre_mask {
+                if slot as usize >= mask.len() || !mask[slot as usize] {
+                    verdicts.insert(slot, false);
+                    return Ok(false);
+                }
             }
             let verdict = match (&query.filter, inner.points[slot as usize].as_ref()) {
                 (Some(filter), Some(point)) => {
@@ -231,14 +266,17 @@ impl NamedStore {
                     &space_index,
                     indices,
                     inner.live_count,
+                    filter_cardinality_max,
                 );
                 if !full_scan {
+                    let top_k = offset.saturating_add(limit);
                     candidates = sparse_scores(
                         &space_index,
                         norms,
                         indices,
                         values,
                         metric,
+                        top_k,
                         Some(&mut accept),
                     )?;
                 }

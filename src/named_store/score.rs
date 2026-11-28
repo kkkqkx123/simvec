@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::error::Result;
-use crate::kind_store::sparse_candidate_scores;
+use crate::kind_store::sparse_candidate_scores_pruned;
 use crate::storage::postings::Postings;
 use crate::types::DistanceMetric;
 
@@ -35,7 +35,10 @@ pub(crate) fn sparse_scores(
     indices: &[u32],
     values: &[f32],
     metric: DistanceMetric,
+    top_k: usize,
     accept: Option<&mut dyn FnMut(u32) -> Result<bool>>,
 ) -> Result<Vec<(u32, f32)>> {
-    sparse_candidate_scores(space_index, norms, indices, values, metric, accept)
+    sparse_candidate_scores_pruned(
+        space_index, norms, indices, values, metric, top_k, accept,
+    )
 }

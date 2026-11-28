@@ -34,6 +34,30 @@ impl VectorKind {
     }
 }
 
+/// Weight modifier applied to sparse query terms before accumulation.
+///
+/// `None` keeps raw query weights (historical behaviour). `Idf` multiplies
+/// each query weight by `ln((n - df + 0.5) / (df + 0.5) + 1)`, where `n` is
+/// the live point count and `df` the term's document frequency. This mirrors
+/// Qdrant's `Modifier::Idf` and, like it, changes **only** the query side;
+/// stored posting weights and sparse norms stay untouched so cosine scoring
+/// remains consistent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SparseModifier {
+    #[default]
+    None,
+    Idf,
+}
+
+impl SparseModifier {
+    pub fn as_name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Idf => "idf",
+        }
+    }
+}
+
 /// Parameters of a multi-vector space. MaxSim is the only comparison rule,
 /// so there is no comparator knob to configure; reserved capacity is a
 /// resource guard rather than a scoring choice.
@@ -82,6 +106,15 @@ pub enum VectorSpaceConfig {
     },
     Sparse {
         distance: DistanceMetric,
+        /// Query-term weighting. Defaults to raw weights for backward
+        /// compatibility with configurations written before this field.
+        #[serde(default)]
+        modifier: SparseModifier,
+        /// Element encoding of posting weights. F32 is the historical
+        /// format; F16 is accepted as a storage-size hint (postings remain
+        /// decoded to f32 on read). Reserved for the compact posting format.
+        #[serde(default)]
+        datatype: VectorDataType,
     },
 }
 
@@ -121,7 +154,24 @@ impl VectorSpaceConfig {
     }
 
     pub fn sparse(distance: DistanceMetric) -> Self {
-        Self::Sparse { distance }
+        Self::Sparse {
+            distance,
+            modifier: SparseModifier::None,
+            datatype: VectorDataType::F32,
+        }
+    }
+
+    /// Sparse space with an explicit weight modifier and datatype.
+    pub fn sparse_typed(
+        distance: DistanceMetric,
+        modifier: SparseModifier,
+        datatype: VectorDataType,
+    ) -> Self {
+        Self::Sparse {
+            distance,
+            modifier,
+            datatype,
+        }
     }
 
     /// Payload kind derived from the variant. A dense space with multi params
@@ -139,7 +189,23 @@ impl VectorSpaceConfig {
 
     pub fn distance(&self) -> DistanceMetric {
         match self {
-            Self::Dense { distance, .. } | Self::Sparse { distance } => *distance,
+            Self::Dense { distance, .. } | Self::Sparse { distance, .. } => *distance,
+        }
+    }
+
+    /// Sparse query-weight modifier; dense spaces have none.
+    pub fn modifier(&self) -> Option<SparseModifier> {
+        match self {
+            Self::Sparse { modifier, .. } => Some(*modifier),
+            Self::Dense { .. } => None,
+        }
+    }
+
+    /// Sparse posting-weight datatype; dense spaces report their own dtype.
+    pub fn sparse_datatype(&self) -> Option<VectorDataType> {
+        match self {
+            Self::Sparse { datatype, .. } => Some(*datatype),
+            Self::Dense { .. } => None,
         }
     }
 
@@ -290,5 +356,44 @@ impl CollectionConfig {
     /// The default space, when the collection has one.
     pub fn default_space(&self) -> Option<&VectorSpaceConfig> {
         self.vectors.get(DEFAULT_VECTOR_NAME)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_idf_and_f16_config_roundtrips() {
+        let cfg = VectorSpaceConfig::sparse_typed(
+            DistanceMetric::Dot,
+            SparseModifier::Idf,
+            VectorDataType::F16,
+        );
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("Idf"), "modifier must be serialized: {json}");
+
+        let back: VectorSpaceConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
+        assert_eq!(back.modifier(), Some(SparseModifier::Idf));
+        assert_eq!(back.sparse_datatype(), Some(VectorDataType::F16));
+    }
+
+    #[test]
+    fn legacy_sparse_config_without_new_fields_defaults() {
+        // Configurations written before modifier/datatype existed only carry
+        // `kind` and `distance`. Both new fields must default to historical
+        // behaviour: raw weights and f32 posting words.
+        let json = r#"{"kind":"Sparse","distance":"Dot"}"#;
+        let cfg: VectorSpaceConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg, VectorSpaceConfig::sparse(DistanceMetric::Dot));
+        assert_eq!(cfg.modifier(), Some(SparseModifier::None));
+        assert_eq!(cfg.sparse_datatype(), Some(VectorDataType::F32));
+    }
+
+    #[test]
+    fn sparse_modifier_as_name() {
+        assert_eq!(SparseModifier::None.as_name(), "none");
+        assert_eq!(SparseModifier::Idf.as_name(), "idf");
     }
 }

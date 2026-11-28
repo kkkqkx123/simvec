@@ -271,9 +271,8 @@ impl LocalVectorEngine {
     ) -> Result<()> {
         match self.require_handle(collection)? {
             SpaceHandle::Dense(store) => store.create_payload_index(field, schema),
-            _ => Err(VectorSearchError::InvalidConfig(
-                "exact-scan collections do not support payload field indexes".to_string(),
-            )),
+            SpaceHandle::Kind(store) => store.create_payload_index(field, schema),
+            SpaceHandle::Named(store) => store.create_payload_index(field, schema),
         }
     }
 
@@ -281,9 +280,8 @@ impl LocalVectorEngine {
     pub fn delete_payload_index(&self, collection: &str, field: &str) -> Result<bool> {
         match self.require_handle(collection)? {
             SpaceHandle::Dense(store) => store.delete_payload_index(field),
-            _ => Err(VectorSearchError::InvalidConfig(
-                "exact-scan collections do not support payload field indexes".to_string(),
-            )),
+            SpaceHandle::Kind(store) => store.delete_payload_index(field),
+            SpaceHandle::Named(store) => store.delete_payload_index(field),
         }
     }
 
@@ -294,7 +292,8 @@ impl LocalVectorEngine {
     ) -> Result<Vec<(String, PayloadSchemaType)>> {
         match self.require_handle(collection)? {
             SpaceHandle::Dense(store) => Ok(store.list_payload_indexes()),
-            _ => Ok(Vec::new()),
+            SpaceHandle::Kind(store) => Ok(store.list_payload_indexes()),
+            SpaceHandle::Named(store) => Ok(store.list_payload_indexes()),
         }
     }
 

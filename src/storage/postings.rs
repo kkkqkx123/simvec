@@ -1,48 +1,40 @@
-//! `postings/` — persisted sparse postings for exact-scan collections.
+//! `postings/` — persisted sparse postings for exact-scan collections (v2).
 //!
-//! The sparse inverted index used to be a `HashMap<term, Vec<(slot, weight)>>`
-//! rebuilt on every open by deserializing the whole snapshot and re-inserting
-//! every posting. This module keeps the same query semantics but moves the
-//! postings themselves into bucket files that are appended to and read back
-//! through a `mmap`, so restart neither rebuilds nor re-reads them and a
-//! checkpoint writes only what was appended since the previous one.
-//!
-//! Layout:
+//! The sparse inverted index keeps the same query semantics as the original
+//! in-memory map but persists each term's posting list in a compact envelope:
+//! slots are sorted and delta-bitpacked in blocks of [`BLOCK_SIZE`], weights
+//! are encoded with the space's declared datatype (F32 or F16), and every
+//! record carries a CRC32C trailer. The dictionary is published through a
+//! versioned, checksummed manifest bound to a checkpoint lsn.
 //!
 //! ```text
-//! postings/<bucket>.bin   records `[u32 term][u32 count][(u32 slot, f32 w) * count]`
-//!                         appended in non-decreasing term order
-//! postings/manifest.bin   `{lsn, bucket lengths, term -> chain list}` (snapshot envelope)
+//! record (one term, appended to a bucket file):
+//!   [u32 term][u32 count][u8 weight_tag][u8 reserved]
+//!   for each block of <= 128 sorted postings:
+//!     [u16 block_len][u8 slot_bits][packed deltas][weights: block_len * weight_size]
+//!   [u32 crc32c over all preceding bytes of the record]
+//! bucket files:  postings/<bucket:010>.bin  (records concatenated ascending by term)
+//! manifest.bin:  {version=2, lsn, buckets, terms, doc_freq} (snapshot envelope)
 //! ```
 //!
-//! A bucket covers `1 << BUCKET_SHIFT` consecutive terms, so a term names its
-//! bucket arithmetically and a bucket holds at most that many distinct terms —
-//! which is what makes the per-bucket chain rewrite below bounded work.
+//! All of this is **derived** data: no legacy reader exists. A manifest with
+//! an unknown version, a stale lsn or a bad CRC is discarded wholesale and the
+//! postings are rebuilt from the authoritative snapshot plus WAL. That is why
+//! a soft flush needs no manifest — it appends bytes and nothing else, and the
+//! next open truncates buckets back to the lengths the manifest recorded.
 //!
 //! Two kinds of state, and the split is the point:
 //!
-//! - **pending**: postings applied since the last flush, in memory. Bounded by
-//!   [`SOFT_FLUSH_BYTES`]; exceeding it flushes early, so a long write burst
-//!   cannot grow the heap without bound between checkpoints.
-//! - **chains**: for each term, the list of `(bucket, offset, count)` records
+//! - **pending**: postings applied since the last flush, in memory, bounded by
+//!   [`SOFT_FLUSH_BYTES`] so a write burst cannot grow the heap without bound.
+//! - **chains**: for each term, the list of `(offset, len, count)` records
 //!   written so far. Appending is O(1) per term; a term with more than
-//!   [`MAX_CHAINS`] records gets its bucket rewritten into one record, which
-//!   is amortized against the bytes appended to that bucket.
+//!   [`MAX_CHAINS`] records gets its bucket rewritten into one record, which is
+//!   amortized against the bytes appended to that bucket.
 //!
-//! Durability contract: the manifest is written **only by a checkpoint**, and
-//! carries the checkpoint's lsn. On open, a manifest whose lsn does not match
-//! the snapshot's is stale — the bucket files may hold postings for
-//! transactions the snapshot does not cover, which replay would add a second
-//! time — so the whole posting set is discarded and rebuilt from the snapshot
-//! plus the WAL. That is why a soft flush needs no manifest: it appends bytes
-//! and nothing else, and the next open truncates the buckets back to the
-//! lengths the manifest recorded.
-//!
-//! Deleted points leave their postings behind. That is deliberate: removing a
-//! single posting would rewrite the record that contains it. Readers filter at
-//! the point where the slot's liveness is already known (the scan skips
-//! tombstoned slots), and compaction — which renumbers slots anyway — rebuilds
-//! the index from scratch.
+//! Deleted points leave their postings behind. Readers filter at the point
+//! where the slot's liveness is already known, and compaction — which renumbers
+//! slots anyway — rebuilds the index from scratch and drops tombstoned slots.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -54,9 +46,15 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VectorSearchError};
+use crate::types::VectorDataType;
 
 /// Terms covered by one bucket file, as a power of two exponent.
 const BUCKET_SHIFT: u32 = 10;
+
+/// Deltas in one bitpacked block. The tail block is stored the same way but is
+/// usually smaller; there is no special remainder format — a block simply
+/// carries its own length and bit width.
+const BLOCK_SIZE: usize = 128;
 
 /// Pending postings size at which the write path flushes without waiting for
 /// a checkpoint.
@@ -69,26 +67,98 @@ const MAX_CHAINS: usize = 8;
 /// File name of the term dictionary.
 const MANIFEST_FILE: &str = "manifest.bin";
 
-/// One posting on disk. `#[repr(C)]` so the `mmap` slice can be reinterpreted
-/// as `&[Posting]` without copying.
-#[repr(C)]
+/// On-disk manifest format version. Anything else is discarded (derived data,
+/// no legacy read path).
+const FORMAT_VERSION: u32 = 2;
+
+/// Nominal in-memory size of one pending posting, used only for the soft-flush
+/// byte budget (the on-disk representation is compressed).
+const PENDING_POSTING_BYTES: usize = 8;
+
+/// Weight encoding stored in a record header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum WeightEncoding {
+    #[default]
+    F32,
+    F16,
+}
+
+impl WeightEncoding {
+    fn from_datatype(dtype: VectorDataType) -> Self {
+        match dtype {
+            VectorDataType::F16 => Self::F16,
+            _ => Self::F32,
+        }
+    }
+
+    fn from_tag(tag: u8) -> Result<Self> {
+        match tag {
+            0 => Ok(Self::F32),
+            1 => Ok(Self::F16),
+            other => Err(VectorSearchError::CorruptData(format!(
+                "unknown posting weight encoding {other}"
+            ))),
+        }
+    }
+
+    fn tag(self) -> u8 {
+        match self {
+            Self::F32 => 0,
+            Self::F16 => 1,
+        }
+    }
+
+    fn size(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::F16 => 2,
+        }
+    }
+
+    fn encode_weight(self, value: f32, out: &mut Vec<u8>) {
+        match self {
+            Self::F32 => out.extend_from_slice(&value.to_le_bytes()),
+            Self::F16 => out.extend_from_slice(
+                &crate::distance::dtype::f32_to_f16(value).to_le_bytes(),
+            ),
+        }
+    }
+
+    fn decode_weight(self, bytes: &[u8]) -> Result<f32> {
+        match self {
+            Self::F32 => {
+                let raw: [u8; 4] = bytes
+                    .try_into()
+                    .map_err(|_| VectorSearchError::CorruptData("short f32 weight".into()))?;
+                Ok(f32::from_le_bytes(raw))
+            }
+            Self::F16 => {
+                let raw: [u8; 2] = bytes
+                    .try_into()
+                    .map_err(|_| VectorSearchError::CorruptData("short f16 weight".into()))?;
+                Ok(crate::distance::dtype::f16_to_f32(u16::from_le_bytes(raw)))
+            }
+        }
+    }
+}
+
+/// One posting in the pending window. `#[repr(C)]` is retained for an efficient
+/// in-memory layout, but records on disk are compressed — never reinterpreted.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Posting {
     slot: u32,
     weight: f32,
 }
 
-/// Bytes of one posting.
-const POSTING_BYTES: usize = std::mem::size_of::<Posting>();
+/// Byte header of a record before its blocks.
+const RECORD_HEADER: usize = 4 + 4 + 1 + 1;
 
-/// `[u32 term][u32 count]` in front of every record.
-const POSTING_RECORD_HEADER: usize = 8;
-
-/// Address of one record's posting array inside its bucket file. `off` points
-/// at the first `Posting`, past the `[term][count]` header.
+/// One stored record: its offset inside the bucket, total byte length and the
+/// number of postings (used for df accounting).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Chain {
     off: u32,
+    len: u32,
     count: u32,
 }
 
@@ -110,8 +180,6 @@ impl Bucket {
                 .truncate(false)
                 .open(path)?
         } else {
-            // A bucket the manifest describes must already exist: recreating it
-            // empty would silently drop postings.
             OpenOptions::new().read(true).write(true).open(path)?
         };
         let actual = file.metadata()?.len();
@@ -138,23 +206,33 @@ impl Bucket {
 struct State {
     /// bucket -> term -> record list.
     dict: HashMap<u32, HashMap<u32, Vec<Chain>>>,
-    /// Number of distinct slots known for each term. Used for sparse planner
-    /// selectivity; it never decides which candidates are eligible.
+    /// Number of distinct slots known for each term (checkpoint value + pending).
     doc_freq: HashMap<u32, u32>,
     /// term -> postings applied since the last flush.
     pending: HashMap<u32, Vec<Posting>>,
     pending_bytes: usize,
-    /// Open bucket files, plus their durable length (what the manifest
-    /// records for truncation on open).
+    /// Open bucket files, plus their durable length.
     buckets: HashMap<u32, Bucket>,
     lens: HashMap<u32, u64>,
+    /// Encoding used for newly written records.
+    encoding: WeightEncoding,
 }
 
-/// Persisted dictionary: everything needed to answer a lookup without reading
-/// the bucket files.
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Manifest {
-    lsn: u64,
+/// Slots per physical segment. A segment owns an independent bucket set so a
+/// hot term's rewrites stay within one directory instead of rewriting a
+/// single, ever-growing per-space bucket. Compaction renumbers slots densely,
+/// which re-partitions segments and reclaims tombstoned document frequency.
+const SEGMENT_SLOTS: u32 = 65_536;
+
+/// Directory name of one segment: `postings/seg-<id>/`.
+fn segment_dir_name(seg_id: u32) -> String {
+    format!("seg-{seg_id:06}")
+}
+
+/// Persisted dictionary of a single segment: everything needed to answer a
+/// lookup without reading the bucket files beyond their mapped bytes.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct SegmentMeta {
     buckets: Vec<(u32, u64)>,
     /// bucket -> (term -> record list)
     terms: Vec<(u32, Vec<(u32, Vec<Chain>)>)>,
@@ -162,29 +240,66 @@ struct Manifest {
     doc_freq: Vec<(u32, u32)>,
 }
 
-/// Persisted sparse postings of one space.
+/// Top-level manifest. It aggregates every segment of one space and is the
+/// single commit point, bound to the snapshot lsn.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Manifest {
+    version: u32,
+    lsn: u64,
+    /// Weight encoding at checkpoint time; keeps a restored index writing in
+    /// the same format even if a caller passes a different default.
+    weight_encoding: u8,
+    segment_slots: u32,
+    /// seg_id -> segment dictionary.
+    segments: Vec<(u32, SegmentMeta)>,
+}
+
+/// One physical segment: its own directory and bucket state.
+struct Segment {
+    state: Mutex<State>,
+}
+
+/// Persisted sparse postings of one space, split across physical segments.
 pub struct Postings {
     dir: PathBuf,
-    state: Mutex<State>,
-    /// Whether `open` loaded a dictionary instead of starting empty. A caller
-    /// that restored a snapshot must re-index every live point when this is
-    /// false.
+    segment_slots: u32,
+    /// Guarded as a whole so `index(&self)` can lazily create a segment without
+    /// forcing every caller to hold a mutable reference.
+    segments: Mutex<BTreeMap<u32, Segment>>,
+    encoding: WeightEncoding,
+    /// Whether `open` loaded any dictionary instead of starting empty.
     restored: bool,
 }
 
 impl Postings {
-    /// Open the postings of one space.
+    /// Open with the historical F32 weight encoding. Convenience for callers
+    /// that do not declare a sparse datatype (tests, dense-only tooling).
+    #[allow(dead_code)]
+    pub fn open(dir: &Path, snapshot_lsn: Option<u64>) -> Result<Self> {
+        Self::open_with_datatype(dir, snapshot_lsn, VectorDataType::F32)
+    }
+
+    /// Open the postings of one space with the space's declared datatype.
     ///
     /// `snapshot_lsn` is the lsn of the snapshot the caller restored. Only a
     /// manifest carrying exactly that lsn describes postings the caller did
     /// not already rebuild, so anything else is discarded.
-    pub fn open(dir: &Path, snapshot_lsn: Option<u64>) -> Result<Self> {
+    pub fn open_with_datatype(
+        dir: &Path,
+        snapshot_lsn: Option<u64>,
+        datatype: VectorDataType,
+    ) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         let manifest = crate::storage::snapshot::read::<Manifest>(&dir.join(MANIFEST_FILE))?;
+        let encoding = WeightEncoding::from_datatype(datatype);
+        // Only a manifest that is current, version-matched and whose segments
+        // all load describes postings the caller has not already rebuilt.
         let loaded = match manifest {
-            Some(manifest) if Some(manifest.lsn) == snapshot_lsn => {
-                match load_state(dir, manifest) {
-                    Ok(state) => Some(state),
+            Some(manifest)
+                if manifest.version == FORMAT_VERSION && Some(manifest.lsn) == snapshot_lsn =>
+            {
+                match load_segments(dir, &manifest) {
+                    Ok(segments) => Some((segments, manifest)),
                     Err(error) => {
                         tracing::warn!(
                             error = %error,
@@ -197,14 +312,58 @@ impl Postings {
             }
             _ => None,
         };
-        let restored = loaded.is_some();
+        let (segments, restored_encoding, segment_slots) = match loaded {
+            Some((segments, manifest)) => (
+                segments,
+                WeightEncoding::from_tag(manifest.weight_encoding).unwrap_or(encoding),
+                if manifest.segment_slots == 0 {
+                    SEGMENT_SLOTS
+                } else {
+                    manifest.segment_slots
+                },
+            ),
+            None => (BTreeMap::new(), encoding, SEGMENT_SLOTS),
+        };
+        let restored = !segments.is_empty();
         let postings = Self {
             dir: dir.to_path_buf(),
-            state: Mutex::new(loaded.unwrap_or_default()),
+            segment_slots,
+            segments: Mutex::new(segments),
+            encoding: restored_encoding,
             restored,
         };
         postings.prune_unlisted()?;
         Ok(postings)
+    }
+
+    /// Segment id owning `slot`.
+    #[inline]
+    fn segment_of(&self, slot: u32) -> u32 {
+        slot / self.segment_slots
+    }
+
+    /// Filesystem directory of one segment.
+    fn seg_dir(&self, seg_id: u32) -> PathBuf {
+        self.dir.join(segment_dir_name(seg_id))
+    }
+
+    /// Ensure a segment exists, creating its directory lazily on first write.
+    /// Returns nothing; callers re-lock the map to borrow the segment.
+    fn ensure_segment(&self, seg_id: u32) -> Result<()> {
+        let mut segments = self.segments.lock();
+        if !segments.contains_key(&seg_id) {
+            std::fs::create_dir_all(self.seg_dir(seg_id))?;
+            segments.insert(
+                seg_id,
+                Segment {
+                    state: Mutex::new(State {
+                        encoding: self.encoding,
+                        ..State::default()
+                    }),
+                },
+            );
+        }
+        Ok(())
     }
 
     /// Whether the dictionary came from disk (rather than starting empty).
@@ -212,13 +371,15 @@ impl Postings {
         self.restored
     }
 
-    /// Drop bucket files the loaded dictionary does not mention. They hold
-    /// postings appended after the last checkpoint, which the snapshot does
-    /// not cover.
+    /// Drop orphan files: legacy flat bucket files at the root (the old
+    /// per-collection layout) and bucket files inside a segment directory
+    /// that its loaded dictionary does not mention.
     fn prune_unlisted(&self) -> Result<()> {
-        let state = self.state.lock();
-        let listed: Vec<u64> = state.lens.keys().map(|bucket| *bucket as u64).collect();
-        drop(state);
+        let known: std::collections::BTreeSet<u32> =
+            self.segments.lock().keys().copied().collect();
+        // The top level now holds only the manifest and `seg-*` directories.
+        // Remove legacy flat buckets and any segment directory not in the
+        // loaded manifest (a discard rebuilds everything from the snapshot).
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -226,14 +387,40 @@ impl Postings {
             if name == MANIFEST_FILE {
                 continue;
             }
-            let Some(stem) = name.strip_suffix(".bin") else {
+            if let Some(stem) = name.strip_prefix("seg-") {
+                if let Ok(seg_id) = stem.parse::<u32>() {
+                    if !known.contains(&seg_id) {
+                        let _ = std::fs::remove_dir_all(entry.path());
+                    }
+                }
                 continue;
-            };
-            let Ok(bucket) = stem.parse::<u64>() else {
-                continue;
-            };
-            if !listed.contains(&bucket) {
+            }
+            if name.ends_with(".bin") || name.ends_with(".rewrite") {
                 let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        // Within each known segment, drop buckets not present in its dictionary.
+        for seg_id in &known {
+            let listed: Vec<u64> = {
+                let segments = self.segments.lock();
+                let state = segments.get(seg_id).expect("id from map").state.lock();
+                state.lens.keys().map(|bucket| *bucket as u64).collect()
+            };
+            let dir = self.seg_dir(*seg_id);
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Some(stem) = name.strip_suffix(".bin") else {
+                    continue;
+                };
+                let Ok(bucket) = stem.parse::<u64>() else {
+                    continue;
+                };
+                if !listed.contains(&bucket) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
             }
         }
         Ok(())
@@ -245,15 +432,18 @@ impl Postings {
         if indices.is_empty() {
             return Ok(());
         }
+        let seg_id = self.segment_of(slot);
+        self.ensure_segment(seg_id)?;
         let flush = {
-            let mut state = self.state.lock();
+            let segments = self.segments.lock();
+            let mut state = segments.get(&seg_id).expect("segment ensured above").state.lock();
             for (index, value) in indices.iter().zip(values.iter()) {
                 state.pending.entry(*index).or_default().push(Posting {
                     slot,
                     weight: *value,
                 });
             }
-            state.pending_bytes += indices.len() * POSTING_BYTES;
+            state.pending_bytes += indices.len() * PENDING_POSTING_BYTES;
             state.pending_bytes >= SOFT_FLUSH_BYTES
         };
         if flush {
@@ -262,17 +452,23 @@ impl Postings {
         Ok(())
     }
 
-    /// Distinct documents known for `term`: checkpointed frequencies plus
-    /// the pending window. Soft-flushed bytes are included only after the
-    /// next checkpoint, so the estimate can be low but never excludes a
-    /// candidate from the posting path.
+    /// Distinct documents known for `term` across all segments: checkpointed
+    /// frequencies plus the pending window. Slots are globally unique and
+    /// partitioned by segment, so summing segment counts is exact.
     pub fn document_frequency(&self, term: u32) -> usize {
-        let state = self.state.lock();
-        let pending = state.pending.get(&term).map_or(0, Vec::len);
-        state.doc_freq.get(&term).copied().unwrap_or(0) as usize + pending
+        let segments = self.segments.lock();
+        segments
+            .values()
+            .map(|segment| {
+                let state = segment.state.lock();
+                let pending = state.pending.get(&term).map_or(0, Vec::len);
+                state.doc_freq.get(&term).copied().unwrap_or(0) as usize + pending
+            })
+            .sum()
     }
 
     /// Largest document frequency among the query terms.
+    #[allow(dead_code)]
     pub fn max_document_frequency(&self, terms: &[u32]) -> usize {
         terms
             .iter()
@@ -281,121 +477,226 @@ impl Postings {
             .unwrap_or(0)
     }
 
-    /// Visit every posting of `term`, both flushed and pending.
+    /// Materialize one term's postings into a cursor with a reliable upper
+    /// bound on the next weight. Used by the top-k pruning path.
+    pub fn cursor(&self, term: u32) -> PostingCursor {
+        let mut entries = Vec::new();
+        self.visit(term, |slot, weight| entries.push((slot, weight)));
+        entries.sort_unstable_by_key(|(slot, _)| *slot);
+        PostingCursor::new(entries)
+    }
+
+    /// Visit every posting of `term`, both flushed and pending. Pending values
+    /// are yielded first; flushed blocks are yielded in their stored (slot
+    /// ascending) order.
     pub fn visit(&self, term: u32, mut f: impl FnMut(u32, f32)) {
-        let state = self.state.lock();
-        if let Some(pending) = state.pending.get(&term) {
-            for posting in pending {
-                f(posting.slot, posting.weight);
+        let segments = self.segments.lock();
+        for segment in segments.values() {
+            let state = segment.state.lock();
+            if let Some(pending) = state.pending.get(&term) {
+                for posting in pending {
+                    f(posting.slot, posting.weight);
+                }
             }
-        }
-        let Some(chains) = state
-            .dict
-            .get(&bucket_of(term))
-            .and_then(|terms| terms.get(&term))
-        else {
-            return;
-        };
-        let Some(bucket) = state.buckets.get(&bucket_of(term)) else {
-            return;
-        };
-        let Some(map) = bucket.map.as_ref() else {
-            return;
-        };
-        for chain in chains {
-            let start = chain.off as usize;
-            let end = start + chain.count as usize * POSTING_BYTES;
-            if end > map.len() {
-                tracing::warn!(term, "posting record out of range; skipping");
+            let Some(chains) = state
+                .dict
+                .get(&bucket_of(term))
+                .and_then(|terms| terms.get(&term))
+            else {
                 continue;
-            }
-            debug_assert_eq!(start % POSTING_BYTES, 0);
-            let slice = unsafe {
-                std::slice::from_raw_parts(
-                    map[start..].as_ptr() as *const Posting,
-                    chain.count as usize,
-                )
             };
-            for posting in slice {
-                f(posting.slot, posting.weight);
+            let Some(bucket) = state.buckets.get(&bucket_of(term)) else {
+                continue;
+            };
+            let Some(map) = bucket.map.as_ref() else {
+                continue;
+            };
+            for chain in chains {
+                let start = chain.off as usize;
+                let end = start.saturating_add(chain.len as usize);
+                if end > map.len() {
+                    tracing::warn!(term, "posting record out of range; skipping");
+                    continue;
+                }
+                if let Err(error) = decode_record(&map[start..end], &mut f) {
+                    tracing::warn!(term, error = %error, "posting record failed decode; skipping");
+                }
             }
         }
     }
 
     /// Append the pending window to the bucket files. `lsn` is `Some` only at
-    /// a checkpoint: it is what makes the appended postings durable, by
-    /// recording them in the manifest together with the snapshot they match.
+    /// a checkpoint: it is what makes the appended postings durable.
     pub fn flush(&self, lsn: Option<u64>) -> Result<()> {
-        let mut state = self.state.lock();
-        if state.pending.is_empty() {
-            if let Some(lsn) = lsn {
-                refresh_doc_freq(&mut state)?;
-                write_manifest(&self.dir, &state, lsn)?;
-            }
-            return Ok(());
+        let seg_ids: Vec<u32> = self.segments.lock().keys().copied().collect();
+        for seg_id in &seg_ids {
+            let dir = self.seg_dir(*seg_id);
+            let segments = self.segments.lock();
+            let state = segments.get(seg_id).expect("id from map").state.lock();
+            flush_segment(&dir, state)?;
         }
-
-        // Group by bucket, terms ascending inside each bucket so records stay
-        // in term order.
-        let mut by_bucket: BTreeMap<u32, Vec<(u32, Vec<Posting>)>> = BTreeMap::new();
-        for (term, postings) in std::mem::take(&mut state.pending) {
-            by_bucket
-                .entry(bucket_of(term))
-                .or_default()
-                .push((term, postings));
-        }
-        state.pending_bytes = 0;
-
-        let mut rewritten: Vec<u32> = Vec::new();
-        for (bucket_id, mut records) in by_bucket {
-            records.sort_unstable_by_key(|(term, _)| *term);
-            match append_bucket(&mut state, &self.dir, bucket_id, &records) {
-                Ok(needs_rewrite) => {
-                    if needs_rewrite {
-                        rewritten.push(bucket_id);
-                    }
-                }
-                Err(error) => {
-                    requeue(&mut state, records);
-                    return Err(error);
-                }
-            }
-        }
-
-        rewritten.sort_unstable();
-        rewritten.dedup();
-        for bucket_id in rewritten {
-            state.rewrite_bucket(&self.dir, bucket_id)?;
-        }
-
         if let Some(lsn) = lsn {
-            refresh_doc_freq(&mut state)?;
-            write_manifest(&self.dir, &state, lsn)?;
+            // A checkpoint recomputes df per segment and publishes a single
+            // manifest aggregating all segments. Compaction renumbers slots,
+            // so this recomputation also reclaims tombstoned document freq.
+            let mut snapshot: Vec<(u32, SegmentMeta, u8)> = Vec::new();
+            {
+                let segments = self.segments.lock();
+                for (seg_id, segment) in segments.iter() {
+                    let mut state = segment.state.lock();
+                    refresh_doc_freq(&mut state)?;
+                    snapshot.push((
+                        *seg_id,
+                        state_to_meta(&state),
+                        state.encoding.tag(),
+                    ));
+                }
+            }
+            write_manifest(
+                &self.dir,
+                lsn,
+                self.encoding,
+                self.segment_slots,
+                snapshot,
+            )?;
         }
         Ok(())
     }
 
     /// Bytes the postings occupy on disk plus the pending window.
     pub fn disk_bytes(&self) -> u64 {
-        let state = self.state.lock();
-        state.lens.values().sum::<u64>() + state.pending_bytes as u64
+        let segments = self.segments.lock();
+        segments
+            .values()
+            .map(|segment| {
+                let state = segment.state.lock();
+                state.lens.values().sum::<u64>() + state.pending_bytes as u64
+            })
+            .sum()
     }
 
-    /// Resident bytes: the dictionary plus the pending window. The postings
-    /// themselves live in page cache behind the mappings.
+    /// Resident bytes: the dictionary plus the pending window.
     pub fn memory_bytes(&self) -> u64 {
         self.disk_bytes()
     }
 
-    /// Number of distinct terms the dictionary knows.
+    /// Number of distinct terms the dictionary knows (summed across segments).
     #[cfg(test)]
     pub fn term_count(&self) -> usize {
-        self.state
-            .lock()
-            .dict
+        let segments = self.segments.lock();
+        segments
             .values()
-            .map(|terms| terms.len())
+            .map(|segment| {
+                segment
+                    .state
+                    .lock()
+                    .dict
+                    .values()
+                    .map(|terms| terms.len())
+                    .sum::<usize>()
+            })
             .sum()
+    }
+}
+
+/// Flush one segment's pending window into its bucket files. Extracted from
+/// the old single-index flush; identical durability semantics (append, then
+/// bounded rewrite), scoped to one segment directory.
+fn flush_segment(dir: &Path, mut state: parking_lot::MutexGuard<'_, State>) -> Result<()> {
+    if state.pending.is_empty() {
+        return Ok(());
+    }
+
+    let mut by_bucket: BTreeMap<u32, Vec<(u32, Vec<Posting>)>> = BTreeMap::new();
+    for (term, postings) in std::mem::take(&mut state.pending) {
+        by_bucket
+            .entry(bucket_of(term))
+            .or_default()
+            .push((term, postings));
+    }
+    state.pending_bytes = 0;
+
+    let mut rewritten: Vec<u32> = Vec::new();
+    for (bucket_id, mut records) in by_bucket {
+        records.sort_unstable_by_key(|(term, _)| *term);
+        match append_bucket(&mut state, dir, bucket_id, &records) {
+            Ok(needs_rewrite) => {
+                if needs_rewrite {
+                    rewritten.push(bucket_id);
+                }
+            }
+            Err(error) => {
+                requeue(&mut state, records);
+                return Err(error);
+            }
+        }
+    }
+
+    rewritten.sort_unstable();
+    rewritten.dedup();
+    for bucket_id in rewritten {
+        state.rewrite_bucket(dir, bucket_id)?;
+    }
+    Ok(())
+}
+
+/// A materialized posting list with a cursor for top-k traversal.
+pub struct PostingCursor {
+    entries: Vec<(u32, f32)>,
+    pos: usize,
+    max_remaining: Vec<f32>,
+}
+
+impl PostingCursor {
+    fn new(mut entries: Vec<(u32, f32)>) -> Self {
+        entries.sort_unstable_by_key(|(slot, _)| *slot);
+        let mut max_remaining = vec![0.0f32; entries.len()];
+        let mut running = 0.0f32;
+        for i in (0..entries.len()).rev() {
+            running = running.max(entries[i].1);
+            max_remaining[i] = running;
+        }
+        Self {
+            entries,
+            pos: 0,
+            max_remaining,
+        }
+    }
+
+    /// Skip to the first posting with slot >= `id`.
+    #[allow(dead_code)]
+    pub fn skip_to(&mut self, id: u32) {
+        while self.pos < self.entries.len() && self.entries[self.pos].0 < id {
+            self.pos += 1;
+        }
+    }
+
+    /// Next `(slot, weight)` in ascending slot order.
+    pub fn next(&mut self) -> Option<(u32, f32)> {
+        let item = self.entries.get(self.pos).copied();
+        if item.is_some() {
+            self.pos += 1;
+        }
+        item
+    }
+
+    /// Reliable upper bound on the weight of any remaining posting. Stored
+    /// weights are exact after decode (F16 is rounded once at write time), so
+    /// this bound is safe for pruning.
+    pub fn max_next_weight(&self) -> f32 {
+        self.max_remaining.get(self.pos).copied().unwrap_or(0.0)
+    }
+
+    /// Remaining posting count.
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.entries.len().saturating_sub(self.pos)
+    }
+
+    /// Whether no postings remain.
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -412,11 +713,8 @@ impl State {
             .expect("bucket opened above"))
     }
 
-    /// Collapse one bucket into a single record per term. Bounded by the
-    /// bucket's own terms (at most `1 << BUCKET_SHIFT`).
+    /// Collapse one bucket into a single compressed record per term.
     fn rewrite_bucket(&mut self, dir: &Path, bucket_id: u32) -> Result<()> {
-        // Collect first, mutate afterwards: gathering borrows the dictionary
-        // and the mapping, publishing replaces both.
         let merged: BTreeMap<u32, Vec<Posting>> = {
             let Some(terms) = self.dict.get(&bucket_id) else {
                 return Ok(());
@@ -432,19 +730,15 @@ impl State {
                 let mut postings = Vec::new();
                 for chain in chains {
                     let start = chain.off as usize;
-                    let end = start + chain.count as usize * POSTING_BYTES;
+                    let end = start.saturating_add(chain.len as usize);
                     if end > map.len() {
                         return Err(VectorSearchError::CorruptData(format!(
                             "posting record for term {term} out of range"
                         )));
                     }
-                    let slice = unsafe {
-                        std::slice::from_raw_parts(
-                            map[start..].as_ptr() as *const Posting,
-                            chain.count as usize,
-                        )
-                    };
-                    postings.extend_from_slice(slice);
+                    decode_record(&map[start..end], &mut |slot, weight| {
+                        postings.push(Posting { slot, weight })
+                    })?;
                 }
                 merged.insert(*term, postings);
             }
@@ -457,24 +751,20 @@ impl State {
         let mut buffer = Vec::new();
         let mut placed: Vec<(u32, Chain)> = Vec::with_capacity(merged.len());
         for (term, postings) in &merged {
+            let record = encode_record(*term, postings, self.encoding)?;
             placed.push((
                 *term,
                 Chain {
-                    off: (buffer.len() + POSTING_RECORD_HEADER) as u32,
+                    off: buffer.len() as u32,
+                    len: record.len() as u32,
                     count: postings.len() as u32,
                 },
             ));
-            buffer.extend_from_slice(&term.to_le_bytes());
-            buffer.extend_from_slice(&(postings.len() as u32).to_le_bytes());
-            for posting in postings {
-                buffer.extend_from_slice(&posting.slot.to_le_bytes());
-                buffer.extend_from_slice(&posting.weight.to_le_bytes());
-            }
+            buffer.extend_from_slice(&record);
         }
 
-        // Publish through a temporary file and a rename: a crash leaves either
-        // the old bucket (still described by the previous manifest) or the new
-        // one.
+        // Publish through a temporary file and a rename so a crash leaves
+        // either the old bucket or the new one.
         let tmp = dir.join(format!("{bucket_id:010}.rewrite"));
         {
             let mut file = OpenOptions::new()
@@ -505,8 +795,7 @@ impl State {
 }
 
 /// Append one bucket's records and register their chains. Returns whether the
-/// bucket now needs a rewrite (some term accumulated more than
-/// [`MAX_CHAINS`] records).
+/// bucket now needs a rewrite.
 fn append_bucket(
     state: &mut State,
     dir: &Path,
@@ -516,19 +805,16 @@ fn append_bucket(
     let mut buffer = Vec::new();
     let mut placed: Vec<(u32, Chain)> = Vec::with_capacity(records.len());
     for (term, postings) in records {
+        let record = encode_record(*term, postings, state.encoding)?;
         placed.push((
             *term,
             Chain {
-                off: (buffer.len() + POSTING_RECORD_HEADER) as u32,
+                off: buffer.len() as u32,
+                len: record.len() as u32,
                 count: postings.len() as u32,
             },
         ));
-        buffer.extend_from_slice(&term.to_le_bytes());
-        buffer.extend_from_slice(&(postings.len() as u32).to_le_bytes());
-        for posting in postings {
-            buffer.extend_from_slice(&posting.slot.to_le_bytes());
-            buffer.extend_from_slice(&posting.weight.to_le_bytes());
-        }
+        buffer.extend_from_slice(&record);
     }
 
     let base = {
@@ -553,6 +839,7 @@ fn append_bucket(
         let entry = terms.entry(term).or_default();
         entry.push(Chain {
             off: base as u32 + chain.off,
+            len: chain.len,
             count: chain.count,
         });
         if entry.len() > MAX_CHAINS {
@@ -563,8 +850,7 @@ fn append_bucket(
 }
 
 /// Recompute per-term distinct document counts from flushed and pending
-/// postings. Checkpoint-only: the scan is bounded by the number of terms and
-/// their chain lengths, which is exactly what the manifest persists.
+/// postings. Checkpoint-only.
 fn refresh_doc_freq(state: &mut State) -> Result<()> {
     let mut docs: HashMap<u32, HashSet<u32>> = HashMap::new();
     for (term, postings) in &state.pending {
@@ -584,21 +870,15 @@ fn refresh_doc_freq(state: &mut State) -> Result<()> {
             let set = docs.entry(*term).or_default();
             for chain in chains {
                 let start = chain.off as usize;
-                let end = start + chain.count as usize * POSTING_BYTES;
+                let end = start.saturating_add(chain.len as usize);
                 if end > map.len() {
                     return Err(VectorSearchError::CorruptData(format!(
                         "posting record for term {term} lies beyond its bucket"
                     )));
                 }
-                let slice = unsafe {
-                    std::slice::from_raw_parts(
-                        map[start..].as_ptr() as *const Posting,
-                        chain.count as usize,
-                    )
-                };
-                for posting in slice {
-                    set.insert(posting.slot);
-                }
+                decode_record(&map[start..end], &mut |slot, _| {
+                    set.insert(slot);
+                })?;
             }
         }
     }
@@ -609,9 +889,9 @@ fn refresh_doc_freq(state: &mut State) -> Result<()> {
     Ok(())
 }
 
-fn write_manifest(dir: &Path, state: &State, lsn: u64) -> Result<()> {
-    let manifest = Manifest {
-        lsn,
+/// Build the persisted dictionary of one segment from its in-memory state.
+fn state_to_meta(state: &State) -> SegmentMeta {
+    SegmentMeta {
         buckets: state
             .lens
             .iter()
@@ -635,13 +915,40 @@ fn write_manifest(dir: &Path, state: &State, lsn: u64) -> Result<()> {
             .iter()
             .map(|(term, count)| (*term, *count))
             .collect(),
+    }
+}
+
+fn write_manifest(
+    dir: &Path,
+    lsn: u64,
+    encoding: WeightEncoding,
+    segment_slots: u32,
+    snapshot: Vec<(u32, SegmentMeta, u8)>,
+) -> Result<()> {
+    // A segment with no dictionary is omitted; it will be lazily recreated on
+    // the first write. Keep ordering deterministic for reproducible files.
+    let mut segments = snapshot;
+    segments.sort_unstable_by_key(|(seg_id, _, _)| *seg_id);
+    let segments = segments
+        .into_iter()
+        .filter(|(_, meta, _)| !meta.buckets.is_empty() || !meta.doc_freq.is_empty())
+        .map(|(seg_id, meta, _)| (seg_id, meta))
+        .collect();
+    let manifest = Manifest {
+        version: FORMAT_VERSION,
+        lsn,
+        weight_encoding: encoding.tag(),
+        segment_slots,
+        segments,
     };
     crate::storage::snapshot::write(&dir.join(MANIFEST_FILE), &manifest)
 }
 
-fn load_state(dir: &Path, manifest: Manifest) -> Result<State> {
+/// Restore one segment's state from its persisted dictionary and directory.
+fn load_segment_state(dir: &Path, meta: SegmentMeta, encoding: WeightEncoding) -> Result<State> {
     let mut state = State::default();
-    for (bucket_id, len) in &manifest.buckets {
+    state.encoding = encoding;
+    for (bucket_id, len) in &meta.buckets {
         if *len == 0 {
             continue;
         }
@@ -649,12 +956,12 @@ fn load_state(dir: &Path, manifest: Manifest) -> Result<State> {
         state.buckets.insert(*bucket_id, bucket);
         state.lens.insert(*bucket_id, *len);
     }
-    for (bucket_id, terms) in manifest.terms {
+    for (bucket_id, terms) in meta.terms {
         let len = state.lens.get(&bucket_id).copied().unwrap_or(0);
         let mut entries = HashMap::with_capacity(terms.len());
         for (term, chains) in terms {
             for chain in &chains {
-                let end = chain.off as u64 + chain.count as u64 * POSTING_BYTES as u64;
+                let end = chain.off as u64 + chain.len as u64;
                 if end > len {
                     return Err(VectorSearchError::CorruptData(format!(
                         "posting record for term {term} lies beyond its bucket"
@@ -665,15 +972,28 @@ fn load_state(dir: &Path, manifest: Manifest) -> Result<State> {
         }
         state.dict.insert(bucket_id, entries);
     }
-    state.doc_freq = manifest.doc_freq.into_iter().collect();
+    state.doc_freq = meta.doc_freq.into_iter().collect();
     Ok(state)
 }
 
-/// Put unflushed records back after a failed append, so a transient IO error
-/// cannot silently drop postings from the query path.
+/// Restore every segment recorded in the top-level manifest. Any bad segment
+/// fails the whole load so `open` discards all of them and rebuilds from the
+/// authoritative snapshot — postings are derived data.
+fn load_segments(dir: &Path, manifest: &Manifest) -> Result<BTreeMap<u32, Segment>> {
+    let encoding = WeightEncoding::from_tag(manifest.weight_encoding)?;
+    let mut segments = BTreeMap::new();
+    for (seg_id, meta) in &manifest.segments {
+        let seg_dir = dir.join(segment_dir_name(*seg_id));
+        let state = load_segment_state(&seg_dir, SegmentMeta::clone(meta), encoding)?;
+        segments.insert(*seg_id, Segment { state: Mutex::new(state) });
+    }
+    Ok(segments)
+}
+
+/// Put unflushed records back after a failed append.
 fn requeue(state: &mut State, records: Vec<(u32, Vec<Posting>)>) {
     for (term, postings) in records {
-        state.pending_bytes += postings.len() * POSTING_BYTES;
+        state.pending_bytes += postings.len() * PENDING_POSTING_BYTES;
         state.pending.entry(term).or_default().extend(postings);
     }
 }
@@ -692,6 +1012,161 @@ fn map_file(file: &File, len: u64) -> Result<Option<Arc<Mmap>>> {
     }
     let map = unsafe { MmapOptions::new().len(len as usize).map(file)? };
     Ok(Some(Arc::new(map)))
+}
+
+/// Bit width needed to represent `max` (0 when max == 0).
+fn bit_width(max: u32) -> u8 {
+    if max == 0 {
+        0
+    } else {
+        (32 - max.leading_zeros()) as u8
+    }
+}
+
+/// LSB-first bitpacking of non-negative deltas.
+fn pack_deltas(values: &[u32], bits: u8) -> Vec<u8> {
+    if bits == 0 || values.is_empty() {
+        return Vec::new();
+    }
+    let total_bits = values.len() * bits as usize;
+    let mut out = vec![0u8; (total_bits + 7) / 8];
+    for (i, &value) in values.iter().enumerate() {
+        let base = i * bits as usize;
+        for bit in 0..bits as usize {
+            if (value >> bit) & 1 != 0 {
+                let pos = base + bit;
+                out[pos / 8] |= 1 << (pos % 8);
+            }
+        }
+    }
+    out
+}
+
+fn unpack_deltas(bytes: &[u8], n: usize, bits: u8) -> Result<Vec<u32>> {
+    if bits == 0 {
+        return Ok(vec![0u32; n]);
+    }
+    let total_bits = n.checked_mul(bits as usize).ok_or_else(|| {
+        VectorSearchError::CorruptData("posting block bit count overflow".into())
+    })?;
+    let needed = (total_bits + 7) / 8;
+    if bytes.len() < needed {
+        return Err(VectorSearchError::CorruptData(format!(
+            "short bitpacked block: need {needed} bytes, have {}",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let base = i * bits as usize;
+        let mut value = 0u32;
+        for bit in 0..bits as usize {
+            let pos = base + bit;
+            if bytes[pos / 8] & (1 << (pos % 8)) != 0 {
+                value |= 1u32 << bit;
+            }
+        }
+        out.push(value);
+    }
+    Ok(out)
+}
+
+/// Encode one term's posting list into a self-describing CRC-protected record.
+fn encode_record(term: u32, postings: &[Posting], encoding: WeightEncoding) -> Result<Vec<u8>> {
+    let mut sorted = postings.to_vec();
+    sorted.sort_unstable_by_key(|p| p.slot);
+    let mut out = Vec::with_capacity(RECORD_HEADER + postings.len() * 4);
+    out.extend_from_slice(&term.to_le_bytes());
+    out.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+    out.push(encoding.tag());
+    out.push(0);
+
+    let mut prev_slot = 0u32;
+    for block in sorted.chunks(BLOCK_SIZE) {
+        let mut deltas = Vec::with_capacity(block.len());
+        for posting in block {
+            deltas.push(posting.slot - prev_slot);
+            prev_slot = posting.slot;
+        }
+        let width = bit_width(deltas.iter().copied().max().unwrap_or(0));
+        out.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        out.push(width);
+        out.extend_from_slice(&pack_deltas(&deltas, width));
+        for posting in block {
+            encoding.encode_weight(posting.weight, &mut out);
+        }
+    }
+
+    let crc = crate::checksum::hash(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    Ok(out)
+}
+
+/// Decode one record, invoking `f` for every `(slot, weight)`. The CRC is
+/// verified first; a mismatch rejects the whole record.
+fn decode_record(bytes: &[u8], f: &mut impl FnMut(u32, f32)) -> Result<()> {
+    if bytes.len() < RECORD_HEADER + 4 {
+        return Err(VectorSearchError::CorruptData("short posting record".into()));
+    }
+    let (body, crc_bytes) = bytes.split_at(bytes.len() - 4);
+    let expected = u32::from_le_bytes(
+        crc_bytes
+            .try_into()
+            .map_err(|_| VectorSearchError::CorruptData("short posting crc".into()))?,
+    );
+    if crate::checksum::hash(body) != expected {
+        return Err(VectorSearchError::CorruptData("posting crc mismatch".into()));
+    }
+
+    let count = u32::from_le_bytes(
+        body[4..8]
+            .try_into()
+            .map_err(|_| VectorSearchError::CorruptData("short posting count".into()))?,
+    ) as usize;
+    let encoding = WeightEncoding::from_tag(body[8])?;
+    let mut pos = RECORD_HEADER;
+    let mut seen = 0usize;
+    let mut slot = 0u32;
+    while seen < count {
+        if pos + 3 > body.len() {
+            return Err(VectorSearchError::CorruptData("short posting block header".into()));
+        }
+        let block_len = u16::from_le_bytes(
+            body[pos..pos + 2]
+                .try_into()
+                .map_err(|_| VectorSearchError::CorruptData("short block len".into()))?,
+        ) as usize;
+        pos += 2;
+        if block_len == 0 {
+            return Err(VectorSearchError::CorruptData("empty posting block".into()));
+        }
+        let bits = body[pos];
+        pos += 1;
+        if bits > 32 {
+            return Err(VectorSearchError::CorruptData(format!(
+                "invalid posting bit width {bits}"
+            )));
+        }
+        let packed_len = (block_len * bits as usize + 7) / 8;
+        if pos + packed_len > body.len() {
+            return Err(VectorSearchError::CorruptData("short bitpacked block".into()));
+        }
+        let deltas = unpack_deltas(&body[pos..pos + packed_len], block_len, bits)?;
+        pos += packed_len;
+        let weight_bytes = block_len * encoding.size();
+        if pos + weight_bytes > body.len() {
+            return Err(VectorSearchError::CorruptData("short weight block".into()));
+        }
+        for (delta, chunk) in deltas.iter().zip(body[pos..pos + weight_bytes].chunks_exact(encoding.size())) {
+            slot = slot
+                .checked_add(*delta)
+                .ok_or_else(|| VectorSearchError::CorruptData("posting slot overflow".into()))?;
+            f(slot, encoding.decode_weight(chunk)?);
+        }
+        pos += weight_bytes;
+        seen += block_len;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -743,7 +1218,6 @@ mod tests {
             postings.index(4, &[2], &[1.0]).unwrap();
             postings.flush(Some(7)).unwrap();
         }
-        // Same lsn as the snapshot: the dictionary is loaded, not rebuilt.
         let reopened = open(dir.path(), Some(7));
         assert_eq!(reopened.term_count(), 2);
         assert_eq!(collect(&reopened, 2), vec![(3, 0.75), (4, 1.0)]);
@@ -759,8 +1233,6 @@ mod tests {
             postings.index(3, &[1], &[0.25]).unwrap();
             postings.flush(Some(7)).unwrap();
         }
-        // The snapshot is older than the manifest: replay would re-add the
-        // same (slot, term) pairs, so the index must not be trusted.
         let reopened = open(dir.path(), Some(6));
         assert_eq!(reopened.term_count(), 0);
         assert_eq!(reopened.document_frequency(1), 0);
@@ -779,7 +1251,6 @@ mod tests {
             let postings = open(dir.path(), None);
             postings.index(1, &[1], &[1.0]).unwrap();
             postings.flush(Some(4)).unwrap();
-            // Appended after the checkpoint, without a manifest update.
             postings.index(2, &[1], &[2.0]).unwrap();
             postings.flush(None).unwrap();
             assert_eq!(postings.document_frequency(1), 1);
@@ -803,15 +1274,15 @@ mod tests {
                 .unwrap();
         }
         postings.flush(Some(1)).unwrap();
-        let files = std::fs::read_dir(dir.path())
+        // All test slots (0..5) live in segment 0; the three distinct terms
+        // map to three distinct buckets inside that segment directory.
+        let seg_dir = dir.path().join(segment_dir_name(0));
+        let files = std::fs::read_dir(&seg_dir)
             .unwrap()
             .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_name().to_str() != Some(MANIFEST_FILE))
+            .filter(|entry| entry.file_name().to_str().unwrap_or("").ends_with(".bin"))
             .count();
-        assert_eq!(
-            files, 3,
-            "terms 0/1/1023 share a bucket, 1024 and 1<<30 get their own"
-        );
+        assert_eq!(files, 3);
         for (i, term) in terms.iter().enumerate() {
             assert_eq!(collect(&postings, *term), vec![(i as u32, 1.0)]);
         }
@@ -826,15 +1297,12 @@ mod tests {
             postings.flush(None).unwrap();
         }
         postings.flush(Some(1)).unwrap();
-        // The bucket was rewritten, so the term holds a single chain that
-        // still yields every posting once.
-        let state = postings.state.lock();
+        let segments = postings.segments.lock();
+        let state = segments.get(&0).expect("segment 0").state.lock();
         let chains = state.dict.get(&bucket_of(7)).unwrap().get(&7).unwrap();
-        assert!(
-            chains.len() <= MAX_CHAINS,
-            "chains must be bounded by a rewrite: {chains:?}"
-        );
+        assert!(chains.len() <= MAX_CHAINS, "chains must be bounded: {chains:?}");
         drop(state);
+        drop(segments);
         let weights: Vec<u32> = collect(&postings, 7).into_iter().map(|(s, _)| s).collect();
         assert_eq!(weights.len(), MAX_CHAINS as usize + 4);
         assert_eq!(weights, (0..(MAX_CHAINS as u32 + 4)).collect::<Vec<_>>());
@@ -864,13 +1332,91 @@ mod tests {
             postings.index(1, &[1], &[1.0]).unwrap();
             postings.flush(Some(2)).unwrap();
         }
-        // Truncate a bucket so the dictionary cannot be trusted.
-        let bucket = bucket_path(dir.path(), bucket_of(1));
+        let seg_dir = dir.path().join(segment_dir_name(0));
+        let bucket = bucket_path(&seg_dir, bucket_of(1));
         let len = std::fs::metadata(&bucket).unwrap().len();
         std::fs::write(&bucket, vec![0u8; len as usize - 4]).unwrap();
-
         let reopened = open(dir.path(), Some(2));
         assert_eq!(reopened.term_count(), 0, "a short bucket forces a rebuild");
         assert!(collect(&reopened, 1).is_empty());
+    }
+
+    #[test]
+    fn f16_weights_roundtrip_within_tolerance() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let postings = Postings::open_with_datatype(dir.path(), None, VectorDataType::F16).unwrap();
+            postings.index(0, &[1, 2], &[0.25, 1.75]).unwrap();
+            postings.flush(Some(3)).unwrap();
+        }
+        let reopened = Postings::open_with_datatype(dir.path(), Some(3), VectorDataType::F16).unwrap();
+        let got = collect(&reopened, 1);
+        assert_eq!(got.len(), 1);
+        assert!((got[0].1 - 0.25).abs() < 1e-3, "f16 weight: {:?}", got[0]);
+    }
+
+    #[test]
+    fn delta_bitpacking_roundtrips_large_sorted_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let postings = open(dir.path(), None);
+        // One term (42) with 300 postings at large, non-contiguous slots so
+        // deltas span multiple bit widths and cross a block boundary.
+        let slots: Vec<u32> = (0..300u32).map(|i| i * 7 + 1).collect();
+        for (i, &slot) in slots.iter().enumerate() {
+            postings.index(slot, &[42], &[slot as f32]).unwrap();
+            let _ = i;
+        }
+        postings.flush(Some(1)).unwrap();
+        let got = collect(&postings, 42);
+        assert_eq!(got.len(), slots.len());
+        let mut got_slots: Vec<u32> = got.iter().map(|(s, _)| *s).collect();
+        got_slots.sort_unstable();
+        assert_eq!(got_slots, slots);
+        for (slot, weight) in &got {
+            assert_eq!(*weight, *slot as f32);
+        }
+    }
+
+    #[test]
+    fn postings_span_segments_and_queries_merge_across_them() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let postings = open(dir.path(), None);
+            // Two slots, one in each of two segments.
+            let s0 = 1u32;
+            let s1 = SEGMENT_SLOTS + 2;
+            postings.index(s0, &[11], &[1.0]).unwrap();
+            postings.index(s1, &[11, 12], &[2.0, 3.0]).unwrap();
+            postings.flush(Some(9)).unwrap();
+        }
+        let reopened = open(dir.path(), Some(9));
+        assert!(reopened.was_restored());
+        let mut got = collect(&reopened, 11);
+        got.sort_unstable_by_key(|(slot, _)| *slot);
+        assert_eq!(got, vec![(1, 1.0), (SEGMENT_SLOTS + 2, 2.0)]);
+        assert_eq!(collect(&reopened, 12), vec![(SEGMENT_SLOTS + 2, 3.0)]);
+        // df sums across segments: term 11 has one doc in each segment.
+        assert_eq!(reopened.document_frequency(11), 2);
+        assert_eq!(reopened.document_frequency(12), 1);
+        assert_eq!(
+            reopened.segments.lock().len(),
+            2,
+            "two physical segments must be persisted"
+        );
+    }
+
+    #[test]
+    fn cursor_exposes_reliable_max_next_weight_and_skip_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let postings = open(dir.path(), None);
+        postings.index(0, &[1], &[1.0]).unwrap();
+        postings.index(1, &[1], &[5.0]).unwrap();
+        postings.index(2, &[1], &[3.0]).unwrap();
+        let mut cursor = postings.cursor(1);
+        assert_eq!(cursor.max_next_weight(), 5.0);
+        cursor.skip_to(2);
+        assert_eq!(cursor.next(), Some((2, 3.0)));
+        assert_eq!(cursor.max_next_weight(), 0.0);
+        assert!(cursor.is_empty());
     }
 }

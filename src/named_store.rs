@@ -85,6 +85,9 @@ struct Inner {
     reverse: IdMap,
     /// Cached L2 norms of sparse vectors: space -> slot -> norm.
     norms: HashMap<String, HashMap<u32, f32>>,
+    /// Derived payload field indexes keyed by global slot. Payload is shared
+    /// across all spaces of a point, so one manager serves the collection.
+    payload_indexes: crate::storage::PayloadIndexManager,
     next_lsn: u64,
     live_count: u64,
 }
@@ -111,6 +114,12 @@ struct NamedSpaceMeta {
     index: crate::types::IndexConfig,
     #[serde(default)]
     quantization: Option<crate::types::QuantizationConfig>,
+    /// Sparse query-weight modifier (None/Idf); ignored for dense spaces.
+    #[serde(default)]
+    modifier: crate::types::SparseModifier,
+    /// Sparse posting-weight datatype (F32/F16); ignored for dense spaces.
+    #[serde(default)]
+    sparse_datatype: crate::types::VectorDataType,
 }
 
 /// One checkpointed point. The vector map is referenced through `blob`: the

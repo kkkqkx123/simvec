@@ -53,11 +53,12 @@ mod score;
 mod state;
 mod write;
 
+pub(crate) use self::score::apply_idf_weights;
 pub(crate) use self::score::prefer_posting_scan;
 #[allow(unused_imports)]
 pub(crate) use self::score::score_view;
 pub(crate) use self::score::score_view_with_norm;
-pub(crate) use self::score::sparse_candidate_scores;
+pub(crate) use self::score::sparse_candidate_scores_pruned;
 pub(crate) use self::score::truncate_topk;
 pub use self::write::kind_upsert_record;
 
@@ -95,6 +96,10 @@ struct Inner {
     /// per sparse slot, restored from the snapshot so scoring never has to
     /// read a blob at open.
     norms: HashMap<u32, f32>,
+    /// Derived payload field indexes, keyed by global slot. Definitions are
+    /// persisted in `payload_indexes.json`; contents are rebuilt from the
+    /// authoritative payload stream on open and after compaction.
+    payload_indexes: crate::storage::PayloadIndexManager,
     next_lsn: u64,
     live_count: u64,
 }
@@ -114,6 +119,10 @@ pub struct KindStore {
     /// Element storage type of dense vectors and its affine parameters.
     dtype: crate::types::VectorDataType,
     dtype_params: crate::storage::spaces_meta::DtypeParams,
+    /// Sparse query-weight modifier (None/Idf); `None` for Multi.
+    modifier: crate::types::SparseModifier,
+    /// Sparse posting-weight datatype (F32/F16); F32 for Dense/Multi.
+    sparse_datatype: crate::types::VectorDataType,
     inner: Mutex<Inner>,
     wal: Wal,
     /// Engine-level storage tuning this collection was opened with.

@@ -170,10 +170,23 @@ impl CollectionConfig {
                         }
                     }
                 }
-                VectorSpaceConfig::Sparse { distance } => {
+                VectorSpaceConfig::Sparse {
+                    distance,
+                    modifier: _,
+                    datatype,
+                } => {
                     validate_sparse_distance(*distance).map_err(|e| {
                         VectorSearchError::InvalidConfig(format!("space {name:?}: {e}"))
                     })?;
+                    // Posting weights decode to f32 on read in this version,
+                    // so only encodings with an f32 mapping are admitted.
+                    // Binary/Turbo have no sparse weight representation.
+                    if matches!(datatype, VectorDataType::Binary | VectorDataType::Turbo) {
+                        return Err(VectorSearchError::InvalidConfig(format!(
+                            "space {name:?}: sparse datatype {} has no weight mapping",
+                            datatype.as_name()
+                        )));
+                    }
                 }
             }
         }

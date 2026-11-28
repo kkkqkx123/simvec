@@ -53,6 +53,14 @@ impl KindStore {
         let dtype = config
             .default_space()
             .map_or(crate::types::VectorDataType::F32, |space| space.dtype());
+        let modifier = config
+            .default_space()
+            .and_then(|space| space.modifier())
+            .unwrap_or_default();
+        let sparse_datatype = config
+            .default_space()
+            .and_then(|space| space.sparse_datatype())
+            .unwrap_or_default();
         let dtype_params = DtypeParams::default();
         let meta = KindMeta {
             collection: name.to_string(),
@@ -82,6 +90,8 @@ impl KindStore {
                 quantization: config.quantization_config.clone(),
                 dtype,
                 dtype_params,
+                modifier,
+                sparse_datatype,
                 segment_slots: DEFAULT_SEGMENT_SLOTS,
             },
         );
@@ -100,7 +110,11 @@ impl KindStore {
         } else {
             None
         };
-        let postings = Postings::open(&data_dir.join("spaces").join(KIND_SPACE).join(POSTINGS_DIR), None)?;
+        let postings = Postings::open_with_datatype(
+            &data_dir.join("spaces").join(KIND_SPACE).join(POSTINGS_DIR),
+            None,
+            sparse_datatype,
+        )?;
         Ok(Arc::new(Self {
             dir: dir.to_path_buf(),
             _dir_lock: dir_lock,
@@ -112,6 +126,8 @@ impl KindStore {
             distance: config.distance,
             dtype,
             dtype_params,
+            modifier,
+            sparse_datatype,
             max_points: meta.max_points,
             inner: Mutex::new(Inner::default()),
             wal,
@@ -187,9 +203,10 @@ impl KindStore {
                 .as_ref()
                 .map_or(0, |snapshot| snapshot.payloads_len),
         )?;
-        let postings = Postings::open(
+        let postings = Postings::open_with_datatype(
             &data_dir.join("spaces").join(KIND_SPACE).join(POSTINGS_DIR),
             snapshot_lsn,
+            space.sparse_datatype,
         )?;
         let multi = if space.kind == crate::types::VectorKind::Multi {
             Some(Arc::new(MultiArena::open(
@@ -215,6 +232,8 @@ impl KindStore {
             distance: space.distance,
             dtype: space.dtype,
             dtype_params: space.dtype_params,
+            modifier: space.modifier,
+            sparse_datatype: space.sparse_datatype,
             max_points: manifest.max_points,
             inner: Mutex::new(Inner::default()),
             wal,
@@ -238,7 +257,78 @@ impl KindStore {
         if last > floor {
             store.inner.lock().next_lsn = last.saturating_add(1);
         }
+        // Payload field indexes are derived state: declare persisted defs and
+        // rebuild contents from the authoritative (restored + replayed)
+        // payloads. Replay-time incremental sync above was a no-op until the
+        // defs existed, so this full pass is what makes the index complete.
+        store.rebuild_payload_indexes();
         Ok(store)
+    }
+
+    /// Declare persisted field-index definitions and rebuild their contents
+    /// from every live point's payload. Called on open and after compaction.
+    pub(crate) fn rebuild_payload_indexes(&self) {
+        let mut inner = self.inner.lock();
+        self.rebuild_payload_indexes_in(&mut inner);
+    }
+
+    /// Rebuild field-index contents from `inner`'s live payloads with the
+    /// caller holding the inner lock (open and compaction paths).
+    fn rebuild_payload_indexes_in(&self, inner: &mut Inner) {
+        let defs = crate::storage::PayloadIndexManager::load_defs(&self.dir);
+        if defs.is_empty() {
+            return;
+        }
+        // Reset any partially-declared manager from a prior replay.
+        inner.payload_indexes = crate::storage::PayloadIndexManager::new();
+        let capacity = inner.points.len();
+        for def in &defs {
+            // Ignore duplicate/reserved defs defensively; create path rejects.
+            let _ = inner
+                .payload_indexes
+                .declare(&def.field, def.schema, capacity);
+        }
+        // Prefer a checkpointed content file bound to this exact generation
+        // and lsn. If it is missing or stale, rebuild from live payloads.
+        let gen = self.generation.read();
+        let restored = crate::storage::PayloadIndexManager::load(&gen.path(), gen.id(), gen.lsn())
+            .is_some_and(|data| {
+                inner
+                    .payload_indexes
+                    .restore(data, gen.id(), gen.lsn())
+            });
+        drop(gen);
+        if restored {
+            // WAL replay after the checkpoint may have touched slots; fold
+            // every live payload in again so replayed mutations are reflected.
+            let live: Vec<u32> = (0..inner.points.len() as u32)
+                .filter(|slot| inner.points[*slot as usize].is_some())
+                .collect();
+            for slot in live {
+                let payload = inner.points[slot as usize]
+                    .as_ref()
+                    .and_then(|p| p.payload.clone());
+                inner.payload_indexes.register_slot(slot, payload.as_ref());
+            }
+            return;
+        }
+        let live: Vec<u32> = (0..inner.points.len() as u32)
+            .filter(|slot| inner.points[*slot as usize].is_some())
+            .collect();
+        let payloads: std::collections::HashMap<u32, crate::types::Payload> = live
+            .iter()
+            .filter_map(|slot| {
+                inner.points[*slot as usize]
+                    .as_ref()
+                    .and_then(|p| p.payload.clone())
+                    .map(|payload| (*slot, payload))
+            })
+            .collect();
+        inner.payload_indexes.rebuild(
+            capacity,
+            |slot| payloads.get(&slot).cloned(),
+            live.into_iter(),
+        );
     }
 
     fn restore_snapshot(&self, snapshot: KindSnapshot, rebuild_postings: bool) -> Result<()> {
@@ -365,6 +455,8 @@ impl KindStore {
                 quantization: None,
                 dtype: self.dtype,
                 dtype_params: self.dtype_params,
+                modifier: self.modifier,
+                sparse_datatype: self.sparse_datatype,
                 segment_slots: DEFAULT_SEGMENT_SLOTS,
             },
         );
@@ -372,6 +464,10 @@ impl KindStore {
             &gen_dir,
             &SpacesManifest::new(&self.name, self.generation.read().id(), lsn, spaces, BTreeMap::from([(KIND_SPACE.to_string(), 0u16)]), self.max_points),
         )?;
+        // Persist derived field-index contents bound to this generation+lsn.
+        // `field_indexes.bin` is acceleration only: a stale/missing file is
+        // ignored on open and rebuilt from the authoritative payloads.
+        inner.payload_indexes.save(&gen_dir, self.generation.read().id(), lsn)?;
         // Bind the WAL watermark to this generation before it can be advanced.
         self.generation.write().set_lsn(lsn)?;
         // Everything up to `lsn` is durable in the snapshot, so whole segments
@@ -413,9 +509,10 @@ impl KindStore {
         let payloads = SegmentedBlobs::open(
             &staged_seg_root, PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES, staged_state.payloads_len,
         )?;
-        let postings = Postings::open(
+        let postings = Postings::open_with_datatype(
             &staged.path().join("spaces").join(KIND_SPACE).join(POSTINGS_DIR),
             Some(lsn),
+            self.sparse_datatype,
         )?;
         let staged_arena = if self.multi().is_some() {
             Some(MultiArena::open(
@@ -451,14 +548,18 @@ impl KindStore {
         self.payloads.store(Arc::new(SegmentedBlobs::open(
             &seg_root, PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES, staged_state.payloads_len,
         )?));
-        self.postings.store(Arc::new(Postings::open(
+        self.postings.store(Arc::new(Postings::open_with_datatype(
             &data_dir.join("spaces").join(KIND_SPACE).join(POSTINGS_DIR),
             Some(lsn),
+            self.sparse_datatype,
         )?));
+        let next_generation_id = next_generation.id();
         *self.generation.write() = next_generation;
         inner.points = staged_state.points;
         inner.reverse = staged_state.reverse;
         inner.norms = staged_state.norms;
+        self.rebuild_payload_indexes_in(&mut inner);
+        inner.payload_indexes.save(&data_dir, next_generation_id, lsn)?;
 
         // The published generation owns its snapshot; replay from its lsn even
         // if the checkpoint crash window leaves old WAL segments behind.
@@ -489,7 +590,11 @@ impl KindStore {
         } else {
             None
         };
-        let postings = Postings::open(&dir.join("spaces").join(KIND_SPACE).join(POSTINGS_DIR), None)?;
+        let postings = Postings::open_with_datatype(
+            &dir.join("spaces").join(KIND_SPACE).join(POSTINGS_DIR),
+            None,
+            self.sparse_datatype,
+        )?;
         let mut points = Vec::with_capacity(inner.live_count as usize);
         let mut reverse = IdMap::with_capacity(inner.live_count as usize);
         let mut norms = HashMap::with_capacity(inner.norms.len());
@@ -584,6 +689,8 @@ impl KindStore {
                 quantization: None,
                 dtype: self.dtype,
                 dtype_params: self.dtype_params,
+                modifier: self.modifier,
+                sparse_datatype: self.sparse_datatype,
                 segment_slots: DEFAULT_SEGMENT_SLOTS,
             },
         );
@@ -733,6 +840,7 @@ impl KindStore {
         } else {
             if let Some(slot) = existing {
                 inner.tombstone_slot(slot);
+                self.unregister_slot_index(inner, slot);
             }
             inner.points.len() as u32
         };
@@ -764,6 +872,7 @@ impl KindStore {
             inner.points.push(Some(point));
             inner.live_count += 1;
         }
+        self.sync_slot_index(inner, slot);
         Ok(())
     }
 

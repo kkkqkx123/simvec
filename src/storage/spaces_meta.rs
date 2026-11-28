@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VectorSearchError};
 use crate::types::{
-    DistanceMetric, IndexConfig, MultiConfig, QuantizationConfig, VectorDataType, VectorKind,
+    DistanceMetric, IndexConfig, MultiConfig, QuantizationConfig, SparseModifier, VectorDataType,
+    VectorKind,
 };
 
 /// Affine parameters for an `Uint8` element dtype: `value = (q - zero_point) * scale`.
@@ -72,6 +73,14 @@ pub(crate) struct SpaceMeta {
     /// Affine parameters for `Uint8` dtype; ignored for other types.
     #[serde(default)]
     pub dtype_params: DtypeParams,
+    /// Sparse query-weight modifier (`None` or `Idf`); ignored for dense.
+    /// Defaults to `None` so manifests written before this field stay readable.
+    #[serde(default)]
+    pub modifier: SparseModifier,
+    /// Sparse posting-weight datatype (`F32`/`F16`); ignored for dense.
+    /// Defaults to `F32`, the historical posting encoding.
+    #[serde(default)]
+    pub sparse_datatype: VectorDataType,
     /// Slots per physical segment.
     pub segment_slots: u32,
 }

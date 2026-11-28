@@ -1,8 +1,39 @@
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 
 use crate::error::{Result, VectorSearchError};
 use crate::storage::postings::Postings;
-use crate::types::{DistanceMetric, VectorData, VectorView};
+use crate::types::{DistanceMetric, SparseModifier, VectorData, VectorView};
+
+/// Multiply each query weight by its inverse document frequency.
+///
+/// Uses Qdrant's smoothed formula `ln((n - df + 0.5)/(df + 0.5) + 1)` with
+/// `n = live` and `df` from the posting index. Only the query side changes:
+/// stored posting weights and sparse norms are left untouched, so cosine
+/// scoring stays internally consistent (the query norm is computed from the
+/// adjusted weights by the caller). Negative/zero df is clamped to keep the
+/// logarithm well-defined.
+pub(crate) fn apply_idf_weights(
+    modifier: SparseModifier,
+    indices: &[u32],
+    values: &[f32],
+    postings: &Postings,
+    live: u64,
+) -> Vec<f32> {
+    if modifier != SparseModifier::Idf {
+        return values.to_vec();
+    }
+    let n = live as f64;
+    indices
+        .iter()
+        .zip(values.iter())
+        .map(|(term, weight)| {
+            let df = postings.document_frequency(*term) as f64;
+            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).max(f64::MIN_POSITIVE).ln();
+            *weight * idf as f32
+        })
+        .collect()
+}
 
 /// Score a query against a stored vector borrowed from the blob file.
 #[allow(dead_code)]
@@ -111,19 +142,133 @@ pub(crate) fn sparse_candidate_scores(
         .collect())
 }
 
+/// Wrapper giving `f32` a total order for the min-heap without a new crate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScoreKey(f32);
+
+impl Eq for ScoreKey {}
+
+impl PartialOrd for ScoreKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScoreKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// Top-K posting accumulation with an early-out bound.
+///
+/// The bound is deliberately narrow to stay exact: it applies only when the
+/// query has a single term, uses the Dot metric (no per-slot norm division),
+/// and has a non-negative query weight. In that case the remaining maximum
+/// contribution of the cursor is `q_w * max_next_weight()`, a sound upper bound
+/// on any unvisited posting's partial score; once we hold `top_k` candidates
+/// whose worst score already exceeds that bound, no future posting can enter
+/// the result and traversal stops. Negative weights, multi-term queries and
+/// Cosine fall back to [`sparse_candidate_scores`] unchanged, because their
+/// contributions are not bounded by a single cursor weight.
+pub(crate) fn sparse_candidate_scores_pruned(
+    postings: &Postings,
+    norms: &HashMap<u32, f32>,
+    indices: &[u32],
+    values: &[f32],
+    metric: DistanceMetric,
+    top_k: usize,
+    mut accept: Option<&mut dyn FnMut(u32) -> Result<bool>>,
+) -> Result<Vec<(u32, f32)>> {
+    let prunable = metric == DistanceMetric::Dot
+        && indices.len() == 1
+        && values.first().is_some_and(|w| *w >= 0.0)
+        && top_k > 0;
+    if !prunable {
+        return sparse_candidate_scores(postings, norms, indices, values, metric, accept);
+    }
+
+    let q_w = values[0];
+    let mut cursor = postings.cursor(indices[0]);
+    // Min-heap of the retained top-K partial scores (higher-is-better).
+    let mut heap: BinaryHeap<std::cmp::Reverse<ScoreKey>> = BinaryHeap::new();
+    let mut scores: HashMap<u32, f32> = HashMap::new();
+    let mut failure: Option<VectorSearchError> = None;
+    while let Some((slot, stored_weight)) = cursor.next() {
+        if let Some(accept) = accept.as_mut() {
+            match accept(slot) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        let partial = q_w * stored_weight;
+        scores.insert(slot, partial);
+        if heap.len() < top_k {
+            heap.push(std::cmp::Reverse(ScoreKey(partial)));
+        } else if let Some(&std::cmp::Reverse(ScoreKey(worst))) = heap.peek() {
+            if partial > worst {
+                heap.pop();
+                heap.push(std::cmp::Reverse(ScoreKey(partial)));
+            }
+        }
+        // Sound early-out: the worst retained score already exceeds the
+        // largest contribution any remaining posting can add.
+        if heap.len() == top_k {
+            let worst = heap
+                .peek()
+                .map(|std::cmp::Reverse(ScoreKey(v))| *v)
+                .unwrap_or(f32::NEG_INFINITY);
+            if worst >= q_w * cursor.max_next_weight() {
+                break;
+            }
+        }
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(scores.into_iter().collect())
+}
+
 /// Estimate whether direct posting accumulation is cheaper than a full scan
 /// of live points. The persisted document frequency gives the selectivity of
 /// the rarest query term; a term present in most points makes posting
 /// accumulation more expensive than one filtered pass over the live set.
 /// The verdict only chooses an execution path — every path applies the full
 /// filter to each candidate.
-pub(crate) fn prefer_posting_scan(postings: &Postings, indices: &[u32], live: u64) -> bool {
+pub(crate) fn prefer_posting_scan(
+    postings: &Postings,
+    indices: &[u32],
+    live: u64,
+    filter_cardinality_max: Option<usize>,
+) -> bool {
     // An empty query has no posting hits at all; taking the posting path
     // yields an empty candidate set instead of a full scan of zero scores.
     if indices.is_empty() || live == 0 {
         return true;
     }
-    postings.max_document_frequency(indices) as u64 <= live.saturating_mul(2)
+    // A high-selectivity filter leaves very few candidates. Scanning those
+    // directly is cheaper than walking posting lists that ignore the filter
+    // and re-testing each hit. Qdrant uses a full-scan threshold on the
+    // cardinality upper bound; we mirror that with the same default.
+    const FULL_SCAN_THRESHOLD: usize = 5000;
+    if filter_cardinality_max.is_some_and(|max| max < FULL_SCAN_THRESHOLD) {
+        return false;
+    }
+    // Cost of the posting path scales with the total postings visited across
+    // all query terms, not the rarest single term. Sum document frequencies
+    // (deduplicated terms) and compare against the live set: a sum far above
+    // the live count means accumulation touches more entries than a filtered
+    // full scan would visit points, so prefer the scan. This fixes the old
+    // `max_df <= 2*live` test (df <= live made it almost always true).
+    let df_sum: u64 = indices
+        .iter()
+        .map(|term| postings.document_frequency(*term) as u64)
+        .sum();
+    df_sum <= live.saturating_mul(2)
 }
 
 /// Keep only the best `offset + limit` entries in score order, leaving the
@@ -244,4 +389,139 @@ fn max_sim(
         total += best;
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::postings::Postings;
+
+    fn postings_with(df_terms: &[(u32, u32)]) -> Postings {
+        let dir = tempfile::tempdir().unwrap();
+        // Keep the tempdir alive by leaking it: the test is short-lived and
+        // Postings holds mmap handles into the directory.
+        let path = dir.keep();
+        let p = Postings::open(&path, None).unwrap();
+        for (term, count) in df_terms {
+            for slot in 0..*count {
+                p.index(slot, &[*term], &[1.0]).unwrap();
+            }
+        }
+        p.flush(Some(1)).unwrap();
+        p
+    }
+
+    #[test]
+    fn idf_none_keeps_weights_unchanged() {
+        let p = postings_with(&[(1, 2)]);
+        let weights = apply_idf_weights(
+            SparseModifier::None,
+            &[1, 2],
+            &[0.5, 2.0],
+            &p,
+            100,
+        );
+        assert_eq!(weights, vec![0.5, 2.0]);
+    }
+
+    #[test]
+    fn idf_upweights_rare_terms_and_downweights_common_terms() {
+        // live=100: term 1 is rare (df=1), term 2 is common (df=90).
+        let p = postings_with(&[(1, 1), (2, 90)]);
+        let weights = apply_idf_weights(
+            SparseModifier::Idf,
+            &[1, 2],
+            &[1.0, 1.0],
+            &p,
+            100,
+        );
+        // idf(rare) = ln((100-1+0.5)/(1+0.5)+1) = ln(67.33) ~ 4.2
+        // idf(common) = ln((100-90+0.5)/(90+0.5)+1) = ln(1.116) ~ 0.11
+        assert!(
+            weights[0] > weights[1] * 10.0,
+            "rare term must dominate: {weights:?}"
+        );
+        assert!(weights[0] > 1.0, "rare term upweighted: {weights:?}");
+        assert!(weights[1] > 0.0 && weights[1] < 1.0);
+    }
+
+    #[test]
+    fn planner_prefers_full_scan_when_df_sum_exceeds_live() {
+        // One frequent term with df=100; Σdf = 100 > 2*live = 20.
+        let p = postings_with(&[(1, 100)]);
+        assert!(
+            !prefer_posting_scan(&p, &[1], 10, None),
+            "fat posting should prefer a full scan"
+        );
+    }
+
+    #[test]
+    fn planner_prefers_postings_for_rare_terms() {
+        let p = postings_with(&[(1, 1), (2, 2)]);
+        assert!(
+            prefer_posting_scan(&p, &[1, 2], 1000, None),
+            "rare terms should use postings"
+        );
+    }
+
+    #[test]
+    fn planner_prefers_full_scan_for_selective_filter() {
+        // Rare terms would normally take the posting path, but a filter whose
+        // cardinality upper bound is below the threshold must force a scan.
+        let p = postings_with(&[(1, 1), (2, 2)]);
+        assert!(!prefer_posting_scan(&p, &[1, 2], 1000, Some(42)));
+        assert!(!prefer_posting_scan(&p, &[1, 2], 1000, Some(4999)));
+        assert!(prefer_posting_scan(&p, &[1, 2], 1000, Some(5000)));
+    }
+
+    fn sorted_top(scores: Vec<(u32, f32)>, k: usize) -> Vec<(u32, f32)> {
+        let mut s = scores;
+        truncate_topk(&mut s, 0, k);
+        s
+    }
+
+    #[test]
+    fn pruned_single_term_dot_matches_exact_topk() {
+        // 200 slots, distinct weights so the early-out actually fires.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.keep();
+        let p = Postings::open(&path, None).unwrap();
+        for slot in 0..200u32 {
+            p.index(slot, &[7], &[(slot as f32) * 0.01]).unwrap();
+        }
+        p.flush(Some(1)).unwrap();
+
+        let exact = sparse_candidate_scores(&p, &HashMap::new(), &[7], &[1.0], DistanceMetric::Dot, None).unwrap();
+        let pruned = sparse_candidate_scores_pruned(
+            &p, &HashMap::new(), &[7], &[1.0], DistanceMetric::Dot, 10, None,
+        ).unwrap();
+        assert_eq!(sorted_top(exact, 10), sorted_top(pruned, 10));
+    }
+
+    #[test]
+    fn pruned_falls_back_exact_for_negative_or_multiterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.keep();
+        let p = Postings::open(&path, None).unwrap();
+        for slot in 0..20u32 {
+            p.index(slot, &[3, 4], &[1.0, 2.0]).unwrap();
+        }
+        p.flush(Some(1)).unwrap();
+        let exact_multi = sparse_candidate_scores(
+            &p, &HashMap::new(), &[3, 4], &[1.0, 1.0], DistanceMetric::Dot, None,
+        ).unwrap();
+        let via_pruned_multi = sparse_candidate_scores_pruned(
+            &p, &HashMap::new(), &[3, 4], &[1.0, 1.0], DistanceMetric::Dot, 5, None,
+        ).unwrap();
+        assert_eq!(sorted_top(exact_multi, 5), sorted_top(via_pruned_multi, 5));
+
+        // Negative query weight disables pruning: full candidate set returned.
+        let exact_neg = sparse_candidate_scores(
+            &p, &HashMap::new(), &[3], &[-1.0], DistanceMetric::Dot, None,
+        ).unwrap();
+        let via_pruned_neg = sparse_candidate_scores_pruned(
+            &p, &HashMap::new(), &[3], &[-1.0], DistanceMetric::Dot, 5, None,
+        ).unwrap();
+        assert_eq!(sorted_top(exact_neg, 20), sorted_top(via_pruned_neg, 20));
+    }
 }

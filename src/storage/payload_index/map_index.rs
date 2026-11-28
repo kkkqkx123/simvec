@@ -55,7 +55,11 @@ impl MapIndex {
                 .entry(key.clone())
                 .or_insert_with(|| bitvec![0; self.capacity]);
             if (slot as usize) >= bv.len() {
-                bv.resize(self.capacity, false);
+                // Grow to at least the requested slot; the manager also keeps
+                // its own capacity in sync, but sizing from `slot` here makes
+                // each index robust to a late append regardless of caller.
+                let needed = (slot as usize).saturating_add(1).max(self.capacity);
+                bv.resize(needed, false);
             }
             bv.set(slot as usize, true);
         }

@@ -75,6 +75,8 @@ impl NamedStore {
                                 .cloned()
                                 .unwrap_or_else(|| index.clone()),
                             quantization: config.quantization().cloned(),
+                            modifier: config.modifier().unwrap_or_default(),
+                            sparse_datatype: config.sparse_datatype().unwrap_or_default(),
                         },
                     )
                 })
@@ -154,6 +156,8 @@ impl NamedStore {
                         multi_config: space.multi_config,
                         index: space.index.clone(),
                         quantization: space.quantization.clone(),
+                        modifier: space.modifier,
+                        sparse_datatype: space.sparse_datatype,
                     },
                 )
             })
@@ -260,7 +264,70 @@ impl NamedStore {
         if last > floor {
             store.inner.lock().next_lsn = last.saturating_add(1);
         }
+        store.rebuild_payload_indexes();
         Ok(store)
+    }
+
+    /// Declare persisted field-index defs and rebuild contents from all live
+    /// points' payloads. Payload is shared across spaces, so one manager serves
+    /// the whole collection; slot keys are the global point slots.
+    pub(crate) fn rebuild_payload_indexes(&self) {
+        let mut inner = self.inner.lock();
+        self.rebuild_payload_indexes_in(&mut inner);
+    }
+
+    /// Rebuild field-index contents from `inner`'s live payloads, assuming the
+    /// caller already holds the inner lock (open and compaction paths).
+    fn rebuild_payload_indexes_in(&self, inner: &mut Inner) {
+        let defs = crate::storage::PayloadIndexManager::load_defs(&self.dir);
+        if defs.is_empty() {
+            return;
+        }
+        inner.payload_indexes = crate::storage::PayloadIndexManager::new();
+        let capacity = inner.points.len();
+        for def in &defs {
+            let _ = inner
+                .payload_indexes
+                .declare(&def.field, def.schema, capacity);
+        }
+        // Prefer a checkpointed content file bound to this generation+lsn;
+        // rebuild from live payloads when it is missing or stale.
+        let gen = self.generation.read();
+        let restored = crate::storage::PayloadIndexManager::load(&gen.path(), gen.id(), gen.lsn())
+            .is_some_and(|data| {
+                inner
+                    .payload_indexes
+                    .restore(data, gen.id(), gen.lsn())
+            });
+        drop(gen);
+        let live: Vec<u32> = (0..inner.points.len() as u32)
+            .filter(|slot| inner.points[*slot as usize].is_some())
+            .collect();
+        if restored {
+            // Fold live payloads in again to reflect any WAL replay after the
+            // checkpoint the restored file describes.
+            for slot in &live {
+                let payload = inner.points[*slot as usize]
+                    .as_ref()
+                    .and_then(|p| p.payload.clone());
+                inner.payload_indexes.register_slot(*slot, payload.as_ref());
+            }
+            return;
+        }
+        let payloads: std::collections::HashMap<u32, crate::types::Payload> = live
+            .iter()
+            .filter_map(|slot| {
+                inner.points[*slot as usize]
+                    .as_ref()
+                    .and_then(|p| p.payload.clone())
+                    .map(|payload| (*slot, payload))
+            })
+            .collect();
+        inner.payload_indexes.rebuild(
+            capacity,
+            |slot| payloads.get(&slot).cloned(),
+            live.into_iter(),
+        );
     }
 
     fn restore_snapshot(&self, snapshot: NamedSnapshot, rebuild_postings: bool) -> Result<()> {
@@ -462,6 +529,8 @@ impl NamedStore {
                             .dtype_map
                             .get(name)
                             .map_or(DtypeParams::default(), |(_, params)| *params),
+                        modifier: space.modifier,
+                        sparse_datatype: space.sparse_datatype,
                         segment_slots: DEFAULT_SEGMENT_SLOTS,
                     },
                 )
@@ -555,6 +624,11 @@ impl NamedStore {
         // point advances so a published generation always has a matching one.
         let generation_id = self.generation.read().id();
         self.write_spaces_manifest(&gen_dir, generation_id, lsn)?;
+        // Persist derived field-index contents bound to this generation+lsn;
+        // a stale/missing file is rebuilt from the authoritative payloads.
+        inner
+            .payload_indexes
+            .save(&gen_dir, generation_id, lsn)?;
         self.generation.write().set_lsn(lsn)?;
         self.wal.truncate_through(lsn)?;
         Ok(())
@@ -622,6 +696,7 @@ impl NamedStore {
         self.postings.store(Arc::new(open_postings(
             &data_dir, &self.spaces, Some(lsn),
         )?));
+        let next_generation_id = next_generation.id();
         *self.generation.write() = next_generation;
         inner.points = staged_state.points;
         inner.reverse = staged_state.reverse;
@@ -630,6 +705,10 @@ impl NamedStore {
         let new_ann = build_ann_map_open(&data_dir, &self.spaces, ann_capacity)?;
         self.ann.store(Arc::new(new_ann));
         self.rebuild_ann(&inner)?;
+        self.rebuild_payload_indexes_in(&mut inner);
+        inner
+            .payload_indexes
+            .save(&data_dir, next_generation_id, lsn)?;
 
         self.wal.truncate_through(lsn)?;
         old_generation.retire()?;
@@ -1054,6 +1133,7 @@ impl NamedStore {
         }
         if let Some(old_slot) = old_slot {
             inner.tombstone_slot(old_slot);
+            self.unregister_slot_index(inner, old_slot);
         }
         inner.reverse.insert_str(&id, slot);
         inner.points.push(Some(NamedPoint {
@@ -1064,6 +1144,7 @@ impl NamedStore {
             payload_blob: None,
         }));
         inner.live_count += 1;
+        self.sync_slot_index(inner, slot);
         Ok(())
     }
 
@@ -1124,6 +1205,7 @@ impl NamedStore {
             inner.index_view(&postings, space, slot, view)?;
         }
         inner.tombstone_slot(old_slot);
+        self.unregister_slot_index(inner, old_slot);
         inner.reverse.insert_str(&id, slot);
         inner.points.push(Some(NamedPoint {
             id: existing.id,
@@ -1133,6 +1215,7 @@ impl NamedStore {
             payload: existing.payload,
         }));
         inner.live_count += 1;
+        self.sync_slot_index(inner, slot);
         Ok(())
     }
 
@@ -1393,6 +1476,8 @@ fn build_space_meta(
                     },
                     dtype: config.dtype(),
                     dtype_params: DtypeParams::default(),
+                    modifier: config.modifier().unwrap_or_default(),
+                    sparse_datatype: config.sparse_datatype().unwrap_or_default(),
                     segment_slots: DEFAULT_SEGMENT_SLOTS,
                 },
             )
@@ -1482,7 +1567,11 @@ fn open_postings(
         let space_dir = dir.join("spaces").join(name).join(POSTINGS_DIR);
         postings.insert(
             name.clone(),
-            Arc::new(Postings::open(&space_dir, snapshot_lsn)?),
+            Arc::new(Postings::open_with_datatype(
+                &space_dir,
+                snapshot_lsn,
+                meta.sparse_datatype,
+            )?),
         );
     }
     Ok(postings)
