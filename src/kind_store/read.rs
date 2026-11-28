@@ -8,7 +8,9 @@ use crate::types::{
     PointId, SearchQuery, SearchResult, VectorData, VectorFilter, VectorKind, VectorPoint,
 };
 
-use super::{prefer_posting_scan, score_view, sparse_candidate_scores, truncate_topk, KindStore};
+use super::{
+    prefer_posting_scan, score_view_with_norm, sparse_candidate_scores, truncate_topk, KindStore,
+};
 
 impl KindStore {
     /// Collection kind served by this store.
@@ -107,7 +109,8 @@ impl KindStore {
             inner.points.capacity() as u64 * std::mem::size_of::<Option<super::KindPoint>>() as u64;
         let norms = (inner.norms.capacity() as u64) * (std::mem::size_of::<(u32, f32)>() as u64);
         let postings = self.postings.load().memory_bytes();
-        directory + norms + postings + self.blobs.load().mapped_bytes()
+        let arena = self.multi().map_or(0, |arena| arena.mapped_bytes());
+        directory + norms + postings + self.blobs.load().mapped_bytes() + arena
     }
 
     /// Number of live points matching `filter`. Pure read.
@@ -198,6 +201,19 @@ impl KindStore {
         // One borrow of the blob mapping for the whole scoring pass.
         let blobs_guard = self.blobs.load();
         let reader = blobs_guard.reader();
+        let arena_map = self.multi().and_then(|arena| arena.map());
+        let posting_scored = matches!(&owned, VectorData::Sparse { .. }) && !full_scan;
+        let query_norm = match (&owned, full_scan, self.distance) {
+            (VectorData::Sparse { values, .. }, true, crate::types::DistanceMetric::Cosine) => {
+                Some(values.iter().map(|v| v * v).sum::<f32>().sqrt())
+            }
+            _ => None,
+        };
+        let params = crate::distance::dtype::QuantParams {
+            scale: self.dtype_params.scale,
+            zero_point: self.dtype_params.zero_point,
+        };
+        let mut scratch = Vec::new();
         let mut scored: Vec<(u32, f32)> = Vec::new();
         for (slot, sparse_score) in candidates {
             if !accept(slot)? {
@@ -206,23 +222,29 @@ impl KindStore {
             let Some(point) = inner.points[slot as usize].as_ref() else {
                 continue;
             };
-            let Some(bytes) = reader.bytes(point.blob) else {
-                continue;
-            };
-            let params = crate::distance::dtype::QuantParams {
-                scale: self.dtype_params.scale,
-                zero_point: self.dtype_params.zero_point,
-            };
-            let mut scratch = Vec::new();
-            let Some(view) = crate::storage::point_blobs::view_for_score(
-                bytes, self.dtype, params, &mut scratch,
-            ) else {
-                continue;
-            };
-            let score = match &owned {
-                VectorData::Sparse { .. } if full_scan => score_view(&owned, &view, self.distance),
-                VectorData::Sparse { .. } => sparse_score,
-                _ => score_view(&owned, &view, self.distance),
+            let score = if posting_scored {
+                sparse_score
+            } else {
+                let view = if let (Some(map), VectorData::Multi(_)) = (&arena_map, &owned) {
+                    let flat = crate::storage::multi_arena::multi_slice(map, point.blob, self.dim)
+                        .ok_or_else(|| VectorSearchError::CorruptData(
+                            "multi vector references an invalid arena range".to_string(),
+                        ))?;
+                    crate::types::VectorView::Multi { flat, dim: self.dim }
+                } else {
+                    let bytes = reader.bytes(point.blob).ok_or_else(|| {
+                        VectorSearchError::CorruptData(
+                            "point references a missing vector blob".to_string(),
+                        )
+                    })?;
+                    crate::storage::point_blobs::view_for_score(
+                        bytes, self.dtype, params, &mut scratch,
+                    )
+                    .ok_or_else(|| {
+                        VectorSearchError::CorruptData("undecodable vector blob".to_string())
+                    })?
+                };
+                score_view_with_norm(&owned, &view, self.distance, query_norm)
             };
             // Online threshold pruning: a candidate below the bound never
             // enters the TopK selection, reducing work before the sort.
@@ -255,8 +277,7 @@ impl KindStore {
                     }
                 }
                 if with_vector {
-                    let bytes = reader.bytes(point.blob)?;
-                    let data = self.decode_blob_data(bytes).ok()?;
+                    let data = self.point_data(point.blob, arena_map.as_deref())?;
                     result = result.with_data(data);
                 }
                 Some(result)
@@ -271,6 +292,26 @@ impl KindStore {
         Ok(results)
     }
 
+    /// Decode one point's vector from either the multi arena or the blob
+    /// column. `arena_map` is loaded once per query/scroll.
+    fn point_data(
+        &self,
+        blob: crate::storage::point_blobs::BlobRef,
+        arena_map: Option<&memmap2::Mmap>,
+    ) -> Option<crate::types::VectorData> {
+        if let Some(map) = arena_map {
+            let flat =
+                crate::storage::multi_arena::multi_slice(map, blob, self.dim)?.to_vec();
+            return Some(crate::types::VectorData::Multi(
+                crate::types::MultiVector {
+                    flat,
+                    dim: self.dim,
+                },
+            ));
+        }
+        self.blobs.load().reader().to_data(blob)
+    }
+
     /// Fetch a point by id.
     pub fn get(&self, point_id: &PointId) -> Result<Option<VectorPoint>> {
         let inner = self.inner.lock();
@@ -280,12 +321,10 @@ impl KindStore {
         let Some(point) = inner.points[slot as usize].as_ref() else {
             return Ok(None);
         };
-        let blobs_guard = self.blobs.load();
-        let reader = blobs_guard.reader();
-        let Some(data) = reader.to_data(point.blob) else {
+        let arena_map = self.multi().and_then(|arena| arena.map());
+        let Some(data) = self.point_data(point.blob, arena_map.as_deref()) else {
             return Ok(None);
         };
-        drop(reader);
         Ok(Some(VectorPoint {
             id: point.id.clone(),
             vectors: BTreeMap::from([(crate::types::DEFAULT_VECTOR_NAME.to_string(), data)]),

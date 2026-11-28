@@ -618,11 +618,13 @@ pub(super) fn test_stale_ratio_tracks_overwrite_count() {
     // Each already-present insert bumps the count, so the ratio is count /
     // built_at_live_count. Magnitude no longer matters: the distance-delta
     // leg was removed with N1a (overwrites go to appended slots).
+    // `blobs(6)` yields 6 vectors per blob across two blobs = 12 live points.
+    let base = data.len() as f64;
     index.insert(0, &vectors[0], &mmaps, 64, 0);
-    assert!((index.stale_ratio() - 1.0 / 6.0).abs() < 1e-9);
+    assert!((index.stale_ratio() - 1.0 / base).abs() < 1e-9);
 
     index.insert(1, &vectors[1], &mmaps, 64, 0);
-    assert!((index.stale_ratio() - 2.0 / 6.0).abs() < 1e-9);
+    assert!((index.stale_ratio() - 2.0 / base).abs() < 1e-9);
 }
 
 #[test]

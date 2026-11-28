@@ -118,16 +118,17 @@ pub fn fuse_rankings(
                 .collect();
             for (weight, list) in normalized {
                 for result in list {
-                    merge_fused(&mut fused, result, weight);
+                    // The contribution is the normalized score times the
+                    // space weight; passing the bare weight would reduce DBSF
+                    // to a co-occurrence count and discard every score.
+                    let contribution = weight * result.score;
+                    merge_fused(&mut fused, result, contribution);
                 }
             }
         }
     }
     let mut ranked: Vec<(f32, SearchResult)> = fused.into_values().collect();
-    ranked.sort_unstable_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then_with(|| a.1.id.to_string().cmp(&b.1.id.to_string()))
-    });
+    ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
     ranked
         .into_iter()
         .skip(offset)

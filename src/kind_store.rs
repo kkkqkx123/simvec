@@ -32,6 +32,7 @@ mod tests;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use arc_swap::ArcSwap;
@@ -41,6 +42,7 @@ use crate::error::{Result, VectorSearchError};
 use crate::metrics::Metrics;
 use crate::storage::point_blobs::BlobRef;
 use crate::storage::postings::Postings;
+use crate::storage::multi_arena::MultiArena;
 use crate::storage::segmented_blobs::SegmentedBlobs;
 use crate::storage::{CollectionLock, Generation, IdMap, Wal};
 use crate::types::{Payload, PointId, StorageConfig, VectorKind};
@@ -52,7 +54,9 @@ mod state;
 mod write;
 
 pub(crate) use self::score::prefer_posting_scan;
+#[allow(unused_imports)]
 pub(crate) use self::score::score_view;
+pub(crate) use self::score::score_view_with_norm;
 pub(crate) use self::score::sparse_candidate_scores;
 pub(crate) use self::score::truncate_topk;
 pub use self::write::kind_upsert_record;
@@ -128,6 +132,9 @@ pub struct KindStore {
     payloads: ArcSwap<SegmentedBlobs>,
     /// Persisted sparse postings (`postings/`).
     postings: ArcSwap<Postings>,
+    /// Multi-vector arena: flattened sub-vectors plus per-point offsets.
+    /// `None` for sparse collections.
+    multi: ArcSwap<Option<Arc<MultiArena>>>,
 }
 
 impl KindStore {
@@ -135,6 +142,17 @@ impl KindStore {
     pub fn is_poisoned(&self) -> bool {
         self.generation_poisoned
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// (bytes, offset records) of the multi arena, for diagnostics/tests.
+    #[allow(dead_code)]
+    pub(crate) fn multi_stats(&self) -> (u64, u64) {
+        self.multi()
+            .map_or((0, 0), |arena| (arena.len(), arena.slots()))
+    }
+
+    pub(crate) fn multi(&self) -> Option<Arc<MultiArena>> {
+        self.multi.load_full().as_ref().clone()
     }
 
     fn ensure_not_poisoned(&self) -> Result<()> {
@@ -179,6 +197,9 @@ struct KindSnapshot {
     /// Length of `points.bin` this snapshot describes; `PointBlobs::open`
     /// drops anything beyond it.
     blobs_len: u64,
+    /// Number of offset records in the multi arena (0 for sparse).
+    #[serde(default)]
+    arena_slots: u64,
     /// Length of `payloads.bin` this snapshot describes.
     payloads_len: u64,
     points: Vec<KindSnapshotPoint>,

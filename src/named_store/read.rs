@@ -1,15 +1,17 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::error::{Result, VectorSearchError};
 use crate::filter;
 use crate::types::query::reject_exact_query_controls;
 use crate::types::{
-    PointId, SearchQuery, SearchResult, VectorData, VectorFilter, VectorPoint, VectorSpaceConfig,
+    PointId, SearchMode, SearchQuery, SearchResult, VectorData, VectorFilter, VectorPoint,
+    VectorSpaceConfig,
 };
 
-use super::{score_pair, sparse_scores, truncate_topk, NamedStore};
-use crate::storage::point_blobs::named_entries;
+use super::{score_pair_with_norm, sparse_scores, truncate_topk, NamedStore};
+
 
 impl NamedStore {
     /// Declared named-vector spaces.
@@ -74,10 +76,13 @@ impl NamedStore {
             .all(|space| space.was_restored())
     }
 
-    /// (bytes of the vector blob file, bytes of all posting buckets).
+    /// (bytes of the vector blob files plus Multi arenas, bytes of all
+    /// posting buckets).
     pub fn storage_bytes(&self) -> (u64, u64) {
+        let blob_bytes: u64 = self.blobs.load().values().map(|blobs| blobs.len()).sum();
+        let arena_bytes: u64 = self.multi.load().values().map(|arena| arena.len()).sum();
         (
-            self.blobs.load().len(),
+            blob_bytes + arena_bytes,
             self.postings
                 .load()
                 .values()
@@ -109,7 +114,42 @@ impl NamedStore {
             .values()
             .map(|space| space.memory_bytes())
             .sum();
-        directory + norms + postings + self.blobs.load().mapped_bytes()
+        let arena: u64 = self
+            .multi
+            .load()
+            .values()
+            .map(|arena| arena.mapped_bytes())
+            .sum();
+        directory
+            + norms
+            + postings
+            + self.blobs.load().values().map(|blobs| blobs.mapped_bytes()).sum::<u64>()
+            + arena
+    }
+
+    /// Decode one space's vector for result materialization. Multi spaces read
+    /// from their arena mapping; every other kind decodes the column blob.
+    /// `arena_maps` is loaded once per query/scroll.
+    fn data_of_space(
+        &self,
+        space: &str,
+        blob: crate::storage::point_blobs::BlobRef,
+        arena_maps: &std::collections::HashMap<String, Arc<memmap2::Mmap>>,
+    ) -> Option<crate::types::VectorData> {
+        if let (Some(map), Some(meta)) = (arena_maps.get(space), self.spaces.get(space)) {
+            let flat = crate::storage::multi_arena::multi_slice(map, blob, meta.vector_size)?
+                .to_vec();
+            return Some(crate::types::VectorData::Multi(
+                crate::types::MultiVector {
+                    flat,
+                    dim: meta.vector_size,
+                },
+            ));
+        }
+        let column = self.space_blobs(space);
+        let reader = column.reader();
+        let bytes = reader.bytes(blob)?;
+        self.decode_space_data(space, bytes)
     }
 
     /// Number of live points matching `filter`. Pure read.
@@ -237,10 +277,37 @@ impl NamedStore {
             }
         }
 
-        // One borrow of the blob mapping for the whole scoring pass.
-        let blobs_guard = self.blobs.load();
-        let reader = blobs_guard.reader();
+        // One borrow of the target column / arena for the whole scoring pass.
+        let space_blobs = self.space_blobs(target);
+        let reader = space_blobs.reader();
+        let arena_map = self.multi_of(target).and_then(|arena| arena.map());
+        let arena_maps = self.multi_maps();
+        let multi_dim = if arena_map.is_some() {
+            Some(space.vector_size)
+        } else {
+            None
+        };
         let space_index = self.order_of(target);
+        // The posting accumulator already produced the exact score for every
+        // candidate on this path. Decoding the point blob again would only
+        // re-read unrelated spaces and allocate, so skip it entirely.
+        let posting_scored = matches!(&owned, VectorData::Sparse { .. }) && !full_scan;
+        let query_norm = match (&owned, full_scan, metric) {
+            (VectorData::Sparse { values, .. }, true, crate::types::DistanceMetric::Cosine) => {
+                Some(values.iter().map(|v| v * v).sum::<f32>().sqrt())
+            }
+            _ => None,
+        };
+        let (dtype, dtype_params) = self
+            .dtype_map
+            .get(target)
+            .copied()
+            .unwrap_or((crate::types::VectorDataType::F32, Default::default()));
+        let params = crate::distance::dtype::QuantParams {
+            scale: dtype_params.scale,
+            zero_point: dtype_params.zero_point,
+        };
+        let mut scratch = Vec::new();
         let mut scored: Vec<(u32, f32)> = Vec::new();
         for (slot, sparse_score) in candidates {
             if !accept(slot)? {
@@ -253,35 +320,31 @@ impl NamedStore {
             let Some(index) = space_index else {
                 continue;
             };
-            let Some(blob_bytes) = reader.bytes(point.blob) else {
-                continue;
-            };
-            let (dtype, dtype_params) = self
-                .dtype_map
-                .get(target)
-                .copied()
-                .unwrap_or((crate::types::VectorDataType::F32, Default::default()));
-            let params = crate::distance::dtype::QuantParams {
-                scale: dtype_params.scale,
-                zero_point: dtype_params.zero_point,
-            };
-            // Locate the target space's encoded vector inside the named blob.
-            let entry = crate::storage::point_blobs::named_entries(blob_bytes)
-                .and_then(|entries| entries.into_iter().find(|(idx, _)| *idx == index))
-                .map(|(_, bytes)| bytes);
-            let Some(entry) = entry else {
-                continue;
-            };
-            let mut scratch = Vec::new();
-            let Some(stored) = crate::storage::point_blobs::view_for_score(
-                entry, dtype, params, &mut scratch,
-            ) else {
-                continue;
-            };
-            let score = match &owned {
-                VectorData::Sparse { .. } if full_scan => score_pair(&owned, &stored, metric),
-                VectorData::Sparse { .. } => sparse_score,
-                _ => score_pair(&owned, &stored, metric),
+            let score = if posting_scored {
+                sparse_score
+            } else {
+                let Some(blob) = point.blobs.get(&index) else {
+                    continue;
+                };
+                let stored = if let (Some(map), Some(dim)) = (&arena_map, multi_dim) {
+                    let Some(flat) =
+                        crate::storage::multi_arena::multi_slice(map, *blob, dim)
+                    else {
+                        continue;
+                    };
+                    crate::types::VectorView::Multi { flat, dim }
+                } else {
+                    let Some(entry) = reader.bytes(*blob) else {
+                        continue;
+                    };
+                    let Some(view) = crate::storage::point_blobs::view_for_score(
+                        entry, dtype, params, &mut scratch,
+                    ) else {
+                        continue;
+                    };
+                    view
+                };
+                score_pair_with_norm(&owned, &stored, metric, query_norm)
             };
             if threshold.is_some_and(|bound| score < bound) {
                 continue;
@@ -312,9 +375,8 @@ impl NamedStore {
                     }
                 }
                 if with_vector {
-                    let bytes = reader.bytes(point.blob)?;
-                    for (index, entry) in named_entries(bytes).unwrap_or_default() {
-                        let Some(space) = self.space_at(index) else {
+                    for (index, blob) in &point.blobs {
+                        let Some(space) = self.space_at(*index) else {
                             continue;
                         };
                         if query
@@ -324,7 +386,7 @@ impl NamedStore {
                         {
                             continue;
                         }
-                        if let Some(data) = self.decode_space_data(space, entry) {
+                        if let Some(data) = self.data_of_space(space, *blob, &arena_maps) {
                             result = result.with_named_vector(space, data);
                         }
                     }
@@ -348,13 +410,24 @@ impl NamedStore {
         // and per-target candidate budget; only the final paging is applied by
         // the query-layer fusion of these per-target rankings.
         let mut rankings: Vec<Vec<SearchResult>> = Vec::with_capacity(query.vectors.len());
+        // RRF/DBSF need candidates beyond the final page: each target gets a
+        // deeper budget, while offset is applied once after fusion.
+        let limit = query.effective_limit();
+        let budget = limit
+            .saturating_mul(4)
+            .max(limit.saturating_add(query.offset.unwrap_or(0)));
         for target in &query.vectors {
             let mut single = query.clone();
             single.vectors = vec![target.clone()];
+            single.offset = None;
+            match &mut single.search_mode {
+                Some(SearchMode::TopK(k)) | Some(SearchMode::KNN { k, .. }) => *k = budget,
+                Some(SearchMode::Range { max_results, .. }) => *max_results = Some(budget),
+                None => single.limit = budget,
+            }
             rankings.push(self.search(&single)?);
         }
         let config = query.fusion.clone().unwrap_or_default();
-        let limit = query.effective_limit();
         let offset = query.offset.unwrap_or(0);
         let results = crate::types::query::fuse_rankings(rankings, &config, offset, limit);
         self.metrics.record_search(
@@ -374,21 +447,16 @@ impl NamedStore {
         let Some(point) = inner.points[slot as usize].as_ref() else {
             return Ok(None);
         };
-        let blobs_guard = self.blobs.load();
-        let reader = blobs_guard.reader();
-        let Some(bytes) = reader.bytes(point.blob) else {
-            return Ok(None);
-        };
+        let arena_maps = self.multi_maps();
         let mut vectors = BTreeMap::new();
-        for (index, entry) in named_entries(bytes).unwrap_or_default() {
-            let Some(space) = self.space_at(index) else {
+        for (index, blob) in &point.blobs {
+            let Some(space) = self.space_at(*index) else {
                 continue;
             };
-            if let Some(data) = self.decode_space_data(space, entry) {
+            if let Some(data) = self.data_of_space(space, *blob, &arena_maps) {
                 vectors.insert(space.to_string(), data);
             }
         }
-        drop(reader);
         Ok(Some(VectorPoint {
             id: point.id.clone(),
             vectors,
@@ -439,6 +507,7 @@ impl NamedStore {
         };
         let with_payload = with_payload.unwrap_or(true);
         let with_vector = with_vector.unwrap_or(false);
+        let arena_maps = self.multi_maps();
         let mut points = Vec::new();
         let mut cursor = None;
         for slot in start_slot as usize..inner.points.len() {
@@ -451,17 +520,13 @@ impl NamedStore {
                 }
             }
             let vectors = if with_vector {
-                let blobs_guard = self.blobs.load();
-                let reader = blobs_guard.reader();
                 let mut vectors = BTreeMap::new();
-                if let Some(bytes) = reader.bytes(point.blob) {
-                    for (index, entry) in named_entries(bytes).unwrap_or_default() {
-                        let Some(space) = self.space_at(index) else {
-                            continue;
-                        };
-                        if let Some(data) = self.decode_space_data(space, entry) {
-                            vectors.insert(space.to_string(), data);
-                        }
+                for (index, blob) in &point.blobs {
+                    let Some(space) = self.space_at(*index) else {
+                        continue;
+                    };
+                    if let Some(data) = self.data_of_space(space, *blob, &arena_maps) {
+                        vectors.insert(space.to_string(), data);
                     }
                 }
                 vectors

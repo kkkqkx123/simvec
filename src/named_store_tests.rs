@@ -723,3 +723,303 @@ fn named_dense_space_builds_and_uses_ann_after_checkpoint() {
     // scores are recomputed exactly).
     assert_eq!(hits[0].id, PointId::from("p3"));
 }
+
+#[test]
+fn dbsf_uses_weighted_normalized_scores() {
+    use crate::types::{FusionConfig, SearchResult};
+
+    let first = vec![
+        SearchResult::new("strong", 1.0),
+        SearchResult::new("weak", 0.0),
+    ];
+    let second = vec![SearchResult::new("weak", 1.0)];
+    let fused = crate::types::query::fuse_rankings(
+        vec![first, second],
+        &FusionConfig::Dbsf {
+            weights: vec![10.0, 1.0],
+        },
+        0,
+        10,
+    );
+    // With a 10x weight, `strong` must win even though `weak` appears in
+    // both lists. Passing bare weights would make both score 11.0.
+    assert_eq!(fused[0].id, PointId::from("strong"));
+    assert!(fused[0].score > fused[1].score);
+}
+
+#[test]
+fn fused_search_applies_offset_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LocalVectorEngine::open(dir.path()).unwrap();
+    engine.create_collection("named", &named_config()).unwrap();
+    let points: Vec<_> = (0..5)
+        .map(|i| {
+            point(
+                &format!("p{i}"),
+                vec![1.0, 0.0, 0.0, 0.0],
+                vec![(0, 1.0), (i + 1, 1.0)],
+            )
+        })
+        .collect();
+    engine.upsert_batch("named", &points).unwrap();
+
+    let query = || {
+        named_query("text", VectorData::dense(vec![1.0, 0.0, 0.0, 0.0]))
+            .with_named_vector("keywords", VectorData::sparse(vec![0], vec![1.0]))
+    };
+    let mut paged_query = query();
+    paged_query.limit = 2;
+    let paged = engine.search("named", &paged_query.with_offset(2)).unwrap();
+    let mut full_query = query();
+    full_query.limit = 4;
+    let full = engine.search("named", &full_query).unwrap();
+    let expected: Vec<_> = full.iter().skip(2).map(|r| r.id.clone()).collect();
+    let actual: Vec<_> = paged.iter().map(|r| r.id.clone()).collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn partial_upsert_preserves_undeclared_spaces() {
+    use crate::types::{IndexConfig, VectorSpaceConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LocalVectorEngine::open(dir.path()).unwrap();
+    let mut config = named_config();
+    config.vectors.insert(
+        "image".to_string(),
+        VectorSpaceConfig::dense(4, DistanceMetric::Dot),
+    );
+    engine.create_collection("named", &config).unwrap();
+    let original = point("p1", vec![1.0, 0.0, 0.0, 0.0], vec![(1, 2.0)])
+        .with_named_vector("image", VectorData::dense(vec![0.0, 1.0, 0.0, 0.0]));
+    engine.upsert("named", original).unwrap();
+
+    let partial = VectorPoint::with_named(
+        "p1",
+        "text",
+        VectorData::dense(vec![0.0, 1.0, 0.0, 0.0]),
+    );
+    engine.upsert("named", partial).unwrap();
+
+    let fetched = engine.get("named", &PointId::from("p1")).unwrap().unwrap();
+    assert_eq!(fetched.vectors.len(), 3, "undeclared spaces must survive");
+    assert_eq!(
+        fetched.vectors["image"],
+        VectorData::dense(vec![0.0, 1.0, 0.0, 0.0])
+    );
+    assert_eq!(
+        fetched.vectors["keywords"],
+        VectorData::sparse(vec![1], vec![2.0])
+    );
+    let _ = IndexConfig::Flat;
+}
+
+#[test]
+fn mixed_collection_indexes_only_the_dense_space() {
+    use crate::types::{HnswConfig, IndexConfig, VectorSpaceConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LocalVectorEngine::open(dir.path()).unwrap();
+    let mut config = named_config();
+    // Collection tier stays Flat; only `text` asks for HNSW.
+    config.vectors.insert(
+        "text".to_string(),
+        VectorSpaceConfig::dense(4, DistanceMetric::Cosine)
+            .with_index(IndexConfig::Hnsw(HnswConfig::default())),
+    );
+    engine.create_collection("named", &config).unwrap();
+    let points: Vec<_> = (0..80u32)
+        .map(|i| {
+            point(
+                &format!("p{i}"),
+                vec![i as f32, 1.0, 0.0, 0.0],
+                vec![(i, 1.0)],
+            )
+        })
+        .collect();
+    engine.upsert_batch("named", &points).unwrap();
+    engine
+        .named_store("named")
+        .unwrap()
+        .unwrap()
+        .checkpoint()
+        .unwrap();
+
+    let store = engine.named_store("named").unwrap().unwrap();
+    let ann = store.ann.load();
+    assert!(ann.get("text").expect("dense space has ANN").is_trained());
+    assert!(!ann.contains_key("keywords"), "sparse space stays exact");
+    drop(ann);
+    drop(store);
+
+    let reopened = engine.named_store("named").unwrap().unwrap();
+    assert!(reopened.ann.load().get("text").unwrap().is_trained());
+}
+
+// Named multi-space arena -------------------------------------------------
+
+fn multi_spaces() -> BTreeMap<String, VectorSpaceConfig> {
+    let mut spaces = spaces();
+    spaces.insert(
+        "late".to_string(),
+        VectorSpaceConfig::multi(2, DistanceMetric::Dot, crate::types::MultiConfig::new(4)),
+    );
+    spaces
+}
+
+fn multi_point(id: &str, sub_vectors: Vec<Vec<f32>>) -> VectorPoint {
+    point(id, vec![1.0, 0.0, 0.0, 0.0], vec![(1, 1.0)])
+        .with_named_vector("late", VectorData::multi(sub_vectors))
+}
+
+#[test]
+fn named_multi_space_uses_arena_and_reuses_capacity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("named");
+    let storage = crate::types::StorageConfig::default();
+    let store =
+        NamedStore::create(&dir, "named", &multi_spaces(), None, &IndexConfig::Flat, &storage)
+            .unwrap();
+    // A Multi space must own an arena; dense/sparse spaces must not.
+    assert!(store.multi_of("late").is_some());
+    assert!(store.multi_of("text").is_none());
+    assert!(store.multi_of("keywords").is_none());
+
+    store
+        .upsert_batch(&[multi_point("p1", vec![vec![1.0, 0.0], vec![0.0, 1.0]])])
+        .unwrap();
+    let (len_after_first, slots_after_first) = store.multi_stats("late");
+    assert!(len_after_first > 0);
+    assert_eq!(slots_after_first, 1);
+
+    // Same id, same sub-vector count: the stable arena slot is reused and no
+    // new bytes are appended. The point slot still moves (sparse postings).
+    store
+        .upsert_batch(&[multi_point("p1", vec![vec![9.0, 8.0], vec![7.0, 6.0]])])
+        .unwrap();
+    assert_eq!(store.multi_stats("late"), (len_after_first, slots_after_first));
+
+    // Growing to three sub-vectors appends a larger region but keeps one slot.
+    store
+        .upsert_batch(&[multi_point(
+            "p1",
+            vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![0.5, 0.5]],
+        )])
+        .unwrap();
+    let (len_grown, slots_grown) = store.multi_stats("late");
+    assert!(len_grown > len_after_first);
+    assert_eq!(slots_grown, 1, "same id keeps one arena slot across growth");
+
+    // The latest value is what reads return, not an earlier reused region.
+    let fetched = store.get(&PointId::from("p1")).unwrap().unwrap();
+    assert_eq!(
+        fetched.vectors["late"],
+        VectorData::multi(vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![0.5, 0.5]])
+    );
+}
+
+#[test]
+fn named_multi_space_survives_checkpoint_reopen_and_compaction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("named");
+    let storage = crate::types::StorageConfig::default();
+    {
+        let store =
+            NamedStore::create(&dir, "named", &multi_spaces(), None, &IndexConfig::Flat, &storage)
+                .unwrap();
+        let points: Vec<_> = (0..6u32)
+            .map(|i| multi_point(&format!("p{i}"), vec![vec![i as f32, 0.0], vec![0.0, 1.0]]))
+            .collect();
+        store.upsert_batch(&points).unwrap();
+        store.checkpoint().unwrap();
+        // Create garbage: overwrite p0 several times, then compact.
+        for _ in 0..4 {
+            store
+                .upsert_batch(&[multi_point("p0", vec![vec![9.0, 0.0], vec![0.0, 9.0]])])
+                .unwrap();
+        }
+        store.compact().unwrap();
+    }
+    let reopened = NamedStore::open(&dir, &storage).unwrap();
+    assert_eq!(reopened.count(), 6);
+    // Compaction replaces every point's sub-vectors from the arena snapshot:
+    // p0 was overwritten to [9,0] and must be the top MaxSim hit.
+    let hits = reopened
+        .search(&named_query("late", VectorData::multi(vec![vec![9.0, 0.0]])))
+        .unwrap();
+    assert_eq!(hits.len(), 6);
+    assert_eq!(hits[0].id, PointId::from("p0"));
+    for i in 1..6u32 {
+        let fetched = reopened.get(&PointId::from(format!("p{i}"))).unwrap().unwrap();
+        assert_eq!(
+            fetched.vectors["late"],
+            VectorData::multi(vec![vec![i as f32, 0.0], vec![0.0, 1.0]])
+        );
+    }
+}
+
+#[test]
+fn named_multi_space_partial_upsert_keeps_undeclared_arena_space() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("named");
+    let storage = crate::types::StorageConfig::default();
+    let store =
+        NamedStore::create(&dir, "named", &multi_spaces(), None, &IndexConfig::Flat, &storage)
+            .unwrap();
+    store
+        .upsert_batch(&[multi_point("p1", vec![vec![1.0, 0.0], vec![0.0, 1.0]])])
+        .unwrap();
+    let before = store.multi_stats("late");
+
+    // Partial upsert only declares `text`; the Multi space must keep its arena
+    // blob and stable slot, not be re-encoded into a column.
+    let partial = VectorPoint::with_named(
+        "p1",
+        "text",
+        VectorData::dense(vec![0.0, 1.0, 0.0, 0.0]),
+    );
+    store.upsert_batch(&[partial]).unwrap();
+    assert_eq!(store.multi_stats("late"), before);
+
+    let fetched = store.get(&PointId::from("p1")).unwrap().unwrap();
+    assert_eq!(fetched.vectors.len(), 3);
+    assert_eq!(
+        fetched.vectors["late"],
+        VectorData::multi(vec![vec![1.0, 0.0], vec![0.0, 1.0]])
+    );
+    assert_eq!(
+        fetched.vectors["text"],
+        VectorData::dense(vec![0.0, 1.0, 0.0, 0.0])
+    );
+}
+
+#[test]
+fn named_multi_space_wal_replay_without_checkpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("named");
+    let storage = crate::types::StorageConfig::default();
+    {
+        let store =
+            NamedStore::create(&dir, "named", &multi_spaces(), None, &IndexConfig::Flat, &storage)
+                .unwrap();
+        // No checkpoint: both upserts live only in the WAL and must re-apply
+        // through the arena on open, reusing the same arena slot.
+        store
+            .upsert_batch(&[multi_point("p1", vec![vec![1.0, 0.0], vec![0.0, 1.0]])])
+            .unwrap();
+        store
+            .upsert_batch(&[multi_point("p1", vec![vec![3.0, 0.0], vec![0.0, 3.0]])])
+            .unwrap();
+    }
+    let reopened = NamedStore::open(&dir, &storage).unwrap();
+    assert_eq!(reopened.multi_stats("late").1, 1, "WAL replay reuses one slot");
+    let fetched = reopened.get(&PointId::from("p1")).unwrap().unwrap();
+    assert_eq!(
+        fetched.vectors["late"],
+        VectorData::multi(vec![vec![3.0, 0.0], vec![0.0, 3.0]])
+    );
+    let hits = reopened
+        .search(&named_query("late", VectorData::multi(vec![vec![3.0, 0.0]])))
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+}

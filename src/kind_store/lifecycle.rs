@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -9,6 +9,7 @@ use crate::error::{Result, VectorSearchError};
 use crate::metrics::Metrics;
 use crate::storage::point_blobs::BlobRef;
 use crate::storage::postings::Postings;
+use crate::storage::multi_arena::MultiArena;
 use crate::storage::segmented_blobs::{SegmentedBlobs, DEFAULT_SEGMENT_BYTES};
 use crate::storage::spaces_meta::{
     self, DtypeParams, SpaceMeta, SpacesManifest, DEFAULT_SEGMENT_SLOTS,
@@ -34,6 +35,7 @@ struct StagedKindState {
     reverse: IdMap,
     norms: HashMap<u32, f32>,
     blobs_len: u64,
+    arena_slots: u64,
     payloads_len: u64,
 }
 
@@ -85,7 +87,7 @@ impl KindStore {
         );
         spaces_meta::write(
             &data_dir,
-            &SpacesManifest::new(name, generation.id(), generation.lsn(), spaces, config.max_points),
+            &SpacesManifest::new(name, generation.id(), generation.lsn(), spaces, BTreeMap::from([(KIND_SPACE.to_string(), 0u16)]), config.max_points),
         )?;
         let seg_root = spaces_meta::segment_dir(&data_dir, KIND_SPACE, 0)
             .parent()
@@ -93,6 +95,11 @@ impl KindStore {
             .to_path_buf();
         let blobs = SegmentedBlobs::create(&seg_root, BLOBS_FILE, DEFAULT_SEGMENT_BYTES)?;
         let payloads = SegmentedBlobs::create(&seg_root, PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES)?;
+        let multi = if config.kind == crate::types::VectorKind::Multi {
+            Some(Arc::new(MultiArena::create(&arena_root(&data_dir))?))
+        } else {
+            None
+        };
         let postings = Postings::open(&data_dir.join("spaces").join(KIND_SPACE).join(POSTINGS_DIR), None)?;
         Ok(Arc::new(Self {
             dir: dir.to_path_buf(),
@@ -115,6 +122,7 @@ impl KindStore {
             blobs: arc_swap::ArcSwap::from(Arc::new(blobs)),
             payloads: arc_swap::ArcSwap::from(Arc::new(payloads)),
             postings: arc_swap::ArcSwap::from(Arc::new(postings)),
+            multi: arc_swap::ArcSwap::from_pointee(multi),
         }))
     }
 
@@ -183,6 +191,15 @@ impl KindStore {
             &data_dir.join("spaces").join(KIND_SPACE).join(POSTINGS_DIR),
             snapshot_lsn,
         )?;
+        let multi = if space.kind == crate::types::VectorKind::Multi {
+            Some(Arc::new(MultiArena::open(
+                &arena_root(&data_dir),
+                snapshot.as_ref().map_or(0, |snapshot| snapshot.blobs_len),
+                snapshot.as_ref().map_or(0, |snapshot| snapshot.arena_slots),
+            )?))
+        } else {
+            None
+        };
         // The dictionary is only usable when the same checkpoint wrote the
         // snapshot; otherwise every live point has to be re-inverted from its
         // blob (a crash between the two files, or a first-ever open).
@@ -208,6 +225,7 @@ impl KindStore {
             blobs: arc_swap::ArcSwap::from(Arc::new(blobs)),
             payloads: arc_swap::ArcSwap::from(Arc::new(payloads)),
             postings: arc_swap::ArcSwap::from(Arc::new(postings)),
+            multi: arc_swap::ArcSwap::from_pointee(multi),
         });
         if let Some(snapshot) = snapshot {
             store.restore_snapshot(snapshot, rebuild_postings)?;
@@ -233,17 +251,31 @@ impl KindStore {
             // logged, and re-validating them fully would decode every vector
             // this snapshot exists to avoid decoding.
             {
-                let blobs_guard = self.blobs.load();
-                let reader = blobs_guard.reader();
-                let view = reader.view(point.blob).ok_or_else(|| {
-                    VectorSearchError::CorruptData(format!(
-                        "snapshot slot {} references a missing vector blob",
-                        point.slot
-                    ))
-                })?;
-                self.check_view(&view)?;
-                if rebuild_postings {
-                    inner.index_view(&self.postings.load(), point.slot, view)?;
+                if let Some(arena) = self.multi().as_ref() {
+                    let map = arena.map().ok_or_else(|| {
+                        VectorSearchError::CorruptData("empty multi arena".to_string())
+                    })?;
+                    let flat = crate::storage::multi_arena::multi_slice(&map, point.blob, self.dim)
+                        .ok_or_else(|| {
+                            VectorSearchError::CorruptData(format!(
+                                "snapshot slot {} references a missing multi vector",
+                                point.slot
+                            ))
+                        })?;
+                    self.check_view(&crate::types::VectorView::Multi { flat, dim: self.dim })?;
+                } else {
+                    let blobs_guard = self.blobs.load();
+                    let reader = blobs_guard.reader();
+                    let view = reader.view(point.blob).ok_or_else(|| {
+                        VectorSearchError::CorruptData(format!(
+                            "snapshot slot {} references a missing vector blob",
+                            point.slot
+                        ))
+                    })?;
+                    self.check_view(&view)?;
+                    if rebuild_postings {
+                        inner.index_view(&self.postings.load(), point.slot, view)?;
+                    }
                 }
             }
             inner.reverse.insert_str(&point.id, point.slot);
@@ -283,13 +315,17 @@ impl KindStore {
     pub(super) fn checkpoint_from_locked(&self, inner: &mut Inner) -> Result<()> {
         let lsn = inner.next_lsn.saturating_sub(1);
         self.blobs.load().sync()?;
+        if let Some(arena) = self.multi().as_ref() {
+            arena.sync()?;
+        }
         // The manifest carries `lsn`: it is the promise that these postings
         // describe exactly the snapshot written below.
         self.postings.load().flush(Some(lsn))?;
         self.checkpoint_payloads(inner)?;
         let snapshot = KindSnapshot {
             lsn,
-            blobs_len: self.blobs.load().len(),
+            blobs_len: self.multi().as_ref().map_or_else(|| self.blobs.load().len(), |arena| arena.len()),
+            arena_slots: self.multi().as_ref().map_or(0, |arena| arena.slots()),
             payloads_len: self.payloads.load().len(),
             points: inner
                 .points
@@ -334,7 +370,7 @@ impl KindStore {
         );
         spaces_meta::write(
             &gen_dir,
-            &SpacesManifest::new(&self.name, self.generation.read().id(), lsn, spaces, self.max_points),
+            &SpacesManifest::new(&self.name, self.generation.read().id(), lsn, spaces, BTreeMap::from([(KIND_SPACE.to_string(), 0u16)]), self.max_points),
         )?;
         // Bind the WAL watermark to this generation before it can be advanced.
         self.generation.write().set_lsn(lsn)?;
@@ -381,7 +417,16 @@ impl KindStore {
             &staged.path().join("spaces").join(KIND_SPACE).join(POSTINGS_DIR),
             Some(lsn),
         )?;
-        drop((blobs, payloads, postings));
+        let staged_arena = if self.multi().is_some() {
+            Some(MultiArena::open(
+                &arena_root(staged.path()),
+                staged_state.blobs_len,
+                staged_state.arena_slots,
+            )?)
+        } else {
+            None
+        };
+        drop((blobs, payloads, postings, staged_arena));
         let old_generation = self.generation.read().clone();
         let next_generation = old_generation.clone().publish(staged, lsn)?;
         self.generation_poisoned
@@ -396,6 +441,13 @@ impl KindStore {
         self.blobs.store(Arc::new(SegmentedBlobs::open(
             &seg_root, BLOBS_FILE, DEFAULT_SEGMENT_BYTES, staged_state.blobs_len,
         )?));
+        if self.multi().is_some() {
+            self.multi.store(Arc::new(Some(Arc::new(MultiArena::open(
+                &arena_root(&data_dir),
+                staged_state.blobs_len,
+                staged_state.arena_slots,
+            )?))));
+        }
         self.payloads.store(Arc::new(SegmentedBlobs::open(
             &seg_root, PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES, staged_state.payloads_len,
         )?));
@@ -432,6 +484,11 @@ impl KindStore {
             .to_path_buf();
         let staging_blobs = SegmentedBlobs::create(&staging_seg_root, BLOBS_FILE, DEFAULT_SEGMENT_BYTES)?;
         let staging_payloads = SegmentedBlobs::create(&staging_seg_root, PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES)?;
+        let staging_arena = if self.multi().is_some() {
+            Some(MultiArena::create(&arena_root(dir))?)
+        } else {
+            None
+        };
         let postings = Postings::open(&dir.join("spaces").join(KIND_SPACE).join(POSTINGS_DIR), None)?;
         let mut points = Vec::with_capacity(inner.live_count as usize);
         let mut reverse = IdMap::with_capacity(inner.live_count as usize);
@@ -440,6 +497,7 @@ impl KindStore {
         {
             let old_blobs = self.blobs.load();
             let old_reader = old_blobs.reader();
+            let old_map = self.multi().and_then(|arena| arena.map());
             for (old_slot, point) in inner.points.iter().enumerate() {
                 let Some(point) = point else { continue };
                 let slot = points.len() as u32;
@@ -452,7 +510,16 @@ impl KindStore {
                 if let Some(norm) = inner.norms.get(&(old_slot as u32)) {
                     norms.insert(slot, *norm);
                 }
-                let blob = staging_blobs.append(bytes)?;
+                let blob = if let (Some(arena), Some(map)) = (&staging_arena, &old_map) {
+                    let flat = crate::storage::multi_arena::multi_slice(map, point.blob, self.dim)
+                        .ok_or_else(|| VectorSearchError::CorruptData(format!(
+                            "point {} references a missing multi vector during compaction",
+                            point.id
+                        )))?;
+                    arena.put(slot, self.dim, flat)?
+                } else {
+                    staging_blobs.append(bytes)?
+                };
                 let payload_blob = match &point.payload {
                     Some(payload) => Some(staging_payloads.append(&serde_json::to_vec(payload)?)?),
                     None => None,
@@ -475,12 +542,16 @@ impl KindStore {
             }
         }
         staging_blobs.sync()?;
+        if let Some(arena) = &staging_arena {
+            arena.sync()?;
+        }
         staging_payloads.sync()?;
         postings.flush(Some(lsn))?;
 
         let snapshot = KindSnapshot {
             lsn,
-            blobs_len: staging_blobs.len(),
+            blobs_len: staging_arena.as_ref().map_or_else(|| staging_blobs.len(), |arena| arena.len()),
+            arena_slots: staging_arena.as_ref().map_or(0, |arena| arena.slots()),
             payloads_len: staging_payloads.len(),
             points: points
                 .iter()
@@ -518,13 +589,14 @@ impl KindStore {
         );
         spaces_meta::write(
             &dir,
-            &SpacesManifest::new(&self.name, staged.id(), lsn, spaces, self.max_points),
+            &SpacesManifest::new(&self.name, staged.id(), lsn, spaces, BTreeMap::from([(KIND_SPACE.to_string(), 0u16)]), self.max_points),
         )?;
         Ok(StagedKindState {
             points,
             reverse,
             norms,
             blobs_len: snapshot.blobs_len,
+            arena_slots: snapshot.arena_slots,
             payloads_len: snapshot.payloads_len,
         })
     }
@@ -651,32 +723,47 @@ impl KindStore {
             .as_ref()
             .map(|p| serde_json::from_str(p))
             .transpose()?;
-        // Idempotent overwrite: a replayed or repeated upsert of the same id
-        // replaces the stored point (the old slot is tombstoned, leaving its
-        // bytes and postings for compaction to reclaim).
-        if let Some(slot) = inner.reverse.get_str(&id) {
-            inner.tombstone_slot(slot);
-        }
-        let slot = inner.points.len() as u32;
+        // Sparse overwrites allocate a new slot and tombstone the old one:
+        // postings are keyed by slot. Multi has no postings and its arena can
+        // reuse capacity in place, so an existing id keeps its slot.
+        let existing = inner.reverse.get_str(&id);
+        let reuse_slot = self.multi().is_some() && existing.is_some();
+        let slot = if reuse_slot {
+            existing.expect("checked above")
+        } else {
+            if let Some(slot) = existing {
+                inner.tombstone_slot(slot);
+            }
+            inner.points.len() as u32
+        };
         let params = crate::distance::dtype::QuantParams {
             scale: self.dtype_params.scale,
             zero_point: self.dtype_params.zero_point,
         };
-        let (encoded, _) = crate::storage::point_blobs::encode_vector_typed(
-            &data, self.dtype, params,
-        )?;
-        let blob = self.blobs.load().append(&encoded)?;
+        let blob = if let (Some(arena), VectorData::Multi(multi)) = (self.multi(), &data) {
+            arena.put(slot, self.dim, &multi.flat)?
+        } else {
+            let (encoded, _) = crate::storage::point_blobs::encode_vector_typed(
+                &data, self.dtype, params,
+            )?;
+            self.blobs.load().append(&encoded)?
+        };
         if let VectorData::Sparse { indices, values } = &data {
             inner.index_sparse(&self.postings.load(), slot, indices, values)?;
         }
         inner.reverse.insert_str(&id, slot);
-        inner.points.push(Some(KindPoint {
+        let point = KindPoint {
             id: PointId::from(id),
             blob,
             payload,
             payload_blob: None,
-        }));
-        inner.live_count += 1;
+        };
+        if reuse_slot {
+            inner.points[slot as usize] = Some(point);
+        } else {
+            inner.points.push(Some(point));
+            inner.live_count += 1;
+        }
         Ok(())
     }
 
@@ -747,4 +834,11 @@ impl KindStore {
         }
         Ok(())
     }
+}
+
+fn arena_root(gen_dir: &Path) -> PathBuf {
+    spaces_meta::segment_dir(gen_dir, KIND_SPACE, 0)
+        .parent()
+        .expect("segment dir has a parent")
+        .join("arena")
 }

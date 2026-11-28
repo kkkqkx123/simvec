@@ -25,6 +25,7 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::error::{Result, VectorSearchError};
 use crate::metrics::Metrics;
+use crate::storage::multi_arena::MultiArena;
 use crate::storage::point_blobs::BlobRef;
 use crate::storage::postings::Postings;
 use crate::storage::segmented_blobs::SegmentedBlobs;
@@ -38,7 +39,7 @@ mod score;
 mod state;
 mod write;
 
-pub(crate) use self::score::score_pair;
+pub(crate) use self::score::score_pair_with_norm;
 pub(crate) use self::score::sparse_scores;
 pub use self::write::named_upsert_record;
 pub(crate) use crate::kind_store::truncate_topk;
@@ -48,7 +49,16 @@ pub(crate) use crate::kind_store::truncate_topk;
 #[derive(Debug, Clone)]
 struct NamedPoint {
     id: PointId,
-    blob: BlobRef,
+    /// One append-only handle per space (keyed by the persisted space index).
+    /// Columns are independent, so patching one space never rewrites another.
+    /// For a Multi space this `BlobRef` points into that space's `MultiArena`
+    /// (`off` = byte offset in `vectors.bin`, `len` = sub-vector count).
+    blobs: BTreeMap<u16, BlobRef>,
+    /// Stable arena slot per Multi space (keyed by the persisted space index).
+    /// Kept separate from the point slot: a mixed collection reallocates point
+    /// slots on every upsert for sparse postings, but a Multi space can reuse
+    /// its arena capacity in place as long as the point id is unchanged.
+    arena_slots: BTreeMap<u16, u32>,
     payload: Option<Payload>,
     /// Handle to the committed JSON bytes in `payloads.bin`; `None` until the
     /// current payload has been checkpointed.
@@ -97,6 +107,10 @@ struct NamedSpaceMeta {
     distance: crate::types::DistanceMetric,
     #[serde(default)]
     multi_config: Option<crate::types::MultiConfig>,
+    /// Per-space index selection; dense spaces may own an HNSW graph.
+    index: crate::types::IndexConfig,
+    #[serde(default)]
+    quantization: Option<crate::types::QuantizationConfig>,
 }
 
 /// One checkpointed point. The vector map is referenced through `blob`: the
@@ -105,7 +119,12 @@ struct NamedSpaceMeta {
 struct NamedSnapshotPoint {
     slot: u32,
     id: String,
-    blob: BlobRef,
+    /// Per-space vector handles, keyed by the persisted space index.
+    blobs: Vec<(u16, BlobRef)>,
+    /// Stable arena slot of each Multi space (space index -> slot). Older
+    /// snapshots omit it because Multi spaces lived in the blob column.
+    #[serde(default)]
+    arena_slots: Vec<(u16, u32)>,
     /// Handle into `payloads.bin`, not an inlined JSON string.
     payload: Option<BlobRef>,
     /// Sparse norms by space index, so scoring needs no blob reads at open.
@@ -116,8 +135,15 @@ struct NamedSnapshotPoint {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct NamedSnapshot {
     lsn: u64,
-    /// Length of `points.bin` this snapshot describes.
-    blobs_len: u64,
+    /// Committed length of each space's `points.bin`.
+    blob_lens: Vec<(String, u64)>,
+    /// Committed vector-byte length of each Multi space's arena. Absent in
+    /// snapshots written before Multi spaces moved into arenas.
+    #[serde(default)]
+    arena_lens: Vec<(String, u64)>,
+    /// Number of offset records in each Multi space's arena.
+    #[serde(default)]
+    arena_slots: Vec<(String, u64)>,
     /// Length of `payloads.bin` this snapshot describes.
     payloads_len: u64,
     points: Vec<NamedSnapshotPoint>,
@@ -145,8 +171,8 @@ pub struct NamedStore {
     metrics: Metrics,
     /// Published data generation. Its lsn bounds WAL replay.
     generation: RwLock<Generation>,
-    /// Segmented append-only vector bytes.
-    blobs: ArcSwap<SegmentedBlobs>,
+    /// Segmented append-only vector bytes, one column per space.
+    blobs: ArcSwap<BTreeMap<String, Arc<SegmentedBlobs>>>,
     /// Segmented append-only JSON payload bytes.
     payloads: ArcSwap<SegmentedBlobs>,
     /// Sparse postings per space, keyed by space name. Dense and multi spaces
@@ -156,9 +182,11 @@ pub struct NamedStore {
     /// on Flat or non-dense kinds have no entry and use exact scan. Swapped as
     /// a whole on compaction so readers never see a half-rebuilt set.
     ann: ArcSwap<BTreeMap<String, Arc<SpaceAnn>>>,
-    /// Collection-level index tier applied to dense spaces (named layouts
-    /// share one tier across their dense spaces; sparse/multi stay exact).
-    index: crate::types::IndexConfig,
+    /// Per-space Multi-vector arenas. Dense and sparse spaces have no entry.
+    /// Holds flattened sub-vectors plus per-point `{offset,count,capacity}`
+    /// records so updates reuse capacity in place. Swapped as a whole on
+    /// compaction so a query sees one consistent set of mappings.
+    multi: ArcSwap<BTreeMap<String, Arc<MultiArena>>>,
     /// Per-space element storage type and its affine parameters. Dense spaces
     /// may use f16/uint8/binary; sparse/multi stay f32.
     dtype_map: BTreeMap<
@@ -221,5 +249,38 @@ impl NamedStore {
     /// Postings of one space, if it is sparse.
     fn postings_of(&self, space: &str) -> Option<Arc<Postings>> {
         self.postings.load_full().get(space).cloned()
+    }
+
+    /// Vector column of one space. The map is published atomically on
+    /// compaction, so a single load is consistent for a whole query.
+    pub(crate) fn space_blobs(&self, space: &str) -> Arc<SegmentedBlobs> {
+        self.blobs
+            .load_full()
+            .get(space)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing vector column for space {space}"))
+    }
+
+    /// Multi-vector arena of one space, if it is a Multi space. The map is
+    /// published atomically on compaction, so a single load is consistent for
+    /// a whole query.
+    pub(crate) fn multi_of(&self, space: &str) -> Option<Arc<MultiArena>> {
+        self.multi.load_full().get(space).cloned()
+    }
+
+    /// (arena byte length, offset record count) of one Multi space, for
+    /// diagnostics and tests.
+    #[allow(dead_code)]
+    pub(crate) fn multi_stats(&self, space: &str) -> (u64, u64) {
+        self.multi_of(space).map_or((0, 0), |arena| (arena.len(), arena.slots()))
+    }
+
+    /// One current mapping per Multi space, for a whole query/restore pass.
+    pub(crate) fn multi_maps(&self) -> std::collections::HashMap<String, Arc<memmap2::Mmap>> {
+        self.multi
+            .load_full()
+            .iter()
+            .filter_map(|(name, arena)| arena.map().map(|map| (name.clone(), map)))
+            .collect()
     }
 }

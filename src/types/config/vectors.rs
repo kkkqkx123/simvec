@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{CollectionConfig, DistanceMetric, IndexConfig, VectorDataType};
+use super::{CollectionConfig, DistanceMetric, IndexConfig, QuantizationConfig, VectorDataType};
 
 /// Name of the single vector space in a non-named collection. Named layouts
 /// use their own explicit names; the default name keeps the dense storage and
@@ -70,6 +70,15 @@ pub enum VectorSpaceConfig {
         /// Element encoding. Defaults to f32 for backwards compatibility.
         #[serde(default)]
         dtype: VectorDataType,
+        /// Per-space ANN tier. `None` inherits the collection tier, which
+        /// keeps single-space configs unchanged while allowing a mixed
+        /// collection to index only its dense spaces.
+        #[serde(default)]
+        index: Option<IndexConfig>,
+        /// Per-space quantization override. `None` inherits the collection
+        /// default; sparse and multi spaces reject any quantization.
+        #[serde(default)]
+        quantization: Option<QuantizationConfig>,
     },
     Sparse {
         distance: DistanceMetric,
@@ -83,6 +92,8 @@ impl VectorSpaceConfig {
             distance,
             multi_config: None,
             dtype: VectorDataType::F32,
+            index: None,
+            quantization: None,
         }
     }
 
@@ -93,6 +104,8 @@ impl VectorSpaceConfig {
             distance,
             multi_config: None,
             dtype,
+            index: None,
+            quantization: None,
         }
     }
 
@@ -102,6 +115,8 @@ impl VectorSpaceConfig {
             distance,
             multi_config: Some(config),
             dtype: VectorDataType::F32,
+            index: None,
+            quantization: None,
         }
     }
 
@@ -141,6 +156,41 @@ impl VectorSpaceConfig {
         match self {
             Self::Dense { vector_size, .. } => *vector_size,
             Self::Sparse { .. } => SPARSE_DIM_BOUND,
+        }
+    }
+
+    /// Attach a per-space ANN tier to a dense space.
+    pub fn with_index(mut self, index: IndexConfig) -> Self {
+        if let Self::Dense { index: slot, .. } = &mut self {
+            *slot = Some(index);
+        }
+        self
+    }
+
+    /// Attach a per-space quantization override to a dense space.
+    pub fn with_quantization(mut self, quantization: QuantizationConfig) -> Self {
+        if let Self::Dense {
+            quantization: slot, ..
+        } = &mut self
+        {
+            *slot = Some(quantization);
+        }
+        self
+    }
+
+    /// Per-space ANN tier; sparse spaces have none.
+    pub fn index(&self) -> Option<&IndexConfig> {
+        match self {
+            Self::Dense { index, .. } => index.as_ref(),
+            Self::Sparse { .. } => None,
+        }
+    }
+
+    /// Per-space quantization override; sparse spaces have none.
+    pub fn quantization(&self) -> Option<&QuantizationConfig> {
+        match self {
+            Self::Dense { quantization, .. } => quantization.as_ref(),
+            Self::Sparse { .. } => None,
         }
     }
 

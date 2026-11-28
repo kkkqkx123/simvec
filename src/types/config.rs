@@ -139,12 +139,20 @@ impl CollectionConfig {
             ));
         }
         for (name, space) in &self.vectors {
+            // `_payloads` is the reserved directory for named collections'
+            // payload stream; a space with that name would collide on disk.
+            if name == "_payloads" {
+                return Err(VectorSearchError::InvalidConfig(
+                    "space name \"_payloads\" is reserved".to_string(),
+                ));
+            }
             match space {
                 VectorSpaceConfig::Dense {
                     vector_size,
                     distance,
                     multi_config,
                     dtype,
+                    ..
                 } => {
                     if *vector_size == 0 {
                         return Err(VectorSearchError::InvalidConfig(format!(
@@ -173,9 +181,15 @@ impl CollectionConfig {
         // sparse uses posting + exact and multi uses MaxSim, neither of which
         // has an ANN graph or a quantization codebook. Validate per space so a
         // named collection may mix an ANN dense space with an exact sparse one.
-        let ann = !matches!(self.index, IndexConfig::Flat);
-        let quantized = self.quantization_config.is_some();
         for (name, space) in &self.vectors {
+            // Per-space settings override the collection tier. This lets a
+            // mixed collection keep a sparse space on Flat while a dense
+            // space still owns an ANN graph.
+            let ann = !matches!(
+                space.index().unwrap_or(&self.index),
+                IndexConfig::Flat
+            );
+            let quantized = space.quantization().or(self.quantization_config.as_ref()).is_some();
             if space.kind() != VectorKind::Dense && ann {
                 return Err(VectorSearchError::InvalidConfig(format!(
                     "space {name:?} is {} and does not support ANN indexes; use IndexConfig::Flat",

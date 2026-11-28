@@ -38,7 +38,9 @@ use super::snapshot;
 
 /// File name of the space manifest inside a generation directory.
 pub(crate) const SPACES_META_FILE: &str = "spaces.json";
-const SPACES_FORMAT_VERSION: u32 = 1;
+/// v2 adds per-space index/quantization (v1 wrote them but fixed the index to
+/// the collection tier) and the persisted `name -> u16` space index map.
+const SPACES_FORMAT_VERSION: u32 = 2;
 
 /// Slots covered by one physical segment of a space.
 ///
@@ -84,6 +86,10 @@ pub(crate) struct SpacesManifest {
     pub lsn: u64,
     /// Declared spaces in stable BTreeMap order.
     pub spaces: BTreeMap<String, SpaceMeta>,
+    /// Persisted blob key for every space. Derived from declaration order in
+    /// earlier builds; writing it down makes the format stable across space
+    /// additions and migrations.
+    pub space_order: BTreeMap<String, u16>,
     /// Admission cap mirrored from the collection configuration.
     #[serde(default)]
     pub max_points: Option<u64>,
@@ -95,6 +101,7 @@ impl SpacesManifest {
         generation: u64,
         lsn: u64,
         spaces: BTreeMap<String, SpaceMeta>,
+        space_order: BTreeMap<String, u16>,
         max_points: Option<u64>,
     ) -> Self {
         Self {
@@ -103,6 +110,7 @@ impl SpacesManifest {
             generation,
             lsn,
             spaces,
+            space_order,
             max_points,
         }
     }
@@ -126,6 +134,29 @@ impl SpacesManifest {
                     "space {name:?} has zero segment_slots"
                 )));
             }
+        }
+        if self.space_order.len() != self.spaces.len() {
+            return Err(VectorSearchError::CorruptData(
+                "space_order does not cover exactly the declared spaces".to_string(),
+            ));
+        }
+        let mut indices: Vec<u16> = self
+            .space_order
+            .iter()
+            .map(|(name, index)| {
+                if !self.spaces.contains_key(name) {
+                    return Err(VectorSearchError::CorruptData(format!(
+                        "space_order names undeclared space {name:?}"
+                    )));
+                }
+                Ok(*index)
+            })
+            .collect::<Result<_>>()?;
+        indices.sort_unstable();
+        if indices.iter().enumerate().any(|(i, index)| *index as usize != i) {
+            return Err(VectorSearchError::CorruptData(
+                "space_order indices are not a dense 0..N range".to_string(),
+            ));
         }
         Ok(())
     }

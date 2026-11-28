@@ -263,9 +263,17 @@ impl NamedStore {
                     vectors,
                     payload,
                 } => {
-                    self.validate_vectors(vectors)?;
                     validate_payload(payload.as_deref())?;
-                    if !is_live(id, &present, &absent) {
+                    let live = is_live(id, &present, &absent);
+                    // An existing point may be upserted with a subset of its
+                    // spaces; undeclared spaces are preserved. A new point
+                    // must declare every space so no silent gap is possible.
+                    if live {
+                        self.validate_patch(vectors)?;
+                    } else {
+                        self.validate_vectors(vectors)?;
+                    }
+                    if !live {
                         if let Some(cap) = self.max_points {
                             if projected_live >= cap {
                                 return Err(VectorSearchError::CapacityExceeded {

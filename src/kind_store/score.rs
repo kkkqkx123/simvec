@@ -5,10 +5,22 @@ use crate::storage::postings::Postings;
 use crate::types::{DistanceMetric, VectorData, VectorView};
 
 /// Score a query against a stored vector borrowed from the blob file.
+#[allow(dead_code)]
 pub(crate) fn score_view(
     query: &VectorData,
     stored: &VectorView<'_>,
     metric: crate::types::DistanceMetric,
+) -> f32 {
+    score_view_with_norm(query, stored, metric, None)
+}
+
+/// Same as [`score_view`], but lets a full-scan caller pass a query norm that
+/// was computed once per query instead of once per candidate.
+pub(crate) fn score_view_with_norm(
+    query: &VectorData,
+    stored: &VectorView<'_>,
+    metric: crate::types::DistanceMetric,
+    query_norm: Option<f32>,
 ) -> f32 {
     match (query, stored) {
         (
@@ -20,7 +32,7 @@ pub(crate) fn score_view(
                 indices: d_idx,
                 values: d_val,
             },
-        ) => sparse_score(q_idx, q_val, d_idx, d_val, metric),
+        ) => sparse_score_with_norm(q_idx, q_val, d_idx, d_val, metric, query_norm),
         (VectorData::Multi(q), VectorView::Multi { flat, dim }) => max_sim(q, flat, *dim, metric),
         (VectorData::Dense(q), VectorView::Dense(d)) => dense_similarity(q, d, metric),
         _ => 0.0,
@@ -133,12 +145,31 @@ pub(crate) fn truncate_topk(scored: &mut Vec<(u32, f32)>, offset: usize, limit: 
 /// `Dot` returns the raw weighted overlap; `Cosine` divides it by both
 /// vector norms. Other metrics are rejected by collection validation and
 /// never reach this function.
+#[allow(dead_code)]
 pub(crate) fn sparse_score(
     q_idx: &[u32],
     q_val: &[f32],
     d_idx: &[u32],
     d_val: &[f32],
     metric: crate::types::DistanceMetric,
+) -> f32 {
+    let query_norm = if metric == crate::types::DistanceMetric::Cosine {
+        Some(q_val.iter().map(|v| v * v).sum::<f32>().sqrt())
+    } else {
+        None
+    };
+    sparse_score_with_norm(q_idx, q_val, d_idx, d_val, metric, query_norm)
+}
+
+/// `sparse_score` with a caller-supplied query L2 norm. A full scan over many
+/// points must not recompute the same norm for every candidate.
+pub(crate) fn sparse_score_with_norm(
+    q_idx: &[u32],
+    q_val: &[f32],
+    d_idx: &[u32],
+    d_val: &[f32],
+    metric: crate::types::DistanceMetric,
+    query_norm: Option<f32>,
 ) -> f32 {
     use crate::types::DistanceMetric::{Cosine, Dot};
     let mut qi = 0usize;
@@ -158,7 +189,8 @@ pub(crate) fn sparse_score(
     match metric {
         Dot => dot,
         Cosine => {
-            let q_norm = q_val.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let q_norm = query_norm
+                .unwrap_or_else(|| q_val.iter().map(|v| v * v).sum::<f32>().sqrt());
             let d_norm = d_val.iter().map(|v| v * v).sum::<f32>().sqrt();
             let denom = q_norm * d_norm;
             if denom == 0.0 {

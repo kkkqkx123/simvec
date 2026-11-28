@@ -40,6 +40,7 @@ mod filter_bitmap;
 pub(crate) mod generation;
 mod index_lifecycle;
 mod keys;
+pub(crate) mod multi_arena;
 mod meta;
 mod payload_index;
 mod payload_key;

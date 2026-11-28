@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -7,7 +7,8 @@ use parking_lot::Mutex;
 
 use crate::error::{Result, VectorSearchError};
 use crate::metrics::Metrics;
-use crate::storage::point_blobs::{rewrite_named, BlobRef};
+use crate::storage::multi_arena::MultiArena;
+use crate::storage::point_blobs::BlobRef;
 use crate::storage::postings::Postings;
 use crate::storage::segmented_blobs::{SegmentedBlobs, DEFAULT_SEGMENT_BYTES};
 use crate::storage::spaces_meta::{
@@ -26,16 +27,18 @@ const BLOBS_FILE: &str = "points.bin";
 const PAYLOADS_FILE: &str = "payloads.bin";
 /// Directory holding the per-space postings.
 const POSTINGS_DIR: &str = "postings";
-/// Space directory hosting the whole-point blob stream (named points encode
-/// every declared space in one blob, so vectors share one segmented stream).
-const VECTORS_SPACE: &str = "vectors";
+/// Reserved directory holding the JSON payload stream. Vector bytes live in
+/// each declared space's own `segments/` tree.
+const PAYLOAD_SPACE: &str = "_payloads";
 
 /// State staged for a compacted generation.
 struct StagedNamedState {
     points: Vec<Option<NamedPoint>>,
     reverse: IdMap,
     norms: HashMap<String, HashMap<u32, f32>>,
-    blobs_len: u64,
+    blob_lens: Vec<(String, u64)>,
+    arena_lens: Vec<(String, u64)>,
+    arena_slots: Vec<(String, u64)>,
     payloads_len: u64,
 }
 
@@ -67,6 +70,11 @@ impl NamedStore {
                             vector_size: config.vector_size(),
                             distance: config.distance(),
                             multi_config: config.multi_config(),
+                            index: config
+                                .index()
+                                .cloned()
+                                .unwrap_or_else(|| index.clone()),
+                            quantization: config.quantization().cloned(),
                         },
                     )
                 })
@@ -82,20 +90,24 @@ impl NamedStore {
         // spaces.json is the authoritative layout: all declared spaces, their
         // index/quantization selection and segment width are recorded here.
         let dtype_map = build_dtype_map(spaces);
+        let space_order = space_order_from_config(spaces);
         let spaces_meta_map = build_space_meta(spaces, index);
         spaces_meta::write(
             &data_dir,
-            &SpacesManifest::new(name, generation.id(), generation.lsn(), spaces_meta_map, max_points),
+            &SpacesManifest::new(
+                name,
+                generation.id(),
+                generation.lsn(),
+                spaces_meta_map,
+                space_order.clone(),
+                max_points,
+            ),
         )?;
-        let seg_root = spaces_meta::segment_dir(&data_dir, VECTORS_SPACE, 0)
-            .parent()
-            .expect("segment dir has a parent")
-            .to_path_buf();
-        let blobs = SegmentedBlobs::create(&seg_root, BLOBS_FILE, DEFAULT_SEGMENT_BYTES)?;
-        let payloads = SegmentedBlobs::create(&seg_root, PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES)?;
-        let space_order = space_order(&meta.spaces);
+        let blobs = create_space_blobs(&data_dir, &meta.spaces)?;
+        let multi = create_multi_arenas(&data_dir, &meta.spaces)?;
+        let payloads = SegmentedBlobs::create(&payload_root(&data_dir), PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES)?;
         let postings = open_postings(&data_dir, &meta.spaces, None)?;
-        let ann = build_ann_map(&data_dir, &meta.spaces, index, true)?;
+        let ann = build_ann_map(&data_dir, &meta.spaces)?;
         Ok(Arc::new(Self {
             dir: dir.to_path_buf(),
             _dir_lock: dir_lock,
@@ -114,12 +126,12 @@ impl NamedStore {
             payloads: arc_swap::ArcSwap::from(Arc::new(payloads)),
             postings: arc_swap::ArcSwap::from(Arc::new(postings)),
             ann: arc_swap::ArcSwap::from_pointee(ann),
-            index: index.clone(),
+            multi: arc_swap::ArcSwap::from(Arc::new(multi)),
             dtype_map,
         }))
     }
 
-    /// Open an existing named collection: map the vector file, load the
+    /// Open an existing named collection: map each space's column, load the
     /// per-space dictionaries, then replay what the snapshot does not cover.
     pub fn open(dir: &Path, storage: &crate::types::StorageConfig) -> Result<Arc<Self>> {
         let dir_lock = CollectionLock::acquire(dir)?;
@@ -140,6 +152,8 @@ impl NamedStore {
                         vector_size: space.dim,
                         distance: space.distance,
                         multi_config: space.multi_config,
+                        index: space.index.clone(),
+                        quantization: space.quantization.clone(),
                     },
                 )
             })
@@ -149,29 +163,14 @@ impl NamedStore {
             spaces: spaces.clone(),
             max_points: manifest.max_points,
         };
-        // All spaces share the collection-level index tier; read it from the
-        // authoritative manifest (any declared space carries it).
-        let index = manifest
-            .spaces
-            .values()
-            .next()
-            .map(|space| space.index.clone())
-            .unwrap_or(crate::types::IndexConfig::Flat);
+        let space_order = manifest.space_order.clone();
         let dtype_map: BTreeMap<
             String,
-            (
-                crate::types::VectorDataType,
-                DtypeParams,
-            ),
+            (crate::types::VectorDataType, DtypeParams),
         > = manifest
             .spaces
             .iter()
-            .map(|(name, space)| {
-                (
-                    name.clone(),
-                    (space.dtype, space.dtype_params),
-                )
-            })
+            .map(|(name, space)| (name.clone(), (space.dtype, space.dtype_params)))
             .collect();
         let snapshot_path = data_dir.join("named_snapshot.bin");
         let snapshot = snapshot::read::<NamedSnapshot>(&snapshot_path)?;
@@ -206,28 +205,29 @@ impl NamedStore {
                     .unwrap_or(1)
             })
             .unwrap_or(1);
-        let seg_root = spaces_meta::segment_dir(&data_dir, VECTORS_SPACE, 0)
-            .parent()
-            .expect("segment dir has a parent")
-            .to_path_buf();
-        let blobs = SegmentedBlobs::open(
-            &seg_root,
-            BLOBS_FILE,
-            DEFAULT_SEGMENT_BYTES,
-            snapshot.as_ref().map_or(0, |snapshot| snapshot.blobs_len),
-        )?;
-        // No published snapshot means no reachable payload handle; the file
-        // is entirely an uncommitted tail.
+        let blob_lens: HashMap<String, u64> = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.blob_lens.iter().cloned().collect())
+            .unwrap_or_default();
+        let arena_lens: HashMap<String, u64> = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.arena_lens.iter().cloned().collect())
+            .unwrap_or_default();
+        let arena_slots: HashMap<String, u64> = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.arena_slots.iter().cloned().collect())
+            .unwrap_or_default();
+        let blobs = open_space_blobs(&data_dir, &meta.spaces, &blob_lens)?;
+        let multi = open_multi_arenas(&data_dir, &meta.spaces, &arena_lens, &arena_slots)?;
         let payloads = SegmentedBlobs::open(
-            &seg_root,
+            &payload_root(&data_dir),
             PAYLOADS_FILE,
             DEFAULT_SEGMENT_BYTES,
             snapshot.as_ref().map_or(0, |snapshot| snapshot.payloads_len),
         )?;
-        let space_order = space_order(&meta.spaces);
         let postings = open_postings(&data_dir, &meta.spaces, snapshot_lsn)?;
         let rebuild_postings = postings.values().any(|space| !space.was_restored());
-        let ann = build_ann_map_open(&data_dir, &meta.spaces, &index, slot_capacity)?;
+        let ann = build_ann_map_open(&data_dir, &meta.spaces, slot_capacity)?;
         let store = Arc::new(Self {
             dir: dir.to_path_buf(),
             _dir_lock: dir_lock,
@@ -246,7 +246,7 @@ impl NamedStore {
             payloads: arc_swap::ArcSwap::from(Arc::new(payloads)),
             postings: arc_swap::ArcSwap::from(Arc::new(postings)),
             ann: arc_swap::ArcSwap::from_pointee(ann),
-            index,
+            multi: arc_swap::ArcSwap::from(Arc::new(multi)),
             dtype_map,
         });
         if let Some(snapshot) = snapshot {
@@ -267,35 +267,60 @@ impl NamedStore {
         let mut inner = self.inner.lock();
         let capacity = snapshot.points.iter().map(|p| p.slot).max().unwrap_or(0) + 1;
         inner.points.resize(capacity as usize, None);
+        let blobs_map = self.blobs.load_full();
+        // One arena mapping per Multi space, held for the whole restore pass.
+        let multi_maps = self.multi_maps();
         for point in snapshot.points {
             let payload = self.load_payload(point.payload)?;
-            // Structural check per space; contents were validated before the
-            // point was logged.
-            {
-                let blobs_guard = self.blobs.load();
-                let reader = blobs_guard.reader();
-                let bytes = reader.bytes(point.blob).ok_or_else(|| {
+            let point_arena_slots: HashMap<u16, u32> = point.arena_slots.into_iter().collect();
+            let mut stored: BTreeMap<u16, BlobRef> = BTreeMap::new();
+            let mut arena_slots: BTreeMap<u16, u32> = BTreeMap::new();
+            for (index, blob) in point.blobs {
+                let space = self.space_at(index).ok_or_else(|| {
                     VectorSearchError::CorruptData(format!(
-                        "snapshot slot {} references a missing vector blob",
+                        "snapshot slot {} references unknown space index {index}",
                         point.slot
                     ))
                 })?;
-                for (index, entry) in
-                    crate::storage::point_blobs::named_entries(bytes).ok_or_else(|| {
+                if let (Some(map), Some(meta)) = (multi_maps.get(space), self.spaces.get(space)) {
+                    // Multi space: the blob points into the arena, not the
+                    // column. Structural check only — contents were validated
+                    // on write. An old snapshot without an arena slot is a
+                    // layout this build cannot serve; reject it rather than
+                    // silently misreading the blob column.
+                    let slot = point_arena_slots.get(&index).copied().ok_or_else(|| {
                         VectorSearchError::CorruptData(format!(
-                            "snapshot slot {} holds an unreadable vector blob",
+                            "snapshot slot {} has a Multi space {space} without an arena slot",
                             point.slot
                         ))
-                    })?
-                {
-                    let space = self.space_at(index).ok_or_else(|| {
+                    })?;
+                    let flat = crate::storage::multi_arena::multi_slice(
+                        map, blob, meta.vector_size,
+                    )
+                    .ok_or_else(|| {
                         VectorSearchError::CorruptData(format!(
-                            "snapshot slot {} references unknown space index {index}",
+                            "snapshot slot {} references a missing Multi vector in {space}",
+                            point.slot
+                        ))
+                    })?;
+                    self.check_view(space, &crate::types::VectorView::Multi {
+                        flat,
+                        dim: meta.vector_size,
+                    })?;
+                    arena_slots.insert(index, slot);
+                } else {
+                    let store = blobs_map.get(space).ok_or_else(|| {
+                        VectorSearchError::CorruptData(format!("missing vector column for {space}"))
+                    })?;
+                    let reader = store.reader();
+                    let bytes = reader.bytes(blob).ok_or_else(|| {
+                        VectorSearchError::CorruptData(format!(
+                            "snapshot slot {} references a missing vector blob",
                             point.slot
                         ))
                     })?;
                     let mut scratch = Vec::new();
-                    let view = self.view_space(space, entry, &mut scratch).ok_or_else(|| {
+                    let view = self.view_space(space, bytes, &mut scratch).ok_or_else(|| {
                         VectorSearchError::CorruptData(format!(
                             "snapshot slot {} holds an undecodable {space} vector",
                             point.slot
@@ -308,6 +333,7 @@ impl NamedStore {
                         }
                     }
                 }
+                stored.insert(index, blob);
             }
             inner.reverse.insert_str(&point.id, point.slot);
             for (index, norm) in point.norms {
@@ -321,7 +347,8 @@ impl NamedStore {
             }
             inner.points[point.slot as usize] = Some(NamedPoint {
                 id: PointId::from(point.id),
-                blob: point.blob,
+                blobs: stored,
+                arena_slots,
                 payload_blob: point.payload,
                 payload,
             });
@@ -349,8 +376,7 @@ impl NamedStore {
         if self.ann.load().is_empty() {
             return Ok(());
         }
-        let blobs = self.blobs.load();
-        let reader = blobs.reader();
+        let blobs_map = self.blobs.load_full();
         let ann = self.ann.load();
         for (name, index) in ann.iter() {
             let Some(space_idx) = self.order_of(name) else { continue };
@@ -364,27 +390,25 @@ impl NamedStore {
                 zero_point: dtype_params.zero_point,
             };
             let typed = dtype != crate::types::VectorDataType::F32;
-            // For typed spaces decode into an owned arena first (Box keeps each
-            // slice's address stable), then build borrow rows in a second pass
-            // so growing the arena never invalidates an outstanding borrow.
+            let store = blobs_map.get(name).ok_or_else(|| {
+                VectorSearchError::CorruptData(format!("missing vector column for {name}"))
+            })?;
+            let reader = store.reader();
             let mut arena: Vec<Box<[f32]>> = Vec::new();
             let mut slots: Vec<u32> = Vec::with_capacity(inner.live_count as usize);
             for (slot, point) in inner.points.iter().enumerate() {
                 let Some(point) = point else { continue };
-                let Some(bytes) = reader.bytes(point.blob) else { continue };
-                let entry = crate::storage::point_blobs::named_entries(bytes)
-                    .and_then(|entries| entries.into_iter().find(|(idx, _)| *idx == space_idx))
-                    .map(|(_, bytes)| bytes);
-                let Some(entry) = entry else { continue };
+                let Some(blob) = point.blobs.get(&space_idx) else { continue };
+                let Some(bytes) = reader.bytes(*blob) else { continue };
                 if typed {
                     if let Ok(crate::types::VectorData::Dense(values)) =
-                        crate::storage::point_blobs::decode_vector_typed(entry, qparams)
+                        crate::storage::point_blobs::decode_vector_typed(bytes, qparams)
                     {
                         arena.push(values.into_boxed_slice());
                         slots.push(slot as u32);
                     }
                 } else if matches!(
-                    crate::storage::point_blobs::decode_vector(entry),
+                    crate::storage::point_blobs::decode_vector(bytes),
                     Some(crate::types::VectorView::Dense(_))
                 ) {
                     slots.push(slot as u32);
@@ -398,17 +422,13 @@ impl NamedStore {
                     .collect();
                 index.rebuild(&rows)?;
             } else {
-                // Zero-copy pass: borrow straight from the mmap.
                 let mut rows: Vec<(u32, &[f32])> = Vec::with_capacity(slots.len());
                 for slot in slots {
                     let point = inner.points[slot as usize].as_ref().expect("live slot");
-                    let bytes = reader.bytes(point.blob).expect("blob present");
-                    let entry = crate::storage::point_blobs::named_entries(bytes)
-                        .and_then(|entries| entries.into_iter().find(|(idx, _)| *idx == space_idx))
-                        .map(|(_, bytes)| bytes)
-                        .expect("entry present");
+                    let blob = point.blobs.get(&space_idx).expect("entry present");
+                    let bytes = reader.bytes(*blob).expect("blob present");
                     if let Some(crate::types::VectorView::Dense(values)) =
-                        crate::storage::point_blobs::decode_vector(entry)
+                        crate::storage::point_blobs::decode_vector(bytes)
                     {
                         rows.push((slot, values));
                     }
@@ -432,12 +452,8 @@ impl NamedStore {
                         distance: space.distance,
                         dim: space.vector_size,
                         multi_config: space.multi_config,
-                        index: if space.kind == VectorKind::Dense {
-                            self.index.clone()
-                        } else {
-                            crate::types::IndexConfig::Flat
-                        },
-                        quantization: None,
+                        index: space.index.clone(),
+                        quantization: space.quantization.clone(),
                         dtype: self
                             .dtype_map
                             .get(name)
@@ -453,25 +469,56 @@ impl NamedStore {
             .collect();
         spaces_meta::write(
             gen_dir,
-            &SpacesManifest::new(&self.name, generation, lsn, spaces, self.max_points),
+            &SpacesManifest::new(
+                &self.name,
+                generation,
+                lsn,
+                spaces,
+                self.space_order.clone(),
+                self.max_points,
+            ),
         )
     }
 
     pub(super) fn checkpoint_from_locked(&self, inner: &mut Inner) -> Result<()> {
         let lsn = inner.next_lsn.saturating_sub(1);
-        self.blobs.load().sync()?;
-        // Rebuild every dense space's ANN from the live points. Any failure
-        // here leaves the previous graph intact and aborts the checkpoint
-        // before the generation advances (the graph is derived but the
-        // checkpoint must not publish vectors a graph does not describe).
+        for blobs in self.blobs.load().values() {
+            blobs.sync()?;
+        }
+        for arena in self.multi.load().values() {
+            arena.sync()?;
+        }
+        // Rebuild every dense space's ANN from the live columns. Any failure
+        // leaves the previous graph intact and aborts the checkpoint before
+        // the generation advances.
         self.rebuild_ann(inner)?;
         for postings in self.postings.load().values() {
             postings.flush(Some(lsn))?;
         }
         self.checkpoint_payloads(inner)?;
+        let blob_lens = self
+            .blobs
+            .load()
+            .iter()
+            .map(|(name, blobs)| (name.clone(), blobs.len()))
+            .collect();
+        let arena_lens = self
+            .multi
+            .load()
+            .iter()
+            .map(|(name, arena)| (name.clone(), arena.len()))
+            .collect();
+        let arena_slots = self
+            .multi
+            .load()
+            .iter()
+            .map(|(name, arena)| (name.clone(), arena.slots()))
+            .collect();
         let snapshot = NamedSnapshot {
             lsn,
-            blobs_len: self.blobs.load().len(),
+            blob_lens,
+            arena_lens,
+            arena_slots,
             payloads_len: self.payloads.load().len(),
             points: inner
                 .points
@@ -481,7 +528,12 @@ impl NamedStore {
                     point.as_ref().map(|point| NamedSnapshotPoint {
                         slot: slot as u32,
                         id: point.id.to_string(),
-                        blob: point.blob,
+                        blobs: point.blobs.iter().map(|(index, blob)| (*index, *blob)).collect(),
+                        arena_slots: point
+                            .arena_slots
+                            .iter()
+                            .map(|(index, slot)| (*index, *slot))
+                            .collect(),
                         payload: point.payload_blob,
                         norms: self
                             .sparse_spaces()
@@ -528,18 +580,23 @@ impl NamedStore {
             }
         };
 
-        let staged_seg_root = spaces_meta::segment_dir(&staged.path(), VECTORS_SPACE, 0)
-            .parent()
-            .expect("segment dir has a parent")
-            .to_path_buf();
-        let blobs = SegmentedBlobs::open(
-            &staged_seg_root, BLOBS_FILE, DEFAULT_SEGMENT_BYTES, staged_state.blobs_len,
-        )?;
+        // Reopen every staged column and arena before publishing the generation.
+        let staged_lens: HashMap<String, u64> = staged_state.blob_lens.iter().cloned().collect();
+        let staged_arena_lens: HashMap<String, u64> =
+            staged_state.arena_lens.iter().cloned().collect();
+        let staged_arena_slots: HashMap<String, u64> =
+            staged_state.arena_slots.iter().cloned().collect();
+        let staged_blobs = open_space_blobs(staged.path(), &self.spaces, &staged_lens)?;
+        let staged_multi =
+            open_multi_arenas(staged.path(), &self.spaces, &staged_arena_lens, &staged_arena_slots)?;
         let payloads = SegmentedBlobs::open(
-            &staged_seg_root, PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES, staged_state.payloads_len,
+            &payload_root(staged.path()),
+            PAYLOADS_FILE,
+            DEFAULT_SEGMENT_BYTES,
+            staged_state.payloads_len,
         )?;
         let postings = open_postings(staged.path(), &self.spaces, Some(lsn))?;
-        drop((blobs, payloads, postings));
+        drop((staged_blobs, staged_multi, payloads, postings));
         let old_generation = self.generation.read().clone();
         let next_generation = old_generation.clone().publish(staged, lsn)?;
         self.generation_poisoned
@@ -547,15 +604,20 @@ impl NamedStore {
         self.wal.bind_generation(next_generation.id());
 
         let data_dir = next_generation.path();
-        let seg_root = spaces_meta::segment_dir(&data_dir, VECTORS_SPACE, 0)
-            .parent()
-            .expect("segment dir has a parent")
-            .to_path_buf();
-        self.blobs.store(Arc::new(SegmentedBlobs::open(
-            &seg_root, BLOBS_FILE, DEFAULT_SEGMENT_BYTES, staged_state.blobs_len,
+        self.blobs.store(Arc::new(open_space_blobs(
+            &data_dir, &self.spaces, &staged_lens,
+        )?));
+        self.multi.store(Arc::new(open_multi_arenas(
+            &data_dir,
+            &self.spaces,
+            &staged_arena_lens,
+            &staged_arena_slots,
         )?));
         self.payloads.store(Arc::new(SegmentedBlobs::open(
-            &seg_root, PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES, staged_state.payloads_len,
+            &payload_root(&data_dir),
+            PAYLOADS_FILE,
+            DEFAULT_SEGMENT_BYTES,
+            staged_state.payloads_len,
         )?));
         self.postings.store(Arc::new(open_postings(
             &data_dir, &self.spaces, Some(lsn),
@@ -564,9 +626,8 @@ impl NamedStore {
         inner.points = staged_state.points;
         inner.reverse = staged_state.reverse;
         inner.norms = staged_state.norms;
-        // Rebuild the per-space ANN against the new generation's vector files.
         let ann_capacity = inner.points.len() as u64;
-        let new_ann = build_ann_map_open(&data_dir, &self.spaces, &self.index, ann_capacity)?;
+        let new_ann = build_ann_map_open(&data_dir, &self.spaces, ann_capacity)?;
         self.ann.store(Arc::new(new_ann));
         self.rebuild_ann(&inner)?;
 
@@ -586,69 +647,101 @@ impl NamedStore {
         lsn: u64,
     ) -> Result<StagedNamedState> {
         let dir = staged.path();
-        let staging_seg_root = spaces_meta::segment_dir(&dir, VECTORS_SPACE, 0)
-            .parent()
-            .expect("segment dir has a parent")
-            .to_path_buf();
-        let staging_blobs = SegmentedBlobs::create(&staging_seg_root, BLOBS_FILE, DEFAULT_SEGMENT_BYTES)?;
-        let staging_payloads = SegmentedBlobs::create(&staging_seg_root, PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES)?;
+        let staging_blobs = create_space_blobs(dir, &self.spaces)?;
+        let staging_multi = create_multi_arenas(dir, &self.spaces)?;
+        let staging_payloads =
+            SegmentedBlobs::create(&payload_root(dir), PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES)?;
         let postings = open_postings(dir, &self.spaces, None)?;
+        let old_blobs = self.blobs.load_full();
+        // One mapping per Multi space, held for the whole compaction pass.
+        let old_multi_maps = self.multi_maps();
         let mut points = Vec::with_capacity(inner.live_count as usize);
         let mut reverse = IdMap::with_capacity(inner.live_count as usize);
         let mut norms: HashMap<String, HashMap<u32, f32>> = HashMap::new();
 
-        {
-            let old_blobs = self.blobs.load();
-            let old_reader = old_blobs.reader();
-            for (old_slot, point) in inner.points.iter().enumerate() {
-                let Some(point) = point else { continue };
-                let slot = points.len() as u32;
-                let bytes = old_reader.bytes(point.blob).ok_or_else(|| {
-                    VectorSearchError::CorruptData(format!(
-                        "point {} references a missing vector blob during compaction",
-                        point.id
-                    ))
+        for (old_slot, point) in inner.points.iter().enumerate() {
+            let Some(point) = point else { continue };
+            let slot = points.len() as u32;
+            let mut stored: BTreeMap<u16, BlobRef> = BTreeMap::new();
+            let mut arena_slots: BTreeMap<u16, u32> = BTreeMap::new();
+            for (index, old_ref) in &point.blobs {
+                let space = self.space_at(*index).ok_or_else(|| {
+                    VectorSearchError::CorruptData(format!("unknown space index {index}"))
                 })?;
-                for (space, space_norms) in &inner.norms {
-                    if let Some(norm) = space_norms.get(&(old_slot as u32)) {
-                        norms.entry(space.clone()).or_default().insert(slot, *norm);
-                    }
+                if let (Some(map), Some(meta), Some(arena)) = (
+                    old_multi_maps.get(space),
+                    self.spaces.get(space),
+                    staging_multi.get(space),
+                ) {
+                    // Multi space: read the flattened sub-vectors from the old
+                    // arena and repack them into the staging arena at the
+                    // compacted (dense) slot, which also resets stale capacity.
+                    let flat = crate::storage::multi_arena::multi_slice(map, *old_ref, meta.vector_size)
+                        .ok_or_else(|| {
+                            VectorSearchError::CorruptData(format!(
+                                "point {} references a missing Multi vector during compaction",
+                                point.id
+                            ))
+                        })?;
+                    let blob = arena.put(slot, meta.vector_size, flat)?;
+                    stored.insert(*index, blob);
+                    arena_slots.insert(*index, slot);
+                } else {
+                    let old_store = old_blobs.get(space).ok_or_else(|| {
+                        VectorSearchError::CorruptData(format!("missing vector column for {space}"))
+                    })?;
+                    let old_reader = old_store.reader();
+                    let old_bytes = old_reader.bytes(*old_ref).ok_or_else(|| {
+                        VectorSearchError::CorruptData(format!(
+                            "point {} references a missing vector blob during compaction",
+                            point.id
+                        ))
+                    })?;
+                    let blob = staging_blobs
+                        .get(space)
+                        .expect("staged column exists")
+                        .append(old_bytes)?;
+                    stored.insert(*index, blob);
                 }
-                let blob = staging_blobs.append(bytes)?;
-                let payload_blob = match &point.payload {
-                    Some(payload) => Some(staging_payloads.append(&serde_json::to_vec(payload)?)?),
-                    None => None,
-                };
-                {
-                    let new_reader = staging_blobs.reader();
-                    if let Some(bytes) = new_reader.bytes(blob) {
-                        for (index, entry) in
-                            crate::storage::point_blobs::named_entries(bytes).unwrap_or_default()
-                        {
-                            let Some(space) = self.space_at(index) else {
-                                continue;
-                            };
-                            let Some(space_postings) = postings.get(space) else {
-                                continue;
-                            };
-                            if let Some(crate::types::VectorView::Sparse { indices, values }) =
-                                crate::storage::point_blobs::decode_vector(entry)
-                            {
-                                space_postings.index(slot, indices, values)?;
-                            }
-                        }
-                    }
-                }
-                reverse.insert(&point.id, slot);
-                points.push(Some(NamedPoint {
-                    id: point.id.clone(),
-                    blob,
-                    payload_blob,
-                    payload: point.payload.clone(),
-                }));
             }
+            for (space, space_norms) in &inner.norms {
+                if let Some(norm) = space_norms.get(&(old_slot as u32)) {
+                    norms.entry(space.clone()).or_default().insert(slot, *norm);
+                }
+            }
+            let payload_blob = match &point.payload {
+                Some(payload) => Some(staging_payloads.append(&serde_json::to_vec(payload)?)?),
+                None => None,
+            };
+            // Re-invert every sparse space on the compacted slot. Posting
+            // lists are keyed by slot, so untouched spaces need rebinding too.
+            for (index, blob) in &stored {
+                let Some(space) = self.space_at(*index) else { continue };
+                let Some(space_postings) = postings.get(space) else { continue };
+                let staged = staging_blobs.get(space).expect("staged column exists");
+                let reader = staged.reader();
+                let bytes = reader.bytes(*blob).expect("staged blob present");
+                if let Some(crate::types::VectorView::Sparse { indices, values }) =
+                    crate::storage::point_blobs::decode_vector(bytes)
+                {
+                    space_postings.index(slot, indices, values)?;
+                }
+            }
+            reverse.insert(&point.id, slot);
+            points.push(Some(NamedPoint {
+                id: point.id.clone(),
+                blobs: stored,
+                arena_slots,
+                payload_blob,
+                payload: point.payload.clone(),
+            }));
         }
-        staging_blobs.sync()?;
+        for blobs in staging_blobs.values() {
+            blobs.sync()?;
+        }
+        for arena in staging_multi.values() {
+            arena.sync()?;
+        }
         staging_payloads.sync()?;
         for space_postings in postings.values() {
             space_postings.flush(Some(lsn))?;
@@ -656,7 +749,18 @@ impl NamedStore {
 
         let snapshot = NamedSnapshot {
             lsn,
-            blobs_len: staging_blobs.len(),
+            blob_lens: staging_blobs
+                .iter()
+                .map(|(name, blobs)| (name.clone(), blobs.len()))
+                .collect(),
+            arena_lens: staging_multi
+                .iter()
+                .map(|(name, arena)| (name.clone(), arena.len()))
+                .collect(),
+            arena_slots: staging_multi
+                .iter()
+                .map(|(name, arena)| (name.clone(), arena.slots()))
+                .collect(),
             payloads_len: staging_payloads.len(),
             points: points
                 .iter()
@@ -665,7 +769,12 @@ impl NamedStore {
                     point.as_ref().map(|point| NamedSnapshotPoint {
                         slot: slot as u32,
                         id: point.id.to_string(),
-                        blob: point.blob,
+                        blobs: point.blobs.iter().map(|(index, blob)| (*index, *blob)).collect(),
+                        arena_slots: point
+                            .arena_slots
+                            .iter()
+                            .map(|(index, slot)| (*index, *slot))
+                            .collect(),
                         payload: point.payload_blob,
                         norms: self
                             .sparse_spaces()
@@ -686,7 +795,9 @@ impl NamedStore {
             points,
             reverse,
             norms,
-            blobs_len: snapshot.blobs_len,
+            blob_lens: snapshot.blob_lens,
+            arena_lens: snapshot.arena_lens,
+            arena_slots: snapshot.arena_slots,
             payloads_len: snapshot.payloads_len,
         })
     }
@@ -852,6 +963,31 @@ impl NamedStore {
         Ok(crate::storage::point_blobs::encode_vector_typed(data, dtype, qparams)?.0)
     }
 
+    /// Store one space's vector for a point. Multi spaces go to their arena,
+    /// reusing `slot_hint` (the point's previous arena slot, when it had one)
+    /// so capacity is reused in place; every other kind appends to its column.
+    /// Returns the blob handle and, for a Multi space, the arena slot used.
+    fn store_space(
+        &self,
+        space: &str,
+        data: &VectorData,
+        slot_hint: Option<u32>,
+    ) -> Result<(BlobRef, Option<u32>)> {
+        if let VectorData::Multi(multi) = data {
+            let meta = self.spaces.get(space).ok_or_else(|| {
+                VectorSearchError::InvalidConfig(format!("unknown named-vector space {space}"))
+            })?;
+            let arena = self.multi_of(space).ok_or_else(|| {
+                VectorSearchError::Internal(format!("missing Multi arena for space {space}"))
+            })?;
+            let slot = slot_hint.unwrap_or_else(|| arena.slots() as u32);
+            let blob = arena.put(slot, meta.vector_size, &multi.flat)?;
+            return Ok((blob, Some(slot)));
+        }
+        let bytes = self.encode_space(space, data)?;
+        Ok((self.space_blobs(space).append(&bytes)?, None))
+    }
+
     pub(super) fn apply_upsert(
         &self,
         inner: &mut Inner,
@@ -863,33 +999,67 @@ impl NamedStore {
             .as_ref()
             .map(|p| serde_json::from_str(p))
             .transpose()?;
-        // Idempotent overwrite: a replayed or repeated upsert of the same id
-        // replaces the stored point (old slot tombstoned, bytes and postings
-        // left for compaction).
-        if let Some(slot) = inner.reverse.get_str(&id) {
-            inner.tombstone_slot(slot);
-        }
+        let old_slot = inner.reverse.get_str(&id);
+        let old_point = old_slot.and_then(|s| inner.points[s as usize].clone());
         let slot = inner.points.len() as u32;
-        let mut entries = Vec::with_capacity(vectors.len());
+        let mut stored: BTreeMap<u16, BlobRef> = BTreeMap::new();
+        let mut arena_slots: BTreeMap<u16, u32> = BTreeMap::new();
         for (space, data) in &vectors {
-            let index = self.order_of(space).unwrap_or(u16::MAX);
-            entries.push((index, self.encode_space(space, data)?));
-        }
-        let blob = self
-            .blobs
-            .load()
-            .append(&crate::storage::point_blobs::pack_named(entries))?;
-        for (space, data) in &vectors {
-            if let (VectorData::Sparse { indices, values }, Some(postings)) =
-                (data, self.postings_of(space))
-            {
-                inner.index_sparse(&postings, space, slot, indices, values)?;
+            let index = self.order_of(space).ok_or_else(|| {
+                VectorSearchError::InvalidConfig(format!("unknown named-vector space {space}"))
+            })?;
+            let hint = old_point
+                .as_ref()
+                .and_then(|p| p.arena_slots.get(&index).copied());
+            let (blob, arena_slot) = self.store_space(space, data, hint)?;
+            stored.insert(index, blob);
+            if let Some(slot) = arena_slot {
+                arena_slots.insert(index, slot);
             }
+            if let VectorData::Sparse { indices, values } = data {
+                if let Some(postings) = self.postings_of(space) {
+                    inner.index_sparse(&postings, space, slot, indices, values)?;
+                }
+            }
+        }
+        // A partial upsert keeps every undeclared space byte-for-byte. Their
+        // postings must be rebound to the new slot, but their vectors are not
+        // re-encoded or copied. Multi spaces keep both their arena blob and
+        // their stable arena slot, so capacity is still reused in place.
+        if let Some(old) = old_point {
+            for (index, blob) in &old.blobs {
+                if stored.contains_key(index) {
+                    continue;
+                }
+                stored.insert(*index, *blob);
+                if let Some(arena_slot) = old.arena_slots.get(index) {
+                    arena_slots.insert(*index, *arena_slot);
+                    continue;
+                }
+                let Some(space) = self.space_at(*index) else { continue };
+                let Some(postings) = self.postings_of(space) else { continue };
+                let column = self.space_blobs(space);
+                let reader = column.reader();
+                let bytes = reader.bytes(*blob).ok_or_else(|| {
+                        VectorSearchError::CorruptData(format!(
+                            "point {id} references a missing {space} blob"
+                        ))
+                    })?;
+                let mut scratch = Vec::new();
+                let view = self.view_space(space, bytes, &mut scratch).ok_or_else(|| {
+                    VectorSearchError::CorruptData(format!("undecodable {space} vector"))
+                })?;
+                inner.index_view(&postings, space, slot, view)?;
+            }
+        }
+        if let Some(old_slot) = old_slot {
+            inner.tombstone_slot(old_slot);
         }
         inner.reverse.insert_str(&id, slot);
         inner.points.push(Some(NamedPoint {
             id: PointId::from(id),
-            blob,
+            blobs: stored,
+            arena_slots,
             payload,
             payload_blob: None,
         }));
@@ -897,71 +1067,68 @@ impl NamedStore {
         Ok(())
     }
 
-    /// Apply an already-validated named-space patch.
-    ///
-    /// The point is re-slotted instead of being rewritten in place: postings
-    /// are keyed by `(slot, term)`, so keeping the slot would leave the old
-    /// terms mixed with the new ones, and a stale posting on a live slot is
-    /// indistinguishable from a real one at query time. The new slot then
-    /// carries the merged blob, with the untouched spaces copied byte for byte
-    /// and re-inverted on the new slot.
-    ///
-    /// Validation ran in `write::validate_records` before the WAL append.
+    /// Apply an already-validated named-space patch. Only the targeted
+    /// columns are re-encoded; untouched columns are reused by reference.
     pub(super) fn apply_patch(
         &self,
         inner: &mut Inner,
         id: String,
         vectors: BTreeMap<String, VectorData>,
     ) -> Result<()> {
-        let Some(slot) = inner.reverse.get_str(&id) else {
+        let Some(old_slot) = inner.reverse.get_str(&id) else {
             return Ok(());
         };
-        let Some(existing) = inner.points[slot as usize].clone() else {
+        let Some(existing) = inner.points[old_slot as usize].clone() else {
             return Err(VectorSearchError::CorruptData(format!(
                 "point {id} has no slot"
             )));
         };
-        let mut replacements: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+        let slot = inner.points.len() as u32;
+        let mut stored = existing.blobs.clone();
+        let mut arena_slots = existing.arena_slots.clone();
         for (space, data) in &vectors {
             let index = self.order_of(space).ok_or_else(|| {
                 VectorSearchError::CorruptData(format!("patch targets unknown space {space}"))
             })?;
-            replacements.insert(index, self.encode_space(space, data)?);
-        }
-        let merged = {
-            let blobs_guard = self.blobs.load();
-            let reader = blobs_guard.reader();
-            let bytes = reader.bytes(existing.blob).ok_or_else(|| {
-                VectorSearchError::CorruptData(format!("point {id} references a missing blob"))
-            })?;
-            rewrite_named(bytes, &replacements).ok_or_else(|| {
-                VectorSearchError::CorruptData(format!("point {id} holds an unreadable blob"))
-            })?
-        };
-
-        inner.tombstone_slot(slot);
-        let new_slot = inner.points.len() as u32;
-        let blob = self.blobs.load().append(&merged)?;
-        // Every sparse space of the merged blob is inverted on the new slot,
-        // including the ones the patch did not touch: their postings still
-        // point at the retired slot.
-        for (index, entry) in
-            crate::storage::point_blobs::named_entries(&merged).unwrap_or_default()
-        {
-            let Some(space) = self.space_at(index) else {
-                continue;
-            };
-            let Some(postings) = self.postings_of(space) else {
-                continue;
-            };
-            if let Some(view) = crate::storage::point_blobs::decode_vector(entry) {
-                inner.index_view(&postings, space, new_slot, view)?;
+            let hint = existing.arena_slots.get(&index).copied();
+            let (blob, arena_slot) = self.store_space(space, data, hint)?;
+            stored.insert(index, blob);
+            match arena_slot {
+                Some(slot) => {
+                    arena_slots.insert(index, slot);
+                }
+                None => {
+                    // A non-Multi space overwrote a formerly Multi slot is not
+                    // possible (kind is validated), but drop a stale entry
+                    // defensively so the snapshot never references a dead arena.
+                    arena_slots.remove(&index);
+                }
             }
         }
-        inner.reverse.insert_str(&id, new_slot);
+        // Every sparse space is re-inverted on the new slot: postings are
+        // keyed by slot, including spaces the patch did not touch. Multi
+        // spaces have no postings; they keep their arena blob and slot.
+        for (index, blob) in &stored {
+            let Some(space) = self.space_at(*index) else { continue };
+            let Some(postings) = self.postings_of(space) else { continue };
+            let column = self.space_blobs(space);
+            let reader = column.reader();
+            let Some(bytes) = reader.bytes(*blob) else {
+                // A Multi blob does not live in the column; skip its postings.
+                continue;
+            };
+            let mut scratch = Vec::new();
+            let Some(view) = self.view_space(space, bytes, &mut scratch) else {
+                continue;
+            };
+            inner.index_view(&postings, space, slot, view)?;
+        }
+        inner.tombstone_slot(old_slot);
+        inner.reverse.insert_str(&id, slot);
         inner.points.push(Some(NamedPoint {
             id: existing.id,
-            blob,
+            blobs: stored,
+            arena_slots,
             payload_blob: existing.payload_blob,
             payload: existing.payload,
         }));
@@ -1062,11 +1229,21 @@ impl NamedStore {
                     }
                 }
             }
-            VectorView::Multi { flat: _, dim } => {
+            VectorView::Multi { flat, dim } => {
                 if *dim != meta.vector_size {
                     return Err(VectorSearchError::CorruptData(format!(
                         "space {space} multi dimension {dim} differs from the declared {}",
                         meta.vector_size
+                    )));
+                }
+                let count = flat.len() / (*dim).max(1);
+                let cap = meta
+                    .multi_config
+                    .map_or(1, |multi| multi.max_vectors_per_point)
+                    .max(1);
+                if count == 0 || count > cap {
+                    return Err(VectorSearchError::CorruptData(format!(
+                        "space {space} multi vector has {count} sub-vectors, limit {cap}"
                     )));
                 }
             }
@@ -1075,14 +1252,128 @@ impl NamedStore {
     }
 }
 
+/// Root of the shared payload column. Reserved so a user space can never
+/// collide with it (validated in `CollectionConfig::validate_kind`).
+fn payload_root(gen_dir: &Path) -> PathBuf {
+    spaces_meta::segment_dir(gen_dir, PAYLOAD_SPACE, 0)
+        .parent()
+        .expect("segment dir has a parent")
+        .to_path_buf()
+}
+
+/// Root of one space's vector column.
+fn space_root(gen_dir: &Path, space: &str) -> PathBuf {
+    spaces_meta::segment_dir(gen_dir, space, 0)
+        .parent()
+        .expect("segment dir has a parent")
+        .to_path_buf()
+}
+
+/// Root of one Multi space's arena (`vectors.bin` + `offsets.bin`), a sibling
+/// of that space's `segments/` directory.
+fn arena_root(gen_dir: &Path, space: &str) -> PathBuf {
+    space_root(gen_dir, space).join("arena")
+}
+
+/// Create one arena per declared Multi space.
+fn create_multi_arenas(
+    gen_dir: &Path,
+    spaces: &BTreeMap<String, NamedSpaceMeta>,
+) -> Result<BTreeMap<String, Arc<MultiArena>>> {
+    spaces
+        .iter()
+        .filter(|(_, meta)| meta.kind == VectorKind::Multi)
+        .map(|(name, _)| {
+            Ok((
+                name.clone(),
+                Arc::new(MultiArena::create(&arena_root(gen_dir, name))?),
+            ))
+        })
+        .collect()
+}
+
+/// Open one arena per declared Multi space at the committed lengths/slots.
+fn open_multi_arenas(
+    gen_dir: &Path,
+    spaces: &BTreeMap<String, NamedSpaceMeta>,
+    lens: &HashMap<String, u64>,
+    slots: &HashMap<String, u64>,
+) -> Result<BTreeMap<String, Arc<MultiArena>>> {
+    spaces
+        .iter()
+        .filter(|(_, meta)| meta.kind == VectorKind::Multi)
+        .map(|(name, _)| {
+            Ok((
+                name.clone(),
+                Arc::new(MultiArena::open(
+                    &arena_root(gen_dir, name),
+                    lens.get(name).copied().unwrap_or(0),
+                    slots.get(name).copied().unwrap_or(0),
+                )?),
+            ))
+        })
+        .collect()
+}
+
+fn create_space_blobs(
+    gen_dir: &Path,
+    spaces: &BTreeMap<String, NamedSpaceMeta>,
+) -> Result<BTreeMap<String, Arc<SegmentedBlobs>>> {
+    spaces
+        .keys()
+        .map(|name| {
+            Ok((
+                name.clone(),
+                Arc::new(SegmentedBlobs::create(
+                    &space_root(gen_dir, name),
+                    BLOBS_FILE,
+                    DEFAULT_SEGMENT_BYTES,
+                )?),
+            ))
+        })
+        .collect()
+}
+
+fn open_space_blobs(
+    gen_dir: &Path,
+    spaces: &BTreeMap<String, NamedSpaceMeta>,
+    lens: &HashMap<String, u64>,
+) -> Result<BTreeMap<String, Arc<SegmentedBlobs>>> {
+    spaces
+        .keys()
+        .map(|name| {
+            Ok((
+                name.clone(),
+                Arc::new(SegmentedBlobs::open(
+                    &space_root(gen_dir, name),
+                    BLOBS_FILE,
+                    DEFAULT_SEGMENT_BYTES,
+                    lens.get(name).copied().unwrap_or(0),
+                )?),
+            ))
+        })
+        .collect()
+}
+
+fn space_order_from_config(spaces: &BTreeMap<String, VectorSpaceConfig>) -> BTreeMap<String, u16> {
+    spaces
+        .keys()
+        .enumerate()
+        .map(|(index, name)| (name.clone(), index as u16))
+        .collect()
+}
+
 /// Build the authoritative per-space metadata recorded in `spaces.json`.
+/// Per-space index/quantization override the collection tier, so a mixed
+/// collection can keep sparse spaces on Flat while dense spaces own a graph.
 fn build_space_meta(
-    spaces: &BTreeMap<String, crate::types::VectorSpaceConfig>,
-    index: &crate::types::IndexConfig,
+    spaces: &BTreeMap<String, VectorSpaceConfig>,
+    collection_index: &crate::types::IndexConfig,
 ) -> BTreeMap<String, SpaceMeta> {
     spaces
         .iter()
         .map(|(name, config)| {
+            let dense = config.kind() == VectorKind::Dense;
             (
                 name.clone(),
                 SpaceMeta {
@@ -1090,14 +1381,16 @@ fn build_space_meta(
                     distance: config.distance(),
                     dim: config.vector_size(),
                     multi_config: config.multi_config(),
-                    // The collection-level tier applies only to dense spaces;
-                    // sparse/multi metadata records Flat (validated at create).
-                    index: if config.kind() == VectorKind::Dense {
-                        index.clone()
+                    index: if dense {
+                        config.index().unwrap_or(collection_index).clone()
                     } else {
                         crate::types::IndexConfig::Flat
                     },
-                    quantization: None,
+                    quantization: if dense {
+                        config.quantization().cloned()
+                    } else {
+                        None
+                    },
                     dtype: config.dtype(),
                     dtype_params: DtypeParams::default(),
                     segment_slots: DEFAULT_SEGMENT_SLOTS,
@@ -1110,7 +1403,7 @@ fn build_space_meta(
 /// Derive the per-space element dtype and affine params from the declared
 /// space configs. Sparse/multi spaces always report F32.
 fn build_dtype_map(
-    spaces: &BTreeMap<String, crate::types::VectorSpaceConfig>,
+    spaces: &BTreeMap<String, VectorSpaceConfig>,
 ) -> BTreeMap<String, (crate::types::VectorDataType, DtypeParams)> {
     spaces
         .iter()
@@ -1118,31 +1411,29 @@ fn build_dtype_map(
         .collect()
 }
 
-/// Build the ANN index map for dense spaces declaring an HNSW tier (create
-/// path: empty index, no persisted graph yet).
+/// Build the ANN index map for dense spaces whose own config declares HNSW.
 fn build_ann_map(
     gen_dir: &Path,
     spaces: &BTreeMap<String, NamedSpaceMeta>,
-    index: &crate::types::IndexConfig,
-    _create: bool,
 ) -> Result<BTreeMap<String, Arc<crate::storage::space_ann::SpaceAnn>>> {
     let mut map = BTreeMap::new();
-    if let Some(config) = crate::storage::space_ann::SpaceAnn::hnsw_config(index) {
-        for (name, meta) in spaces {
-            if meta.kind != VectorKind::Dense {
-                continue;
-            }
-            map.insert(
-                name.clone(),
-                Arc::new(crate::storage::space_ann::SpaceAnn::create(
-                    gen_dir,
-                    name,
-                    meta.vector_size,
-                    meta.distance,
-                    config.clone(),
-                )?),
-            );
+    for (name, meta) in spaces {
+        if meta.kind != VectorKind::Dense {
+            continue;
         }
+        let Some(config) = crate::storage::space_ann::SpaceAnn::hnsw_config(&meta.index) else {
+            continue;
+        };
+        map.insert(
+            name.clone(),
+            Arc::new(crate::storage::space_ann::SpaceAnn::create(
+                gen_dir,
+                name,
+                meta.vector_size,
+                meta.distance,
+                config.clone(),
+            )?),
+        );
     }
     Ok(map)
 }
@@ -1152,39 +1443,29 @@ fn build_ann_map(
 fn build_ann_map_open(
     gen_dir: &Path,
     spaces: &BTreeMap<String, NamedSpaceMeta>,
-    index: &crate::types::IndexConfig,
     slot_capacity: u64,
 ) -> Result<BTreeMap<String, Arc<crate::storage::space_ann::SpaceAnn>>> {
     let mut map = BTreeMap::new();
-    if let Some(config) = crate::storage::space_ann::SpaceAnn::hnsw_config(index) {
-        for (name, meta) in spaces {
-            if meta.kind != VectorKind::Dense {
-                continue;
-            }
-            map.insert(
-                name.clone(),
-                Arc::new(crate::storage::space_ann::SpaceAnn::open(
-                    gen_dir,
-                    name,
-                    meta.vector_size,
-                    meta.distance,
-                    config.clone(),
-                    slot_capacity,
-                )?),
-            );
+    for (name, meta) in spaces {
+        if meta.kind != VectorKind::Dense {
+            continue;
         }
+        let Some(config) = crate::storage::space_ann::SpaceAnn::hnsw_config(&meta.index) else {
+            continue;
+        };
+        map.insert(
+            name.clone(),
+            Arc::new(crate::storage::space_ann::SpaceAnn::open(
+                gen_dir,
+                name,
+                meta.vector_size,
+                meta.distance,
+                config.clone(),
+                slot_capacity,
+            )?),
+        );
     }
     Ok(map)
-}
-
-/// Assign each declared space a stable index. `BTreeMap` iterates in name
-/// order, so the mapping survives a restart without being persisted.
-fn space_order(spaces: &BTreeMap<String, NamedSpaceMeta>) -> BTreeMap<String, u16> {
-    spaces
-        .keys()
-        .enumerate()
-        .map(|(index, name)| (name.clone(), index as u16))
-        .collect()
 }
 
 /// Open one postings store per sparse space, under `spaces/<space>/postings/`.

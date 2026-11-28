@@ -647,3 +647,47 @@ fn kind_compaction_publishes_a_generation() {
     assert_eq!(reopened.count(), 6);
     assert!(reopened.postings_restored());
 }
+
+#[test]
+fn multi_updates_reuse_arena_capacity() {
+    use crate::engine::LocalVectorEngine;
+    use crate::types::{SearchQuery, VectorData};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = LocalVectorEngine::open(tmp.path()).unwrap();
+    engine.create_collection("kb", &multi_config()).unwrap();
+    let point = multi_point("a", vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
+    engine.upsert("kb", point.clone()).unwrap();
+    let store = engine.kind_store("kb").unwrap().unwrap();
+    let (first_len, first_slots) = store.multi_stats();
+    assert!(first_len > 0);
+
+    engine
+        .upsert(
+            "kb",
+            multi_point("a", vec![vec![0.5, 0.5], vec![0.25, 0.75]]),
+        )
+        .unwrap();
+    let (second_len, second_slots) = store.multi_stats();
+    assert_eq!(second_len, first_len, "same sub-vector count must reuse capacity");
+    assert_eq!(second_slots, first_slots, "update must not allocate a new slot");
+
+    let hits = engine
+        .search(
+            "kb",
+            &SearchQuery::with_data(VectorData::multi(vec![vec![0.5, 0.5]]), 1),
+        )
+        .unwrap();
+    assert_eq!(hits[0].id, PointId::from("a"));
+    assert!((hits[0].score - 0.5).abs() < 1e-5);
+
+    engine
+        .upsert(
+            "kb",
+            multi_point("a", vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![1.0, 1.0]]),
+        )
+        .unwrap();
+    let (third_len, third_slots) = store.multi_stats();
+    assert!(third_len > first_len, "growth must append a larger region");
+    assert_eq!(third_slots, first_slots);
+}

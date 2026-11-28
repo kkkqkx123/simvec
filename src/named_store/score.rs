@@ -9,12 +9,23 @@ use crate::types::DistanceMetric;
 ///
 /// Dense, sparse and multi spaces share one implementation; the crate-wide
 /// higher-is-better contract is preserved for every kind.
+#[allow(dead_code)]
 pub(crate) fn score_pair(
     query: &crate::types::VectorData,
     stored: &crate::types::VectorView<'_>,
     metric: DistanceMetric,
 ) -> f32 {
-    crate::kind_store::score_view(query, stored, metric)
+    score_pair_with_norm(query, stored, metric, None)
+}
+
+/// `score_pair` with a precomputed sparse query norm for full-scan callers.
+pub(crate) fn score_pair_with_norm(
+    query: &crate::types::VectorData,
+    stored: &crate::types::VectorView<'_>,
+    metric: DistanceMetric,
+    query_norm: Option<f32>,
+) -> f32 {
+    crate::kind_store::score_view_with_norm(query, stored, metric, query_norm)
 }
 
 /// Accumulate sparse candidates directly from one space's posting lists.
