@@ -36,6 +36,7 @@
 | A11 | 量化检索 | named dense 空间按 per-space `quantization` 生效：`SpaceQuant` 管理 `spaces/<space>/quant/`，标量 int8 / 二值码只用于图遍历，候选分数始终由权威 blob 精确重算；Product 报 `InvalidConfig`；缺/短/损坏文件降级为精确遍历 | 不改变"分数必须精确"的契约，也不需要新 ADR（D13 只针对 Multi 量化） |
 | A12 | IVF 内核 | **不接入** `VectorAccess`（IVF 仍是 dense 专属、非剩余问题） | 缩小爆炸半径 |
 | A13 | D13 Multi 量化 / D15 ArcSwap 快照 | **本轮不做**（与上一版一致）：前者需新格式+ADR 且无数据支撑；后者是 `Inner` 七状态大规模 Arc 化，风险与收益不匹配 | 在 `remaining-work-plan` 已是定稿收敛，本轮专注 D8/D9 |
+| A14 | 压实栈（G-2 + H） | 槽位重排不再全量重建图——`HnswIndex::remap_topology` 沿 `old_to_new` 迁移拓扑、丢弃指向回收槽的边、对丢边节点用"存活邻居 + 经回收节点的二跳"重选地面层（旧槽空间算距离，此时旧代仍发布），并把 level/entry/seed 一并带过去；迁移被拒（未训练、无入口、覆盖行集不符）才回退 `rebuild_from_access`。压实本身按 **plan / stage / publish** 三段执行：plan 在 `gate`+`inner` 下复制槽表，stage 只持 `gate`（读继续由旧代服务），publish 重新取 `inner` 只做 O(1) 句柄切换，并在 WAL 截断/旧代删除前释放 | 取代 A13 里"压实在 slot 重排后强制重建"与"D15 不做"的结论：拓扑迁移让 rebuild 退出 publish，读阻塞从"整个压实"缩到 plan+publish；`hnsw.bin` 格式未变 |
 
 ## 2. `VectorAccess` trait（A1）
 

@@ -36,6 +36,7 @@ mod build;
 mod heal;
 mod maintain;
 mod persist;
+mod remap;
 mod search;
 
 /// Default cap on iterative-scan expansion rounds when a filtered search
@@ -336,6 +337,11 @@ pub(crate) struct HnswIndex {
     nodes: RwLock<Vec<Option<Arc<Node>>>>,
     entry: RwLock<Option<EntryPoint>>,
     rng: Mutex<SplitMix64>,
+    /// Seed this instance was created with. Kept so a topology migration can
+    /// rebuild the same deterministic level sequence instead of inventing a
+    /// new one (the level draw is seeded from the collection name and row
+    /// count, so a remapped graph must continue that sequence).
+    seed: u64,
     /// Serializes entry-point publication during concurrent builds (the
     /// counterpart of pgvector's `entryLock`). Unlike pgvector no second
     /// reader-facing lock is needed: the new entry is fully linked before
@@ -384,6 +390,7 @@ impl HnswIndex {
             nodes: RwLock::new(Vec::new()),
             entry: RwLock::new(None),
             rng: Mutex::new(SplitMix64::new(seed)),
+            seed,
             promote_lock: Mutex::new(()),
             built_at_live_count: AtomicU64::new(0),
             overwrites_since_build: AtomicU64::new(0),
@@ -417,6 +424,74 @@ impl HnswIndex {
 
     pub(crate) fn node_count(&self) -> usize {
         self.nodes.read().iter().flatten().count()
+    }
+
+    /// Edges rewritten by local repair (test only). Used to prove a migration
+    /// actually re-selected the neighborhoods it damaged.
+    #[cfg(test)]
+    pub(crate) fn healed_edges(&self) -> u64 {
+        self.healed_edges.load(Ordering::Relaxed)
+    }
+
+    /// Structural self-check used by the topology-migration tests: every
+    /// adjacency target must exist, lists must respect the layer cap and hold
+    /// no duplicates, and the entry point must name a node of the same level.
+    #[cfg(test)]
+    pub(crate) fn topology_violation(&self) -> Option<String> {
+        let nodes = self.nodes.read();
+        for (slot, node) in nodes.iter().enumerate() {
+            let Some(node) = node else { continue };
+            for layer in 0..=node.level {
+                let cap = self.layer_cap(layer);
+                let list = node.layer(layer).read();
+                if list.len() > cap {
+                    return Some(format!(
+                        "slot {slot} layer {layer}: degree {} over cap {cap}",
+                        list.len()
+                    ));
+                }
+                let mut seen = std::collections::HashSet::new();
+                for &neighbor in list.iter() {
+                    if nodes
+                        .get(neighbor as usize)
+                        .map(|node| node.is_none())
+                        .unwrap_or(true)
+                    {
+                        return Some(format!(
+                            "slot {slot} layer {layer}: dangling edge to {neighbor}"
+                        ));
+                    }
+                    if !seen.insert(neighbor) {
+                        return Some(format!(
+                            "slot {slot} layer {layer}: duplicate edge to {neighbor}"
+                        ));
+                    }
+                }
+            }
+        }
+        let Some(entry) = *self.entry.read() else {
+            return Some("no entry point".to_string());
+        };
+        match nodes.get(entry.slot as usize).and_then(|node| node.as_ref()) {
+            None => Some(format!("entry slot {} is absent", entry.slot)),
+            Some(node) if node.level != entry.level => Some(format!(
+                "entry level {} does not match node level {}",
+                entry.level, node.level
+            )),
+            Some(_) => None,
+        }
+    }
+
+    /// Node ids this graph currently holds, ascending. Used to prove a
+    /// topology migration covers exactly the caller's row set before its row
+    /// hash is published.
+    pub(crate) fn node_slots(&self) -> Vec<u32> {
+        self.nodes
+            .read()
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, node)| node.as_ref().map(|_| slot as u32))
+            .collect()
     }
 
     pub(crate) fn built_at_live_count(&self) -> u64 {
@@ -514,6 +589,10 @@ impl HnswIndex {
         self.nodes.read().get(slot as usize).cloned().flatten()
     }
 
+    /// Internal distance under this graph's metric. Production paths resolve
+    /// vectors through [`crate::index::VectorAccess`] instead, so this only
+    /// serves tests that reason about raw slices.
+    #[cfg(test)]
     fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
         crate::distance::distance(self.metric, a, b)
     }

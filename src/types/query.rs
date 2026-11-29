@@ -479,17 +479,42 @@ impl SearchResult {
 ///
 /// `SearchMode::KNN` is allowed: its `ef_search` is a genuine ANN recall knob
 /// that the named dense path now honors, and its `k` is just the result
-/// count. `TopK`/`Range`, `nprobe` (IVF-only) and per-query `quantization`
-/// remain dense-only and are still rejected.
+/// count.
+///
+/// `SearchMode::Range` is allowed as well, because the exact-scan read paths
+/// already implement exactly its semantics — no per-kind adapter is needed:
+///
+/// - `radius` maps to [`SearchQuery::score_threshold`], and both
+///   `named_store::read` and `kind_store::read` drop every candidate whose
+///   (public, higher-is-better) score falls below it;
+/// - `max_results` maps to [`SearchQuery::effective_limit`], which already
+///   falls back to `limit` when the caller passes `None`.
+///
+/// So `Range` on an exact-scan collection is bit-for-bit the same contract as
+/// on a dense collection, which is what makes it safe to admit here.
+///
+/// `SearchMode::TopK` stays rejected: its contract is "ignore every threshold
+/// and return exactly `n`", which the threshold+cap model this path implements
+/// cannot express. Admitting it would hide a semantic difference behind a
+/// whitelist entry. `nprobe` (IVF-only) and per-query `quantization` are also
+/// still dense-only.
+///
+/// A non-finite `radius` is rejected for `Range`: `score < +inf` never holds,
+/// so `radius = +inf` would silently return an empty page, and `NaN` makes
+/// every comparison false. Both are caller bugs rather than "no bound" (use
+/// `None` / plain `KNN` for that).
 pub(crate) fn reject_exact_query_controls(query: &SearchQuery) -> crate::error::Result<()> {
-    let unsupported_mode = match &query.search_mode {
-        None => false,
-        Some(SearchMode::KNN { .. }) => false,
-        Some(SearchMode::TopK(_)) | Some(SearchMode::Range { .. }) => true,
-    };
+    if let Some(SearchMode::Range { radius, .. }) = &query.search_mode {
+        if !radius.is_finite() {
+            return Err(VectorSearchError::InvalidConfig(
+                "range radius must be finite".to_string(),
+            ));
+        }
+    }
+    let unsupported_mode = matches!(&query.search_mode, Some(SearchMode::TopK(_)));
     if unsupported_mode || query.nprobe.is_some() || query.quantization.is_some() {
         return Err(VectorSearchError::InvalidConfig(
-            "TopK/Range search modes, nprobe and quantization controls only apply to dense collections"
+            "TopK search mode, nprobe and quantization controls only apply to dense collections"
                 .to_string(),
         ));
     }

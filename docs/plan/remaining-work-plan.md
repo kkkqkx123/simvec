@@ -71,7 +71,7 @@
 | **D12** | Multi 点级 ANN | **不做**（成本门槛未达，且无 benchmark 证据） | `design/04 §4.2`；永久不做亦符合"设计明确不做"边界 |
 | **D13** | Multi 量化 | **本次不做**；仅落地 query norm 单例（04-a），scalar 量化 rescore（04-b）列为门槛后项 | 量化码布局与变长子向量对齐是新格式，无现成数据支撑；query norm 是高性价比无损改动 |
 | **D14** | 压实任务类型 | **复用 `MaintenanceJob::Compact(name)`，消费端改三态分派（Dense/Named/Kind）** | `compact_collection` 已有三态模板 |
-| **D15** | 压实读不中断 | **本次采用"短 gate + 复用现有 stage/publish"，不引入完整 `NamedServing` ArcSwap 快照**；后台调度仅对"当前无并发读authors"安全的集合生效，保留 gate 串行语义 | 完整 ArcSwap 快照是 `Inner` 大规模重构（points/blobs/arenas/postings/ann 全部 Arc 化），风险过高；后台压实以"不破坏现有 461 测试 + poison 语义"为硬约束，先用 gate 串行保证正确性，读不中断列为后续 ADR。**这是相对 design/05 §4.1 的保守收敛，须在 §7 明确记录** |
+| **D15** | 压实读不中断 | **本次采用"短 gate + 复用现有 stage/publish"，不引入完整 `NamedServing` ArcSwap 快照**；后台调度仅对"当前无并发读authors"安全的集合生效，保留 gate 串行语义 | 完整 ArcSwap 快照是 `Inner` 大规模重构（points/blobs/arenas/postings/ann 全部 Arc 化），风险过高；后台压实以"不破坏现有 461 测试 + poison 语义"为硬约束，先用 gate 串行保证正确性，读不中断列为后续 ADR。**这是相对 design/05 §4.1 的保守收敛，须在 §7 明确记录**。**后续更新**：D15 已按 plan/stage/publish 落地（`313d374`，见 `docs/plan/named-multi-sparse-fgh-execution.md §6`），仍不做完整 ArcSwap 快照 |
 | D16 | 压实触发指标 | **槽比例 `(len-live)/len` 为主，取所有 space 最差值；blob/arena 字节比例暂不实现** | 字节比例需先给 arena 加 `garbage_bytes()`（新接口，非关键路径）；槽比例已足够触发 |
 | D17 | ACK 水位 | **generation lsn 一刀切** | 降低首版复杂度 |
 | — | R-1 修复方式 | **方案 A：上层扩宽 ef/k（≤3 轮）+ exact 回退；分数从权威 blob 重算** | 正确性最小改动，不动图结构；`read.rs:280-300` 已保证 blob 重算 |
@@ -200,7 +200,7 @@ design/05 倾向 D15=完整 ArcSwap 快照、design/04 倾向 04-b scalar 量化
 | --- | --- | --- | --- |
 | A · R-1 扩宽+回退 | D4/D10 不做图内过滤；方案 A | ☑ 已完成并验证 | `named_store/read.rs` ANN 分支改重试循环（≤3 轮 ef/k 翻倍，`SearchRetry::EfDoubling`）+ exact 回退；`tests/named_filtered_ann_test.rs`（3 测试通过） |
 | B · 文档订正 | D-2/D-3 | ☑ 已完成并验证 | `storage-comparison-with-qdrant.md:7` 裸引用改为指向事实源；`remediation`/两份 `analysis` 的写死进展段改为指向 status-audit/design/本方案；grep 确认无裸链接 |
-| C · D11 ef 解冻 | per-query 优先 | ☑ 已完成并验证 | `query.rs:reject_exact_query_controls` 允许 `SearchMode::KNN`（取 `ef_search`），仍拒绝 TopK/Range/nprobe/quantization；`per_query_ef_is_honored` 通过 |
+| C · D11 ef 解冻 | per-query 优先 | ☑ 已完成并验证 | `query.rs:reject_exact_query_controls` 允许 `SearchMode::KNN`（取 `ef_search`），当时仍拒绝 TopK/Range/nprobe/quantization（**后续更新**：`Range` 已随 F 切片放行，见 `named-multi-sparse-fgh-execution.md §2`；TopK/nprobe/quantization 仍拒绝）；`per_query_ef_is_honored` 通过 |
 | D · O-1 可观测性 | 不碰 C ABI | ☑ 已完成并验证 | `types/info.rs` 增 `SpaceStatus`+`by_space`（serde default，`MaintenanceStatus` 去 Eq 因 f64）；`named_store.rs`/`kind_store.rs` 增 `space_status()`；`engine/maintenance.rs` 不再硬编码；`tests/maintenance_status_test.rs`（4 测试）；CLI 4 测试 + c_api 构建通过 |
 | E · 04-a query norm | 不做量化（D13） | ☑ 已完成并验证 | `score.rs` 增 `MultiQueryScorer` + `max_sim_with_norms`（Cosine query 子向量范数每查询算一次，其余 metric 原路径）；named/kind read.rs 循环外构造 scorer、Multi 分支复用；2 个 1e-4 一致性单测；463 单测全绿 |
 | F · P-1（安全子集） | 指纹跳过静止重建 → **本轮升级为槽位集哈希** | ☑ 已完成并验证 | `space_ann.rs` 用顺序无关的 `slots_hash`（`slot_hash` + `wrapping_add`，插入/删除 O(1) 前进）+ `rows.bin` sidecar 取代 `rows_fingerprint`/`built_fingerprint`；`checkpoint_after_incremental_writes_persists_without_rebuilding`、`slot_set_hash_is_order_independent_and_member_sensitive` 单测；有写入的 checkpoint 不再重建整图 |

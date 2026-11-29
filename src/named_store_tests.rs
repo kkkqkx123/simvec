@@ -1175,3 +1175,788 @@ fn named_multi_space_wal_replay_without_checkpoint() {
         .unwrap();
     assert_eq!(hits.len(), 1);
 }
+
+#[test]
+fn distance_between_matches_materialized_distance() {
+    use crate::index::VectorAccess;
+    use crate::types::VectorDataType;
+
+    // `distance_between` is the node→node primitive build/heal use. It must
+    // agree with `distance(metric, &get(a), &get(b))` for both a zero-copy
+    // (F32) and a decoded (typed) source, otherwise migrating the callers
+    // would silently change graph topology.
+    for (dtype, label) in [
+        (VectorDataType::F32, "f32"),
+        (VectorDataType::F16, "f16"),
+        (VectorDataType::Uint8, "uint8"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("pair");
+        let storage = crate::types::StorageConfig::default();
+        let spaces = BTreeMap::from([(
+            "text".to_string(),
+            VectorSpaceConfig::dense_typed(4, DistanceMetric::Cosine, dtype),
+        )]);
+        let store = NamedStore::create(
+            &dir,
+            "named_pair",
+            &spaces,
+            None,
+            &IndexConfig::Hnsw(crate::types::HnswConfig::default()),
+            &storage,
+        )
+        .unwrap();
+        let points: Vec<VectorPoint> = (0..32u32)
+            .map(|i| {
+                VectorPoint::with_named(
+                    format!("p{i}"),
+                    "text",
+                    VectorData::dense(vec![
+                        i as f32 + 1.0,
+                        (i % 5) as f32 + 1.0,
+                        (i % 3) as f32 + 1.0,
+                        1.0,
+                    ]),
+                )
+            })
+            .collect();
+        store.upsert_batch(&points).unwrap();
+        store.checkpoint().unwrap();
+
+        let inner = store.inner.lock();
+        let (space_idx, dim, dt, params) = store.vector_access_params("text").unwrap();
+        let column = store.blobs.load().get("text").cloned().unwrap();
+        let reader = column.reader();
+        let access =
+            super::vector_access::NamedVectorAccess::new(&inner, reader, space_idx, dim, dt, params);
+
+        let mut compared = 0u32;
+        for a in 0..points.len() as u64 {
+            for b in 0..points.len() as u64 {
+                let expected = {
+                    let va = access.get(a).unwrap();
+                    let vb = access.get(b).unwrap();
+                    crate::distance::distance(DistanceMetric::Cosine, &va, &vb)
+                };
+                let got = access
+                    .distance_between(a, b, DistanceMetric::Cosine)
+                    .unwrap();
+                assert!(
+                    (got - expected).abs() <= 1e-4,
+                    "{label}: slots {a}/{b} -> {got} vs {expected}"
+                );
+                // Symmetry: a node→node distance must not depend on order.
+                let reversed = access
+                    .distance_between(b, a, DistanceMetric::Cosine)
+                    .unwrap();
+                assert!((reversed - got).abs() <= 1e-4, "{label}: asymmetric pair");
+                compared += 1;
+            }
+        }
+        assert!(compared >= 32 * 32);
+        // Absent slots report `None` instead of panicking or fabricating.
+        assert!(access.distance_between(0, 10_000, DistanceMetric::Cosine).is_none());
+    }
+}
+
+/// `typed_build_decode_count_is_linear_in_nodes` (G-1): building a typed graph
+/// must decode each *node* once, not each candidate pair. The only materializing
+/// path left in a build is `assemble`-time `get()` of the inserted vector, so the
+/// typed `get()` count tracks the slot count while the pairwise work goes through
+/// the non-allocating `distance_between`.
+#[test]
+fn typed_build_decode_count_is_linear_in_nodes() {
+    use crate::types::VectorDataType;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("named_typed_build");
+    let storage = crate::types::StorageConfig::default();
+    let spaces = BTreeMap::from([(
+        "text".to_string(),
+        VectorSpaceConfig::dense_typed(4, DistanceMetric::Cosine, VectorDataType::F16),
+    )]);
+    let store = NamedStore::create(
+        &dir,
+        "named_typed_build",
+        &spaces,
+        None,
+        &IndexConfig::Hnsw(crate::types::HnswConfig::default()),
+        &storage,
+    )
+    .unwrap();
+    let nodes = 96u32;
+    let points: Vec<VectorPoint> = (0..nodes)
+        .map(|i| {
+            VectorPoint::with_named(
+                format!("p{i}"),
+                "text",
+                VectorData::dense(vec![
+                    i as f32 + 1.0,
+                    (i % 7) as f32,
+                    (i % 5) as f32 + 0.5,
+                    1.0,
+                ]),
+            )
+        })
+        .collect();
+    store.upsert_batch(&points).unwrap();
+
+    super::vector_access::reset_typed_decode_counters();
+    store.checkpoint().unwrap();
+    let gets = super::vector_access::typed_get_count();
+    let pairs = super::vector_access::typed_pair_count();
+
+    assert!(
+        gets <= nodes as u64,
+        "a build may decode at most one vector per node, decoded {gets} for {nodes} nodes"
+    );
+    assert!(
+        pairs > nodes as u64,
+        "neighbor selection must run through distance_between, saw only {pairs} pairs"
+    );
+
+    // Sanity: the graph is real and queries still work after the change.
+    // Query exactly at p6's vector: the typed graph must return it first.
+    let hits = store
+        .search(&named_query("text", VectorData::dense(vec![7.0, 6.0, 1.5, 1.0])))
+        .unwrap();
+    assert_eq!(hits[0].id, PointId::from("p6"));
+}
+
+/// `typed_heal_decodes_once_per_peer` (G-1): repairing the neighborhood of a
+/// deleted point must not decode a single stored vector — the peer's own vector
+/// is only an origin for `distance_between`, and existence is a metadata probe.
+#[test]
+fn typed_heal_decodes_once_per_peer() {
+    use crate::types::VectorDataType;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("named_typed_heal");
+    let storage = crate::types::StorageConfig::default();
+    let spaces = BTreeMap::from([(
+        "text".to_string(),
+        VectorSpaceConfig::dense_typed(4, DistanceMetric::Cosine, VectorDataType::F16),
+    )]);
+    let hnsw = IndexConfig::Hnsw(crate::types::HnswConfig {
+        m: 8,
+        ef_construct: 32,
+        ef_search: 32,
+        ..crate::types::HnswConfig::default()
+    });
+    let store =
+        NamedStore::create(&dir, "named_typed_heal", &spaces, None, &hnsw, &storage).unwrap();
+    let nodes = 64u32;
+    let points: Vec<VectorPoint> = (0..nodes)
+        .map(|i| {
+            VectorPoint::with_named(
+                format!("p{i}"),
+                "text",
+                VectorData::dense(vec![
+                    i as f32 + 1.0,
+                    (i % 7) as f32 + 1.0,
+                    (i % 5) as f32 + 1.0,
+                    1.0,
+                ]),
+            )
+        })
+        .collect();
+    store.upsert_batch(&points).unwrap();
+    store.checkpoint().unwrap();
+
+    super::vector_access::reset_typed_decode_counters();
+    // Deleting p31 (a mid graph node with a full neighborhood) runs the local
+    // heal over every inbound and outbound peer.
+    store.delete(&PointId::from("p31")).unwrap();
+    let gets = super::vector_access::typed_get_count();
+    let pairs = super::vector_access::typed_pair_count();
+
+    assert!(
+        gets <= 2,
+        "heal must not decode per peer or per candidate, decoded {gets}"
+    );
+    assert!(pairs > 0, "heal must score node pairs through distance_between");
+
+    // The repaired graph still serves the deleted point's neighborhood.
+    let hits = store
+        .search(&named_query(
+            "text",
+            VectorData::dense(vec![32.0, 4.0, 2.0, 1.0]),
+        ))
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert!(
+        hits.iter().all(|r| r.id != PointId::from("p31")),
+        "the deleted point must not resurface"
+    );
+}
+
+/// `compaction_remaps_graph_instead_of_rebuilding` (G-2): a compaction that
+/// only reclaims slots must migrate the published topology instead of paying
+/// for a full `O(N log N)` rebuild.
+#[test]
+fn compaction_remaps_graph_instead_of_rebuilding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("named_remap");
+    let storage = crate::types::StorageConfig::default();
+    let hnsw = IndexConfig::Hnsw(crate::types::HnswConfig {
+        m: 8,
+        ef_construct: 32,
+        ef_search: 32,
+        ..crate::types::HnswConfig::default()
+    });
+    let dense = BTreeMap::from([(
+        "text".to_string(),
+        VectorSpaceConfig::dense(4, DistanceMetric::Cosine),
+    )]);
+    let store = NamedStore::create(&dir, "named_remap", &dense, None, &hnsw, &storage).unwrap();
+    let nodes = 300u32;
+    let points: Vec<VectorPoint> = (0..nodes)
+        .map(|i| {
+            VectorPoint::with_named(
+                format!("p{i}"),
+                "text",
+                VectorData::dense(vec![
+                    i as f32 + 1.0,
+                    (i % 11) as f32 + 1.0,
+                    (i % 7) as f32 + 0.5,
+                    1.0,
+                ]),
+            )
+        })
+        .collect();
+    store.upsert_batch(&points).unwrap();
+    // The checkpoint publishes a trained graph.
+    store.checkpoint().unwrap();
+    assert!(store.ann.load().get("text").unwrap().is_trained());
+
+    // Reclaim 40% of the slots.
+    for i in 0..nodes {
+        if i % 5 < 2 {
+            store.delete(&PointId::from(format!("p{i}"))).unwrap();
+        }
+    }
+    let live = store.count();
+    assert_eq!(live, 180, "the test must actually reclaim slots");
+
+    crate::storage::space_ann::reset_graph_build_count();
+    let reclaimed = store.compact().unwrap();
+    assert_eq!(reclaimed, 120);
+    assert_eq!(
+        crate::storage::space_ann::graph_build_count(),
+        0,
+        "compaction must migrate the topology, not rebuild it"
+    );
+
+    let ann = store.ann.load();
+    let index = ann.get("text").unwrap();
+    assert!(index.is_trained(), "the migrated graph must still be trained");
+    assert_eq!(
+        index.node_count() as u64,
+        live,
+        "the migrated graph must cover exactly the compacted rows"
+    );
+    assert!(
+        !index.dirty(),
+        "a migration persists what it adopts"
+    );
+    assert!(
+        !index.needs_rebuild(live),
+        "the migrated row hash must match the new row set"
+    );
+    assert_eq!(index.topology_violation(), None);
+    drop(ann);
+
+    // The compiled-in graph remains usable through the public search path and
+    // survives a reopen (it was written as an ordinary `hnsw.bin`).
+    let query = named_query(
+        "text",
+        VectorData::dense(vec![101.0, 3.0, 2.5, 1.0]),
+    );
+    let hits = store.search(&query).unwrap();
+    assert!(!hits.is_empty());
+    drop(store);
+
+    let reopened = NamedStore::open(&dir, &storage).unwrap();
+    let reopened_ann = reopened.ann.load();
+    let index = reopened_ann.get("text").unwrap();
+    assert!(
+        index.is_trained(),
+        "the migrated graph must reload from disk"
+    );
+    assert_eq!(index.node_count() as u64, live);
+    drop(reopened_ann);
+    let hits = reopened.search(&query).unwrap();
+    assert!(!hits.is_empty());
+}
+
+/// `remap_falls_back_to_rebuild_for_untrained_graph` (G-2): a space with no
+/// trained graph cannot be migrated, so compaction still builds one.
+#[test]
+fn compaction_rebuilds_a_space_without_a_trained_graph() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("named_untrained");
+    let storage = crate::types::StorageConfig::default();
+    let hnsw = IndexConfig::Hnsw(crate::types::HnswConfig {
+        m: 8,
+        ef_construct: 32,
+        ef_search: 32,
+        ..crate::types::HnswConfig::default()
+    });
+    let dense = BTreeMap::from([(
+        "text".to_string(),
+        VectorSpaceConfig::dense(4, DistanceMetric::Cosine),
+    )]);
+    let store =
+        NamedStore::create(&dir, "named_untrained", &dense, None, &hnsw, &storage).unwrap();
+    let points: Vec<VectorPoint> = (0..64u32)
+        .map(|i| {
+            VectorPoint::with_named(
+                format!("p{i}"),
+                "text",
+                VectorData::dense(vec![i as f32 + 1.0, 1.0, 1.0, 1.0]),
+            )
+        })
+        .collect();
+    // No checkpoint: the graph is not trained yet.
+    store.upsert_batch(&points).unwrap();
+    assert!(!store.ann.load().get("text").unwrap().is_trained());
+    for i in 0..16u32 {
+        store.delete(&PointId::from(format!("p{i}"))).unwrap();
+    }
+
+    crate::storage::space_ann::reset_graph_build_count();
+    store.compact().unwrap();
+    assert_eq!(
+        crate::storage::space_ann::graph_build_count(),
+        1,
+        "an untrained space must fall back to a full build"
+    );
+    let ann = store.ann.load();
+    let index = ann.get("text").unwrap();
+    assert!(index.is_trained());
+    assert_eq!(index.node_count() as u64, store.count());
+}
+
+// ---- compaction: reads stay unblocked (H) -----------------------------
+
+/// A named collection with one dense space and a payload field index.
+fn unblocked_spaces() -> BTreeMap<String, VectorSpaceConfig> {
+    BTreeMap::from([(
+        "v".to_string(),
+        VectorSpaceConfig::dense(4, DistanceMetric::Cosine),
+    )])
+}
+
+fn unblocked_point(i: u64) -> VectorPoint {
+    VectorPoint::with_named(
+        format!("p{i}"),
+        "v",
+        VectorData::dense(vec![
+            i as f32 + 1.0,
+            (i % 13) as f32 + 1.0,
+            (i % 7) as f32 + 0.5,
+            1.0,
+        ]),
+    )
+    .with_payload_kv("bucket", serde_json::json!(format!("b{}", i % 4)))
+}
+
+/// `reads_are_served_while_compaction_stages` (H): while the compactor is in
+/// its staging phase it holds only `gate`, not `inner`, so a reader thread must
+/// keep getting complete, correct answers. The judgement is a *count of queries
+/// completed inside the observed staging window*, not a latency number, so it
+/// does not depend on machine speed.
+#[test]
+fn reads_are_served_while_compaction_stages() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("named_unblocked");
+    let storage = crate::types::StorageConfig::default();
+    let store = NamedStore::create(
+        &dir,
+        "named_unblocked",
+        &unblocked_spaces(),
+        None,
+        &IndexConfig::Flat,
+        &storage,
+    )
+    .unwrap();
+    let nodes = 12_000u32;
+    let points: Vec<VectorPoint> = (0..nodes as u64).map(unblocked_point).collect();
+    // Upserting the same ids twice tombstones the first copy of every point,
+    // so a single batch call produces 50% garbage — the shape a compaction
+    // actually reclaims, without thousands of individual deletes.
+    store.upsert_batch(&points).unwrap();
+    store.upsert_batch(&points).unwrap();
+    store.checkpoint().unwrap();
+    let live = store.count();
+    assert_eq!(live, nodes as u64);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let served_in_window = Arc::new(AtomicU64::new(0));
+    let errors = Arc::new(AtomicU64::new(0));
+    let empty = Arc::new(AtomicU64::new(0));
+    let window_seen = Arc::new(AtomicBool::new(false));
+
+    let reader = {
+        let store = Arc::clone(&store);
+        let stop = Arc::clone(&stop);
+        let served = Arc::clone(&served_in_window);
+        let errors = Arc::clone(&errors);
+        let empty = Arc::clone(&empty);
+        let window_seen = Arc::clone(&window_seen);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                let active = super::lifecycle::compaction_stage_active();
+                if active {
+                    window_seen.store(true, Ordering::Release);
+                }
+                let query = named_query("v", VectorData::dense(vec![7.0, 3.0, 2.5, 1.0]))
+                    .with_payload(false);
+                match store.search(&query) {
+                    Ok(results) => {
+                        if results.is_empty() {
+                            empty.fetch_add(1, Ordering::Relaxed);
+                        } else if active {
+                            served.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Err(_) => {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        })
+    };
+
+    // Hold the staging window open so the observation is independent of how
+    // fast this machine stages.
+    super::lifecycle::set_stage_pause_ms(500);
+    let reclaimed = store.compact().unwrap();
+    super::lifecycle::set_stage_pause_ms(0);
+    stop.store(true, Ordering::Release);
+    reader.join().unwrap();
+
+    assert_eq!(reclaimed, live);
+    assert_eq!(store.count(), live);
+    assert_eq!(
+        errors.load(Ordering::Relaxed),
+        0,
+        "reads must never fail during a compaction"
+    );
+    assert_eq!(
+        empty.load(Ordering::Relaxed),
+        0,
+        "a read must never observe an empty collection mid-compaction"
+    );
+    assert!(
+        window_seen.load(Ordering::Relaxed),
+        "the reader never observed the staging window; the probe is broken"
+    );
+    let served = served_in_window.load(Ordering::Relaxed);
+    eprintln!("reads completed inside the staging window: {served}");
+    assert!(
+        served >= 5,
+        "reads must be served *while* staging, saw only {served} completed queries"
+    );
+}
+
+/// `compaction_publish_is_short` (H): publish must stay a small fraction of
+/// the compaction. Anything that puts bulk work (a graph rebuild, an index
+/// rebuild) back into the publish phase blows this ratio up regardless of how
+/// fast the machine is.
+#[test]
+fn compaction_publish_is_short() {
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("named_publish");
+    let storage = crate::types::StorageConfig::default();
+    let store = NamedStore::create(
+        &dir,
+        "named_publish",
+        &unblocked_spaces(),
+        None,
+        &IndexConfig::Flat,
+        &storage,
+    )
+    .unwrap();
+    let nodes = 4_000u32;
+    let points: Vec<VectorPoint> = (0..nodes as u64).map(unblocked_point).collect();
+    store.upsert_batch(&points).unwrap();
+    // Rewriting every point tombstones the whole first generation, which is
+    // then the only thing the compaction has to reclaim.
+    store.upsert_batch(&points).unwrap();
+    store.checkpoint().unwrap();
+
+    let started = std::time::Instant::now();
+    let epoch = super::lifecycle::compaction_stage_epoch();
+    let handle = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || store.compact())
+    };
+    // Wait for this compaction to enter staging.
+    while super::lifecycle::compaction_stage_epoch() == epoch && !handle.is_finished() {
+        std::thread::yield_now();
+    }
+    let mut staging_seen = false;
+    // Watch for the staging window to close: everything after that is publish.
+    while !handle.is_finished() {
+        if super::lifecycle::compaction_stage_active() {
+            staging_seen = true;
+        } else if staging_seen {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    let publish_started = std::time::Instant::now();
+    let reclaimed = handle.join().unwrap().unwrap();
+    let publish = publish_started.elapsed();
+    let total = started.elapsed();
+
+    assert!(reclaimed > 0);
+    assert!(
+        staging_seen,
+        "the staging window closed before it could be observed; increase the row count"
+    );
+    eprintln!("compaction split: staging {:?}, publish {:?}", total - publish, publish);
+    // Publish is the generation commit: a manifest fsync, the handle swap, the
+    // WAL truncate and deleting the old generation. It is a fixed cost — what
+    // must never land here again is a per-row pass. The structural proof is
+    // `graph_build_count() == 0` in
+    // `compaction_remaps_graph_instead_of_rebuilding` plus the staged payload
+    // index build; this bound only catches the gross regression of moving bulk
+    // work back into the blocking window, so it is deliberately loose (an fsync
+    // on a slow CI disk is not a bug).
+    assert!(
+        publish < std::time::Duration::from_secs(5),
+        "publish took {publish:?} of {total:?}; bulk work moved back into the blocking phase"
+    );
+}
+
+/// `payload_index_definition_survives_concurrent_compaction` (H): compaction
+/// releases `inner` for its staging phase, so the definition entry points must
+/// take `gate` too — otherwise a definition created mid-stage would be on disk
+/// but overwritten in memory by the staged index manager.
+#[test]
+fn payload_index_definition_survives_concurrent_compaction() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("named_index_defs");
+    let storage = crate::types::StorageConfig::default();
+    let store = NamedStore::create(
+        &dir,
+        "named_index_defs",
+        &unblocked_spaces(),
+        None,
+        &IndexConfig::Flat,
+        &storage,
+    )
+    .unwrap();
+    let nodes = 6_000u32;
+    let points: Vec<VectorPoint> = (0..nodes as u64).map(unblocked_point).collect();
+    store.upsert_batch(&points).unwrap();
+    store.upsert_batch(&points).unwrap();
+    store.checkpoint().unwrap();
+
+    let created = Arc::new(AtomicBool::new(false));
+    let compactor = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || store.compact())
+    };
+    // Wait for the staging window, then define an index from another thread.
+    while !super::lifecycle::compaction_stage_active() && !compactor.is_finished() {
+        std::thread::yield_now();
+    }
+    if super::lifecycle::compaction_stage_active() {
+        store
+            .create_payload_index("bucket", crate::types::PayloadSchemaType::Keyword)
+            .unwrap();
+        created.store(true, Ordering::Release);
+    }
+    let reclaimed = compactor.join().unwrap().unwrap();
+    assert!(reclaimed > 0);
+
+    let fields: Vec<String> = store
+        .list_payload_indexes()
+        .into_iter()
+        .map(|(field, _)| field)
+        .collect();
+    assert!(
+        fields.contains(&"bucket".to_string()),
+        "the definition must survive the publish (in-memory: {fields:?})"
+    );
+    if created.load(Ordering::Acquire) {
+        // And it is still there after a restart: the definition file and the
+        // in-memory state agree.
+        drop(store);
+        let reopened = NamedStore::open(&dir, &storage).unwrap();
+        let fields: Vec<String> = reopened
+            .list_payload_indexes()
+            .into_iter()
+            .map(|(field, _)| field)
+            .collect();
+        assert!(
+            fields.contains(&"bucket".to_string()),
+            "the definition must survive a reopen: {fields:?}"
+        );
+    }
+}
+
+/// `concurrent_reads_and_writes_during_compaction_stay_consistent` (H): with
+/// staging no longer holding `inner`, readers run against the old generation
+/// while writers queue on `gate`. Repeated compactions under that load must not
+/// lose a write, resurrect a reclaimed slot, or leave a staging directory
+/// behind.
+#[test]
+fn concurrent_reads_and_writes_during_compaction_stay_consistent() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("named_concurrent");
+    let storage = crate::types::StorageConfig::default();
+    let store = NamedStore::create(
+        &dir,
+        "named_concurrent",
+        &unblocked_spaces(),
+        None,
+        &IndexConfig::Flat,
+        &storage,
+    )
+    .unwrap();
+    let base = 400u64;
+    store
+        .upsert_batch(&(0..base).map(unblocked_point).collect::<Vec<_>>())
+        .unwrap();
+    store.checkpoint().unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let errors = Arc::new(AtomicU64::new(0));
+    let reads = Arc::new(AtomicU64::new(0));
+    let writes = Arc::new(AtomicU64::new(0));
+
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let store = Arc::clone(&store);
+            let stop = Arc::clone(&stop);
+            let errors = Arc::clone(&errors);
+            let reads = Arc::clone(&reads);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let query = named_query("v", VectorData::dense(vec![3.0, 2.0, 1.5, 1.0]))
+                        .with_payload(false);
+                    match store.search(&query) {
+                        Ok(results) if !results.is_empty() => {
+                            reads.fetch_add(1, Ordering::Relaxed);
+                        }
+                        // An empty page while points exist is a correctness bug.
+                        Ok(_) => {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+
+    let writer = {
+        let store = Arc::clone(&store);
+        let stop = Arc::clone(&stop);
+        let errors = Arc::clone(&errors);
+        let writes = Arc::clone(&writes);
+        std::thread::spawn(move || {
+            let mut round = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                // Overwrite a slice of the base points every round: each
+                // overwrite tombstones the previous slot, which is exactly the
+                // garbage a compaction reclaims.
+                let batch: Vec<VectorPoint> = (0..50u64)
+                    .map(|i| {
+                        let id = (round * 50 + i) % base;
+                        unblocked_point(id)
+                            .with_payload_kv("round", serde_json::json!(round as i64))
+                    })
+                    .collect();
+                if store.upsert_batch(&batch).is_err() {
+                    errors.fetch_add(1, Ordering::Relaxed);
+                }
+                writes.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                round += 1;
+            }
+        })
+    };
+
+    // The writer only produces garbage once it has overwritten something, so
+    // retry until three real compactions ran instead of assuming the first one
+    // has work to do.
+    let mut compactions = 0;
+    let mut attempts = 0;
+    while compactions < 3 && attempts < 500 {
+        attempts += 1;
+        if store.compact().unwrap() > 0 {
+            compactions += 1;
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    assert_eq!(
+        compactions, 3,
+        "the concurrent writer must produce reclaimable garbage"
+    );
+    stop.store(true, Ordering::Release);
+    writer.join().unwrap();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+
+    assert_eq!(errors.load(Ordering::Relaxed), 0, "no read or write may fail");
+    assert!(reads.load(Ordering::Relaxed) > 0);
+    assert!(writes.load(Ordering::Relaxed) > 0);
+
+    // The collection is still whole: every base id resolves, with the payload
+    // its last write left behind, and the live count matches.
+    assert_eq!(store.count(), base);
+    let mut seen = 0;
+    for id in 0..base {
+        let point = store
+            .get(&PointId::from(format!("p{id}")))
+            .unwrap()
+            .unwrap_or_else(|| panic!("p{id} vanished"));
+        assert!(
+            point.payload.is_some(),
+            "p{id} lost its payload across the compactions"
+        );
+        let expected = format!(
+            "{:?}",
+            VectorData::dense(vec![
+                id as f32 + 1.0,
+                (id % 13) as f32 + 1.0,
+                (id % 7) as f32 + 0.5,
+                1.0,
+            ])
+        );
+        let actual = format!("{:?}", point.vectors.get("v").unwrap());
+        assert_eq!(actual, expected, "p{id} has the wrong vector");
+        seen += 1;
+    }
+    assert_eq!(seen, base);
+
+    // No staging or scratch directory survives a finished compaction.
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| {
+            name.contains("staging") || name.contains("rebuild") || name.starts_with(".old-")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "scratch dirs left behind: {leftovers:?}");
+}

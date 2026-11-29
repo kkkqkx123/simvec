@@ -157,7 +157,7 @@ simvec 的多目标搜索把每个目标当作独立查询再融合（`src/named
 **复核方式**：逐条读代码取证据（不采信文档自述），并在本机跑全量测试。命令与结果：
 
 ```text
-cargo test  --offline --ignore-rust-version -p simvec         # 479 lib + 118 集成，0 failed
+cargo test  --offline --ignore-rust-version -p simvec         # 492 lib + 130 集成，0 failed
 cargo build --offline --ignore-rust-version --features c_api  # 通过，include/simvec.h 无 diff
 ```
 

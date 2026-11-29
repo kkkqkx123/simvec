@@ -18,7 +18,7 @@
 
 ## 落地状态总表（复核基线 `be27483`，2026-11-29 本轮 A–E 后已回填）
 
-状态图例：☑ 已兑现（按本文原验收标准） / ◐ 部分兑现（有明确残余） / ☐ 未做 / ⛔ 决策不做（有 ADR）。复核方式：逐条读代码 + `cargo test --offline --ignore-rust-version -p simvec`（**479 lib + 118 集成，0 failed**；`--features c_api` 通过且 `include/simvec.h` 无 diff）。本轮改动明细见 `docs/plan/named-multi-sparse-task-list.md`。
+状态图例：☑ 已兑现（按本文原验收标准） / ◐ 部分兑现（有明确残余） / ☐ 未做 / ⛔ 决策不做（有 ADR）。复核方式：逐条读代码 + `cargo test --offline --ignore-rust-version -p simvec`（F–H 收尾实测 **492 lib + 22 个集成文件 130 通过（另 2 例按设计 `#[ignore]`），0 failed**；`--features c_api` 通过且 `include/simvec.h` 无 diff）。本轮改动明细见 `docs/plan/named-multi-sparse-task-list.md`。
 
 | ID | 状态 | 证据（`be27483`） | 残余验收缺口 |
 | --- | --- | --- | --- |
@@ -29,7 +29,7 @@
 | P-2 | ☑ | 列式 `src/named_store.rs:52-60,316`；单次列借用 `src/named_store/read.rs:373-380`；posting 命中路径不再解码 blob | —（`named_entry` 已降级为 `dead_code`） |
 | P-3 | ☑ | 规划器改为 Σdf + 过滤基数上界（`src/kind_store/score.rs`）；Dot + 非负权重下**多 term** k 路归并 + 全局上界剪枝（`sparse_candidate_scores_pruned`）；回归 `pruned_multiterm_dot_matches_exact` / `pruned_multiterm_respects_filter` / `pruned_disables_itself_for_negative_weights` | `Postings::cursor` 仍物化并按 slot 排序（热词 O(df) 分配），未排期；Cosine / 负权重仍回退全量累加 |
 | P-4 | ☑ | v2 格式 + CRC/manifest 绑定 lsn；delta-bitpack；f32/f16 权重；写路径彻底 append-only（删 `MAX_CHAINS`），整桶重写移到 `flush_checkpoint` 的 `merge_chains`；df 剔除墓碑（`refresh_doc_freq_with` / `refresh_doc_freq_live`）；回归 `repeated_flushes_collapse_into_one_record_per_term` / `live_predicate_excludes_tombstoned_slots_from_document_frequency` | 字典仍全量常驻（`on_disk`/lazy 未做，未排期）；per-posting 量化参数未做 |
-| P-5 | ☑ | `needs_compaction`（`src/named_store/read.rs:70-77`）；worker 三态分派 + sweep（`src/engine/maintenance.rs:254-271,410-417`）；`tests/background_compaction_test.rs`（3 测试） | 读不中断（D15）、字节级垃圾比（D16）另立 O-2 |
+| P-5 | ☑ | `needs_compaction`（`src/named_store/read.rs:70-77`）；worker 三态分派 + sweep（`src/engine/maintenance.rs:254-271,410-417`）；`tests/background_compaction_test.rs`（3 测试） | 读不中断（D15）已随 plan/stage/publish 落地：`reads_are_served_while_compaction_stages`、`compaction_publish_is_short`、`concurrent_reads_and_writes_during_compaction_stay_consistent`、`named_compaction_crash_test.rs`；字节级垃圾比（D16）见 O-2 |
 | P-6 | ◐ | 列式后只重写目标空间列（`src/named_store/lifecycle.rs:1120-1140`） | patch 仍分配新槽（`:1119`）并**重倒排全部稀疏空间**（`:1141-1150`，slot 寻址所限）；`named_patch_*` 语义测试按新布局保留 |
 | P-7 | ☑ | `src/engine/data.rs:326-358` 三态分派；`tests/named_kind_field_index_test.rs`（5 测试） | 基数只做精确上界（D3 决策不做近似 + `explain`） |
 | C-1 | ☑ | 每空间 `index`/`quantization`/`dtype`（`src/types/config/vectors.rs`）；`spaces.json` v2 + checksum；**per-space 量化已生效**：`src/storage/space_quant.rs`（`spaces/<space>/quant/{quant.bin,quant_meta.bin}`）+ `QuantStore::rebuild_from_access` + 量化遍历 + 候选精确 rescore；`tests/named_quantized_ann_test.rs`（4 测试） | per-query 覆盖仍按设计拒绝；Product 对 named 明确 `InvalidConfig`；D13 的 Multi 量化仍 ⛔ |
@@ -42,7 +42,7 @@
 | D-1 | ☑ | `README.md:76`、`README_zh.md:76` 改为每空间 `index`/`quantization` + exact 边界 | — |
 | D-2 | ☑ | `docs/issue/storage-comparison-with-qdrant.md:7` 改为指向本文/`comparison`/`design`/`remaining-work-plan`，无裸链接 | — |
 | D-3 | ☑ | `AGENTS.md` 已按新布局/新 ANN 语义替换旧描述，本轮补上 per-space 量化落地描述（`spaces/<space>/quant/`、只用于图遍历、缺文件降级精确遍历、Product 不支持）；README 压实描述（D-4）与 binding-matrix（D-5）已同步 | — |
-| C-7（新增） | ☐ | named/kind 仍拒绝 `SearchMode::Range`（`src/types/query.rs`），仅放行 KNN | Qdrant 支持 radius/range 搜索；排期见 R-F |
+| C-7（新增） | ☑ | `reject_exact_query_controls` 放行 `Range`（`radius` → `score_threshold`、`max_results` → `effective_limit`，均已在读路径实现），`TopK` 仍拒绝，非有限 `radius` → `InvalidConfig`；`tests/named_range_search_test.rs`（10 测试：named dense/sparse/multi 与 kind sparse/multi 对齐暴力枚举，含 filter+offset、上限回退、dense 集合一致性、TopK/nprobe 仍拒绝） | 已落地，见 R-F |
 | O-2（新增） | ☑ | `ann_needs_rebuild`/`ann_dirty` 区分“图脏”与“待重建”；`blob_garbage_bytes`/`blob_garbage_ratio` 给出字节级膨胀（dense/sparse 一版本一 blob，字节比 ≡ 槽比；Multi 原地改写另有独立信号）；`tests/maintenance_status_test.rs::multi_space_reports_byte_level_garbage` | — |
 | D-4（新增） | ☑ | `README.md` / `README_zh.md` 改为“named/kind 墓碑槽比 ≥20% 且 ≥1000 时后台自动压实，`compact_collection` 仍可手动触发”，与 `src/engine/maintenance.rs` 一致 | — |
 | D-5（新增） | ☑ | `docs/binding-matrix.md` 计数改为 58（60 标识符 − 2 类型名），补“命名向量部分更新”行；按符号 diff 如实登记 Go 58/58、Java 57/58、R 57/58，共同缺 `simvec_update_named_vectors`（JNI 桥与 R `.Call` 均未建，属绑定层缺口而非缺一行） | — |
@@ -236,7 +236,7 @@
 | P-4 | “提供 `on_disk` 选项” | 字典需支持按需 mmap/lazy 载入；当前打开即全量 `HashMap`（`src/storage/postings.rs`）。per-posting 量化参数同样未做 |
 | P-6 | “patch 只重写目标空间的向量记录，并为该空间单独更新 posting” | 列式写入已满足；未满足的是“其他空间字节不变**且不重倒排**”——patch 仍新槽并重倒排全部稀疏空间（`src/named_store/lifecycle.rs`），需为稀疏空间引入按 id 寻址或 slot 稳定化 |
 | C-3 | “先完成 offsets 与原地更新，再评估 point-level HNSW + 量化” | offsets/原地更新已满足；点级 ANN 按 D12 不做，量化按 D13 后置，需补 benchmark 门槛证据再重启 |
-| C-7 | named/kind 的 `SearchMode::Range` | 需放开 `src/types/query.rs` 的拒绝并在候选循环按 radius 过滤，见 R-F |
+| C-7 | named/kind 的 `SearchMode::Range` | **已落地**：只放开白名单（`src/types/query.rs`），候选循环无需改动——阈值过滤与 `offset+limit` 截断原本就在，见 R-F |
 
 ## 实施约束（所有任务必须遵守）
 

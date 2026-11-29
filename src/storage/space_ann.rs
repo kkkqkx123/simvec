@@ -77,6 +77,25 @@ pub(crate) struct SpaceAnn {
 
 use crate::index::HnswIndex;
 
+#[cfg(test)]
+thread_local! {
+    /// Full graph builds (`HnswIndex::build_from_access`) on this thread.
+    /// Topology migration must keep this at zero for a compaction, which is
+    /// the whole point of `remap_into`. Thread-local so parallel tests cannot
+    /// interfere.
+    static GRAPH_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn graph_build_count() -> u64 {
+    GRAPH_BUILDS.with(|cell| cell.get())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_graph_build_count() {
+    GRAPH_BUILDS.with(|cell| cell.set(0));
+}
+
 /// Hash contribution of one slot. Hash **the slot id only**, not the vector:
 /// this store writes every vector change to a *new* slot (an upsert or patch
 /// never mutates a live slot's vector), so the slot set captures every row
@@ -246,6 +265,8 @@ impl SpaceAnn {
             self.rebuild_quant_if_needed(slots, access)?;
             return Ok(());
         }
+        #[cfg(test)]
+        GRAPH_BUILDS.with(|cell| cell.set(cell.get() + 1));
         let built = HnswIndex::build_from_access(
             &self.space,
             self.dim,
@@ -282,6 +303,69 @@ impl SpaceAnn {
             return Ok(());
         }
         quant.rebuild(slots, access)
+    }
+
+    /// Migrate the published graph onto `slots` — the *new* generation's live
+    /// slots for this space — using `old_to_new`, without rebuilding topology.
+    ///
+    /// `access` resolves **old** slots: the caller runs this while the old
+    /// generation is still published, so distances are computed against the
+    /// authoritative column that is about to be replaced (the bytes are
+    /// identical, only the slot numbering moves).
+    ///
+    /// Returns `None` whenever the migration cannot be trusted — untrained
+    /// graph, unmappable entry point, or a migrated node set that does not
+    /// cover `slots` exactly — so the caller falls back to
+    /// [`Self::rebuild_from_access`]. A migrated graph whose node set differed
+    /// from `slots` would make the row hash claim rows it does not cover, which
+    /// is exactly the failure mode the hash exists to prevent.
+    pub(crate) fn remap_into(
+        &self,
+        slots: &[u32],
+        old_to_new: &[Option<u32>],
+        access: &dyn VectorAccess,
+    ) -> Option<(HnswIndex, Vec<u32>)> {
+        if slots.is_empty() {
+            return None;
+        }
+        let guard = self.index.load_full();
+        let index = guard.as_ref().as_ref()?;
+        let remapped = match index.remap_topology(old_to_new, access) {
+            Ok(Some(remapped)) => remapped,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(
+                    space = %self.space,
+                    %error,
+                    "hnsw topology migration failed; the space will be rebuilt instead"
+                );
+                return None;
+            }
+        };
+        if remapped.index.node_slots() != slots {
+            tracing::warn!(
+                space = %self.space,
+                nodes = remapped.index.node_count(),
+                slots = slots.len(),
+                "migrated graph does not cover the new row set; rebuilding"
+            );
+            return None;
+        }
+        Some((remapped.index, remapped.orphaned))
+    }
+
+    /// Publish a graph produced by [`Self::remap_into`] and record the row set
+    /// it covers. `slots` must be the same slice passed to `remap_into`.
+    pub(crate) fn adopt_remapped(&self, index: HnswIndex, slots: &[u32]) -> Result<()> {
+        let rows_hash = slots_hash(slots);
+        self.index.store(Arc::new(Some(index)));
+        self.built_rows.store(slots.len() as u64, Ordering::Release);
+        self.inserted_since_build.store(0, Ordering::Release);
+        // `save_topology` also publishes `graph_hash`/`persisted_hash`, which
+        // is what makes the following `rebuild_from_access` (issued by the
+        // same compaction) a no-op for this space: the graph already covers
+        // the authoritative rows, only the quantized codes may still lag.
+        self.save_topology(rows_hash, slots.len() as u64)
     }
 
     /// Whether this space traverses quantized codes (observability + tests).
@@ -393,6 +477,16 @@ impl SpaceAnn {
             0 | u64::MAX => None,
             hash => Some(hash),
         }
+    }
+
+    /// Structural self-check of the published graph (test only).
+    #[cfg(test)]
+    pub(crate) fn topology_violation(&self) -> Option<String> {
+        self.index
+            .load()
+            .as_ref()
+            .as_ref()
+            .and_then(|index| index.topology_violation())
     }
 
     /// Number of nodes currently held by the published graph (test only).
@@ -512,10 +606,19 @@ mod tests {
 
     /// Build a shared f32 mmap source for the test rows.
     fn mmap_source(dir: &Path, rows: &[(u32, Vec<f32>)]) -> (Vec<Arc<Mmap>>, Vec<f32>) {
+        mmap_source_dim(dir, rows, DIM)
+    }
+
+    /// Same as [`mmap_source`] with an explicit dimensionality.
+    fn mmap_source_dim(
+        dir: &Path,
+        rows: &[(u32, Vec<f32>)],
+        dim: usize,
+    ) -> (Vec<Arc<Mmap>>, Vec<f32>) {
         let max_slot = rows.iter().map(|(s, _)| *s).max().unwrap_or(0) as usize;
-        let mut flat = vec![0.0f32; (max_slot + 1) * DIM];
+        let mut flat = vec![0.0f32; (max_slot + 1) * dim];
         for (slot, vec) in rows {
-            flat[(*slot as usize) * DIM..(*slot as usize + 1) * DIM].copy_from_slice(vec);
+            flat[(*slot as usize) * dim..(*slot as usize + 1) * dim].copy_from_slice(vec);
         }
         let path = dir.join("rows.bin");
         let mut f = std::fs::File::create(&path).unwrap();
@@ -743,5 +846,281 @@ mod tests {
         ann.rebuild_from_access(&all, &access).unwrap();
         assert!(!std::sync::Arc::ptr_eq(&current, &ann.index.load_full()));
         assert!(!ann.needs_rebuild(40));
+    }
+
+    // ---- topology migration (compaction) ------------------------------
+
+    const RDIM: usize = 8;
+
+    /// Deterministic splitmix output in [-0.5, 0.5); distinct per (row, dim).
+    fn noise(seed: u64) -> f32 {
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+    }
+
+    /// Well-spread, collision-free rows so recall comparisons mean something.
+    fn spread_rows(n: u32) -> Vec<(u32, Vec<f32>)> {
+        (0..n)
+            .map(|i| (i, (0..RDIM).map(|d| noise(1_000_003 * i as u64 + d as u64)).collect()))
+            .collect()
+    }
+
+    fn probes(n: u32) -> Vec<Vec<f32>> {
+        (0..n)
+            .map(|i| (0..RDIM).map(|d| noise(7_777_777 * (i as u64 + 1) + d as u64)).collect())
+            .collect()
+    }
+
+    /// Exact top-`k` ids for `query` over `rows`, nearest first.
+    fn brute_force(rows: &[(u32, Vec<f32>)], query: &[f32], k: usize) -> Vec<u32> {
+        let mut scored: Vec<(f32, u32)> = rows
+            .iter()
+            .map(|(slot, v)| (crate::distance::distance(DistanceMetric::Cosine, query, v), *slot))
+            .collect();
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        scored.into_iter().take(k).map(|(_, slot)| slot).collect()
+    }
+
+    /// Mean recall@k of `probe` against brute force.
+    fn recall_at_k(
+        ann: &SpaceAnn,
+        queries: &[Vec<f32>],
+        rows: &[(u32, Vec<f32>)],
+        access: &dyn VectorAccess,
+        k: usize,
+    ) -> f64 {
+        let mut total = 0.0;
+        for query in queries {
+            let truth = brute_force(rows, query, k);
+            let hits: Vec<u32> = ann
+                .probe(query, 200, k, access)
+                .unwrap()
+                .into_iter()
+                .map(|(_, slot)| slot)
+                .collect();
+            let found = truth.iter().filter(|slot| hits.contains(slot)).count();
+            total += found as f64 / k as f64;
+        }
+        total / queries.len() as f64
+    }
+
+    /// Simulate compaction: keep the rows selected by `keep` and pack them into
+    /// a dense prefix. Returns `(old_to_new, new_slots, new_rows)` where
+    /// `new_rows` is expressed in the *new* slot numbering.
+    fn compaction_view(
+        owned: &[(u32, Vec<f32>)],
+        keep: impl Fn(usize) -> bool,
+    ) -> (Vec<Option<u32>>, Vec<u32>, Vec<(u32, Vec<f32>)>) {
+        let mut map = vec![None; owned.len()];
+        let mut slots: Vec<u32> = Vec::new();
+        let mut rows: Vec<(u32, Vec<f32>)> = Vec::new();
+        for (old, (_, vector)) in owned.iter().enumerate() {
+            if !keep(old) {
+                continue;
+            }
+            let new = slots.len() as u32;
+            map[old] = Some(new);
+            slots.push(new);
+            rows.push((new, vector.clone()));
+        }
+        (map, slots, rows)
+    }
+
+    #[test]
+    fn remapped_graph_keeps_topology_and_has_no_dangling_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let gen = dir.path().join("g");
+        std::fs::create_dir_all(&gen).unwrap();
+        let ann = SpaceAnn::create(
+            &gen,
+            "dense",
+            RDIM,
+            DistanceMetric::Cosine,
+            HnswConfig::default(),
+            None,
+        )
+        .unwrap();
+        let owned = spread_rows(400);
+        let (segments, _) = mmap_source_dim(dir.path(), &owned, RDIM);
+        let access = MmapVectorAccess::new(&segments, 1 << 20, RDIM);
+        let all: Vec<u32> = owned.iter().map(|(slot, _)| *slot).collect();
+        ann.rebuild_from_access(&all, &access).unwrap();
+        let before = ann.index.load_full();
+        let builds = graph_build_count();
+
+        let (map, kept, kept_rows) = compaction_view(&owned, |old| old % 2 == 0);
+        // The migrated graph must be produced without touching the builder.
+        let (index, _orphaned) = ann.remap_into(&kept, &map, &access).unwrap();
+        assert_eq!(
+            graph_build_count(),
+            builds,
+            "a migration must not rebuild the graph"
+        );
+        assert_eq!(
+            index.node_slots(),
+            kept,
+            "every surviving slot must be present exactly once"
+        );
+        ann.adopt_remapped(index, &kept).unwrap();
+
+        assert!(
+            !std::sync::Arc::ptr_eq(&before, &ann.index.load_full()),
+            "the migrated graph must replace the old one"
+        );
+        assert_eq!(ann.node_count(), kept.len());
+        assert_eq!(ann.graph_hash(), Some(slots_hash(&kept)));
+        assert!(!ann.dirty(), "the migration persisted what it adopted");
+        assert_eq!(
+            ann.topology_violation(),
+            None,
+            "a migrated graph must stay structurally valid"
+        );
+
+        // The migrated graph must be usable through the new numbering.
+        let new_dir = dir.path().join("new");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let (new_segments, _) = mmap_source_dim(&new_dir, &kept_rows, RDIM);
+        let new_access = MmapVectorAccess::new(&new_segments, 1 << 20, RDIM);
+        let hits = ann.probe(&kept_rows[3].1, 64, 5, &new_access).unwrap();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].1, 3, "the exact-match row must come back first");
+    }
+
+    #[test]
+    fn remap_drops_edges_to_deleted_slots_and_repairs_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let gen = dir.path().join("g");
+        std::fs::create_dir_all(&gen).unwrap();
+        let ann = SpaceAnn::create(
+            &gen,
+            "dense",
+            RDIM,
+            DistanceMetric::Cosine,
+            HnswConfig::default(),
+            None,
+        )
+        .unwrap();
+        let owned = spread_rows(400);
+        let (segments, _) = mmap_source_dim(dir.path(), &owned, RDIM);
+        let access = MmapVectorAccess::new(&segments, 1 << 20, RDIM);
+        let all: Vec<u32> = owned.iter().map(|(slot, _)| *slot).collect();
+        ann.rebuild_from_access(&all, &access).unwrap();
+
+        // Reclaim 40% of the slots (a realistic post-delete garbage ratio).
+        let (map, kept, kept_rows) = compaction_view(&owned, |old| old % 5 >= 2);
+        let (index, orphaned) = ann.remap_into(&kept, &map, &access).unwrap();
+        assert!(
+            !orphaned.is_empty(),
+            "reclaiming 40% of the slots must cost some node a ground edge"
+        );
+        assert!(
+            index.healed_edges() > 0,
+            "lost ground edges must be re-selected"
+        );
+        ann.adopt_remapped(index, &kept).unwrap();
+
+        assert_eq!(ann.topology_violation(), None);
+        assert_eq!(ann.node_count(), kept.len());
+
+        // No migrated node may fall outside the compacted slot range.
+        {
+            let graph = ann.index.load_full();
+            let graph = graph.as_ref().as_ref().expect("graph adopted");
+            for slot in graph.node_slots() {
+                assert!(
+                    (slot as usize) < kept.len(),
+                    "migrated node {slot} is outside the new slot range"
+                );
+            }
+        }
+        // Probing through the new numbering still works.
+        let new_dir = dir.path().join("new");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let (new_segments, _) = mmap_source_dim(&new_dir, &kept_rows, RDIM);
+        let new_access = MmapVectorAccess::new(&new_segments, 1 << 20, RDIM);
+        let hits = ann.probe(&kept_rows[11].1, 64, 5, &new_access).unwrap();
+        assert!(!hits.is_empty());
+        assert!(hits.iter().all(|(_, slot)| (*slot as usize) < kept.len()));
+        assert_eq!(hits[0].1, 11);
+    }
+
+    #[test]
+    fn remapped_graph_keeps_recall_after_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let gen = dir.path().join("g");
+        std::fs::create_dir_all(&gen).unwrap();
+        let config = HnswConfig {
+            m: 16,
+            ef_construct: 100,
+            ef_search: 100,
+            ..HnswConfig::default()
+        };
+        let ann =
+            SpaceAnn::create(&gen, "dense", RDIM, DistanceMetric::Cosine, config, None).unwrap();
+        let owned = spread_rows(2000);
+        let (segments, _) = mmap_source_dim(dir.path(), &owned, RDIM);
+        let access = MmapVectorAccess::new(&segments, 1 << 20, RDIM);
+        let all: Vec<u32> = owned.iter().map(|(slot, _)| *slot).collect();
+        ann.rebuild_from_access(&all, &access).unwrap();
+
+        let queries = probes(40);
+        let before = recall_at_k(&ann, &queries, &owned, &access, 10);
+        assert!(before >= 0.9, "the reference graph must be good: {before}");
+
+        // Drop 30% of the rows and migrate.
+        let (map, kept, kept_rows) = compaction_view(&owned, |old| old % 10 >= 3);
+        let (index, _) = ann.remap_into(&kept, &map, &access).unwrap();
+        ann.adopt_remapped(index, &kept).unwrap();
+
+        // Probe with a source laid out on the *new* numbering.
+        let new_dir = dir.path().join("new");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let (new_segments, _) = mmap_source_dim(&new_dir, &kept_rows, RDIM);
+        let new_access = MmapVectorAccess::new(&new_segments, 1 << 20, RDIM);
+        let after = recall_at_k(&ann, &queries, &kept_rows, &new_access, 10);
+        assert!(
+            after >= before * 0.95,
+            "migration must not cost recall: before {before}, after {after}"
+        );
+        assert!(after >= 0.9, "migrated graph recall collapsed: {after}");
+    }
+
+    #[test]
+    fn remap_declines_when_the_graph_cannot_be_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let gen = dir.path().join("g");
+        std::fs::create_dir_all(&gen).unwrap();
+        let ann = SpaceAnn::create(
+            &gen,
+            "dense",
+            RDIM,
+            DistanceMetric::Cosine,
+            HnswConfig::default(),
+            None,
+        )
+        .unwrap();
+        let owned = spread_rows(40);
+        let (segments, _) = mmap_source_dim(dir.path(), &owned, RDIM);
+        let access = MmapVectorAccess::new(&segments, 1 << 20, RDIM);
+        let all: Vec<u32> = owned.iter().map(|(slot, _)| *slot).collect();
+
+        // An untrained space has nothing to migrate: the caller must rebuild.
+        assert!(ann.remap_into(&all, &vec![Some(0); all.len()], &access).is_none());
+
+        ann.rebuild_from_access(&all, &access).unwrap();
+        // Every slot reclaimed: no entry point survives, so no migration.
+        assert!(
+            ann.remap_into(&all, &vec![None; all.len()], &access).is_none(),
+            "a fully reclaimed graph must decline instead of producing an empty one"
+        );
+        // A migration that does not cover the reported row set is refused too:
+        // the row hash must never claim rows the graph does not hold.
+        let truncated = &all[..10];
+        assert!(ann.remap_into(truncated, &vec![Some(0); all.len()], &access).is_none());
+        // And an empty request is a caller error, not an empty graph.
+        assert!(ann.remap_into(&[], &vec![None; all.len()], &access).is_none());
     }
 }

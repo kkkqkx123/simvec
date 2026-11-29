@@ -30,6 +30,20 @@ pub(crate) trait VectorAccess: Sync {
     /// distance hot paths should prefer [`Self::distance_to`].
     fn get(&self, global_slot: u64) -> Option<Cow<'_, [f32]>>;
 
+    /// Whether `global_slot` carries a vector for this source.
+    ///
+    /// The graph-building and repair paths guard neighbor lists with "is this
+    /// slot usable" checks that never look at the value. The default answers
+    /// through [`Self::get`] (zero-copy for mmap/F32), and typed sources
+    /// override it with a metadata-only probe so the guard costs no decode —
+    /// which is what keeps build/heal decode counts proportional to the node
+    /// count instead of the candidate count. A `true` here does not promise
+    /// the payload decodes; [`Self::distance_to`] / [`Self::distance_between`]
+    /// still return `None` for an undecodable blob.
+    fn has_vector(&self, global_slot: u64) -> bool {
+        self.get(global_slot).is_some()
+    }
+
     /// Internal distance (lower = nearer) from `query` to the vector stored at
     /// `global_slot`. Default materializes via [`Self::get`] — zero-copy for
     /// mmap/F32 sources. Typed sources override this to decode into a reused
@@ -43,6 +57,30 @@ pub(crate) trait VectorAccess: Sync {
     ) -> Option<f32> {
         let v = self.get(global_slot)?;
         Some(crate::distance::distance(metric, query, &v))
+    }
+
+    /// Internal distance between two *stored* vectors. Returns `None` when
+    /// either slot is absent.
+    ///
+    /// Graph construction and repair need node→node distances (neighbor
+    /// selection, reverse-link overflow, deletion healing). Without this the
+    /// callers must `get()` both sides and call `distance()` themselves, which
+    /// for a typed source means one heap allocation per pair — quadratic in
+    /// the layer cap. The default materializes both through [`Self::get`]
+    /// (still zero-copy for mmap/F32 sources); typed sources override it to
+    /// decode into two reused scratches, so a pair costs no allocation.
+    ///
+    /// Must agree with `distance(metric, &get(a)?, &get(b)?)` bit-for-bit
+    /// within the 1e-4 kernel tolerance.
+    fn distance_between(
+        &self,
+        a: u64,
+        b: u64,
+        metric: crate::types::DistanceMetric,
+    ) -> Option<f32> {
+        let va = self.get(a)?;
+        let vb = self.get(b)?;
+        Some(crate::distance::distance(metric, &va, &vb))
     }
 }
 

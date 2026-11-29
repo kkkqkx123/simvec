@@ -41,6 +41,122 @@ struct StagedNamedState {
     arena_lens: Vec<(String, u64)>,
     arena_slots: Vec<(String, u64)>,
     payloads_len: u64,
+    /// Per dense-ANN space: the new generation's slots carrying it, ascending.
+    /// Same definition `rebuild_ann` derives, computed once here so the graph
+    /// migration and the later rebuild cannot disagree.
+    live_slots: BTreeMap<String, Vec<u32>>,
+    /// Graphs already migrated onto the new slot numbering. A space listed
+    /// here is adopted instead of rebuilt; anything absent falls back to a
+    /// full rebuild from the authoritative column.
+    remapped_ann: BTreeMap<String, crate::index::HnswIndex>,
+    /// Field indexes rebuilt from the staged payloads and already persisted
+    /// into the staged generation. `None` when the collection declares none.
+    payload_indexes: Option<crate::storage::PayloadIndexManager>,
+}
+
+/// Slot table copied out of [`Inner`] for the staging phase.
+///
+/// `NamedPoint` stores its payload inline, so this copies the payload values
+/// too — that is the price of releasing `inner` and keeping reads served. It is
+/// still pure memory work: no I/O, no parsing, no re-encoding.
+struct CompactionPlan {
+    points: Vec<Option<NamedPoint>>,
+    norms: HashMap<String, HashMap<u32, f32>>,
+    /// Live rows at plan time. Checked against `inner` before publishing.
+    live_count: u64,
+    /// Next LSN at plan time. Checked against `inner` before publishing.
+    next_lsn: u64,
+}
+
+#[cfg(test)]
+mod stage_probe {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    /// Whether *some* compaction is between plan and publish. Global rather
+    /// than thread-local because the observation is cross-thread by nature:
+    /// a reader must be able to tell that the compactor is staging. Bumped
+    /// into an epoch as well so a test can wait for a transition instead of
+    /// sleeping.
+    static STAGE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static STAGE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn enter() {
+        STAGE_ACTIVE.store(true, Ordering::Release);
+        STAGE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn leave() {
+        STAGE_ACTIVE.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn active() -> bool {
+        STAGE_ACTIVE.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn epoch() -> u64 {
+        STAGE_EPOCH.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn compaction_stage_active() -> bool {
+    stage_probe::active()
+}
+
+#[cfg(test)]
+pub(crate) fn compaction_stage_epoch() -> u64 {
+    stage_probe::epoch()
+}
+
+#[cfg(test)]
+static STAGE_PAUSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Hold the staging phase open for `ms` milliseconds (test only).
+///
+/// The "reads are served while staging" assertion must not depend on how fast a
+/// machine stages, so the test extends the window artificially instead of
+/// hoping the data volume is big enough.
+#[cfg(test)]
+pub(crate) fn set_stage_pause_ms(ms: u64) {
+    STAGE_PAUSE_MS.store(ms, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(test)]
+fn stage_pause() {
+    let ms = STAGE_PAUSE_MS.load(std::sync::atomic::Ordering::Acquire);
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
+/// Brackets the staging phase and carries the plan's invariants into publish.
+struct PlanGuard {
+    live_count: u64,
+    next_lsn: u64,
+}
+
+impl PlanGuard {
+    fn new(plan: &CompactionPlan) -> Self {
+        #[cfg(test)]
+        stage_probe::enter();
+        Self {
+            live_count: plan.live_count,
+            next_lsn: plan.next_lsn,
+        }
+    }
+
+    /// Leaves the staging window. `publish` re-checks `live_count`/`next_lsn`
+    /// against `inner` before it publishes anything.
+    fn finish(&self) {
+        #[cfg(test)]
+        stage_probe::leave();
+    }
+}
+
+impl Drop for PlanGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 impl NamedStore {
@@ -455,7 +571,10 @@ impl NamedStore {
             let mut slots: Vec<u32> = Vec::with_capacity(inner.live_count as usize);
             for (slot, point) in inner.points.iter().enumerate() {
                 let Some(point) = point else { continue };
-                if point.blobs.contains_key(&space_idx) && access.get(slot as u64).is_some() {
+                // Metadata probe only: the build decodes each node's vector
+                // once through `get()`, so an existence check here must not
+                // add a second decode per node.
+                if point.blobs.contains_key(&space_idx) && access.has_vector(slot as u64) {
                     slots.push(slot as u32);
                 }
             }
@@ -598,19 +717,48 @@ impl NamedStore {
         Ok(())
     }
 
+    /// Copy the serving slot table out of `inner` so staging can run without
+    /// holding it. Caller must hold both `gate` and `inner`.
+    fn plan_compaction(&self, inner: &Inner) -> CompactionPlan {
+        CompactionPlan {
+            points: inner.points.clone(),
+            norms: inner.norms.clone(),
+            live_count: inner.live_count,
+            next_lsn: inner.next_lsn,
+        }
+    }
+
     /// Reclaim tombstoned slots by building and publishing a complete new
     /// generation. A failure leaves the serving generation and its WAL intact.
+    ///
+    /// Runs in three phases so reads are only blocked for `O(1)` work:
+    ///
+    /// | phase | locks | work |
+    /// | --- | --- | --- |
+    /// | plan | `gate` + `inner` | copy the slot table out of `Inner` |
+    /// | stage | `gate` only | all blob/posting/payload/ANN I/O and fsync |
+    /// | publish | `gate` + `inner` | publish the generation, swap the handles |
+    ///
+    /// Writers are excluded for the whole call by `gate`, so `inner.points`
+    /// cannot change while the `inner` lock is released — which is what makes
+    /// it safe to serve reads from the old generation during staging.
     pub fn compact(&self) -> Result<u64> {
         self.ensure_not_poisoned()?;
         let _gate = self.gate.lock();
-        let mut inner = self.inner.lock();
-        let reclaimed = (inner.points.len() as u64).saturating_sub(inner.live_count);
-        if reclaimed == 0 {
-            return Ok(0);
-        }
-        let lsn = inner.next_lsn.saturating_sub(1);
+        // Plan: copy the serving slot table, then release `inner` so readers
+        // keep being served for the whole staging pass.
+        let (plan, reclaimed) = {
+            let inner = self.inner.lock();
+            let reclaimed = (inner.points.len() as u64).saturating_sub(inner.live_count);
+            if reclaimed == 0 {
+                return Ok(0);
+            }
+            (self.plan_compaction(&inner), reclaimed)
+        };
+        let lsn = plan.next_lsn.saturating_sub(1);
+        let guard = PlanGuard::new(&plan);
         let staged = self.generation.read().stage()?;
-        let staged_state = match self.stage_compaction(&inner, &staged, lsn) {
+        let staged_state = match self.stage_from_plan(plan, &staged, lsn) {
             Ok(state) => state,
             Err(e) => {
                 staged.discard();
@@ -635,6 +783,19 @@ impl NamedStore {
         )?;
         let postings = open_postings(staged.path(), &self.spaces, Some(lsn))?;
         drop((staged_blobs, staged_multi, payloads, postings));
+        // Publish: re-take `inner` for the O(1) switch. `gate` excluded every
+        // writer for the whole call, so the staged plan must still describe the
+        // serving state; anything else means an unlocked mutation path exists
+        // and publishing would lose it.
+        guard.finish();
+        let mut inner = self.inner.lock();
+        if inner.live_count != guard.live_count || inner.next_lsn != guard.next_lsn {
+            staged.discard();
+            return Err(VectorSearchError::Internal(format!(
+                "compaction plan invalidated while staging: live_count {} -> {}, next_lsn {} -> {}",
+                guard.live_count, inner.live_count, guard.next_lsn, inner.next_lsn
+            )));
+        }
         let old_generation = self.generation.read().clone();
         let next_generation = old_generation.clone().publish(staged, lsn)?;
         self.generation_poisoned
@@ -660,19 +821,43 @@ impl NamedStore {
         self.postings.store(Arc::new(open_postings(
             &data_dir, &self.spaces, Some(lsn),
         )?));
-        let next_generation_id = next_generation.id();
         *self.generation.write() = next_generation;
         inner.points = staged_state.points;
         inner.reverse = staged_state.reverse;
         inner.norms = staged_state.norms;
         let slot_capacity = inner.points.len() as u64;
         let new_ann = build_ann_map_open(&data_dir, &self.spaces, slot_capacity)?;
+        // Adopt the graphs migrated during staging *before* publishing the map,
+        // so `rebuild_ann` below sees a graph that already covers the new rows
+        // and only has to refresh quantized codes. A failure here is not fatal:
+        // the space keeps its untrained index and the rebuild below produces a
+        // fresh graph from the authoritative column.
+        for (name, index) in staged_state.remapped_ann {
+            let (Some(ann), Some(slots)) = (new_ann.get(&name), staged_state.live_slots.get(&name))
+            else {
+                continue;
+            };
+            if let Err(error) = ann.adopt_remapped(index, slots) {
+                tracing::warn!(
+                    space = %name,
+                    %error,
+                    "adopting the migrated hnsw graph failed; falling back to a rebuild"
+                );
+            }
+        }
         self.ann.store(Arc::new(new_ann));
         self.rebuild_ann(&inner)?;
-        self.rebuild_payload_indexes_in(&mut inner);
-        inner
-            .payload_indexes
-            .save(&data_dir, next_generation_id, lsn)?;
+        // The field indexes were rebuilt from the staged payloads and written
+        // to the staged generation during staging; publish only installs the
+        // in-memory manager.
+        if let Some(indexes) = staged_state.payload_indexes {
+            inner.payload_indexes = indexes;
+        }
+        // Release `inner` before the last two steps: neither the WAL truncate
+        // nor deleting the old generation reads in-memory state, and both are
+        // fsync-bound, so keeping the lock would put I/O back into the window
+        // that blocks readers.
+        drop(inner);
 
         self.wal.truncate_through(lsn)?;
         old_generation.retire()?;
@@ -680,12 +865,15 @@ impl NamedStore {
             .store(false, std::sync::atomic::Ordering::Release);
         Ok(reclaimed)
     }
-
-    /// Build the data files, postings and snapshot of a compacted generation
-    /// without touching the serving state.
-    fn stage_compaction(
+    /// Build the data files, postings, payload indexes and snapshot of a
+    /// compacted generation without touching the serving state.
+    ///
+    /// Consumes the plan: the staged slot table takes ownership of every point
+    /// payload, so a compaction never holds `inner` and never copies a payload
+    /// twice.
+    fn stage_from_plan(
         &self,
-        inner: &Inner,
+        plan: CompactionPlan,
         staged: &crate::storage::generation::StagedGeneration,
         lsn: u64,
     ) -> Result<StagedNamedState> {
@@ -698,11 +886,48 @@ impl NamedStore {
         let old_blobs = self.blobs.load_full();
         // One mapping per Multi space, held for the whole compaction pass.
         let old_multi_maps = self.multi_maps();
-        let mut points = Vec::with_capacity(inner.live_count as usize);
-        let mut reverse = IdMap::with_capacity(inner.live_count as usize);
+        let CompactionPlan {
+            points: planned,
+            norms: planned_norms,
+            ..
+        } = plan;
+
+        // New slot numbering (live points packed into a dense prefix) and the
+        // per-space row sets that dense ANN graphs have to cover. Derived in
+        // one pass so the graph migration and the rebuild that may follow it
+        // can never disagree about which slots exist.
+        let mut remap: Vec<Option<u32>> = vec![None; planned.len()];
+        let mut live_slots: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        {
+            let ann = self.ann.load();
+            let mut cursor = 0u32;
+            for (old_slot, point) in planned.iter().enumerate() {
+                let Some(point) = point else { continue };
+                remap[old_slot] = Some(cursor);
+                if !ann.is_empty() {
+                    for index in point.blobs.keys() {
+                        let Some(space) = self.space_at(*index) else {
+                            continue;
+                        };
+                        if ann.contains_key(space) {
+                            live_slots.entry(space.to_string()).or_default().push(cursor);
+                        }
+                    }
+                }
+                cursor += 1;
+            }
+        }
+
+        // Migrate the dense ANN graphs onto the new numbering while the old
+        // generation is still published: this is what keeps a graph rebuild
+        // out of the publish step.
+        let remapped_ann = self.stage_remapped_graphs(&planned, &remap, &live_slots);
+
+        let mut points = Vec::with_capacity(planned.len());
+        let mut reverse = IdMap::with_capacity(planned.len());
         let mut norms: HashMap<String, HashMap<u32, f32>> = HashMap::new();
 
-        for (old_slot, point) in inner.points.iter().enumerate() {
+        for (old_slot, point) in planned.into_iter().enumerate() {
             let Some(point) = point else { continue };
             let slot = points.len() as u32;
             let mut stored: BTreeMap<u16, BlobRef> = BTreeMap::new();
@@ -747,7 +972,7 @@ impl NamedStore {
                     stored.insert(*index, blob);
                 }
             }
-            for (space, space_norms) in &inner.norms {
+            for (space, space_norms) in &planned_norms {
                 if let Some(norm) = space_norms.get(&(old_slot as u32)) {
                     norms.entry(space.clone()).or_default().insert(slot, *norm);
                 }
@@ -761,8 +986,8 @@ impl NamedStore {
             for (index, blob) in &stored {
                 let Some(space) = self.space_at(*index) else { continue };
                 let Some(space_postings) = postings.get(space) else { continue };
-                let staged = staging_blobs.get(space).expect("staged column exists");
-                let reader = staged.reader();
+                let staged_column = staging_blobs.get(space).expect("staged column exists");
+                let reader = staged_column.reader();
                 let bytes = reader.bytes(*blob).expect("staged blob present");
                 if let Some(crate::types::VectorView::Sparse { indices, values }) =
                     crate::storage::point_blobs::decode_vector(bytes)
@@ -772,13 +997,14 @@ impl NamedStore {
             }
             reverse.insert(&point.id, slot);
             points.push(Some(NamedPoint {
-                id: point.id.clone(),
+                id: point.id,
                 blobs: stored,
                 arena_slots,
                 payload_blob,
-                payload: point.payload.clone(),
+                payload: point.payload,
             }));
         }
+
         for blobs in staging_blobs.values() {
             blobs.sync()?;
         }
@@ -789,6 +1015,19 @@ impl NamedStore {
         for space_postings in postings.values() {
             space_postings.flush(Some(lsn))?;
         }
+
+        // Everything the new generation needs is durable at this point and
+        // nothing has been published: the crash window a compaction can legally
+        // die in. Reopening must therefore serve the previous generation
+        // unchanged (the staging directory is ignored on open).
+        crate::storage::fault::fault_point("named_compaction_staged");
+        #[cfg(test)]
+        stage_pause();
+
+        // Field indexes are keyed by the compacted slots and derived from the
+        // payloads, so they are built here (off the `inner` lock) and written
+        // to the staged generation. Publish only installs them.
+        let payload_indexes = self.stage_payload_indexes(&points, dir, staged.id(), lsn)?;
 
         let snapshot = NamedSnapshot {
             lsn,
@@ -842,8 +1081,108 @@ impl NamedStore {
             arena_lens: snapshot.arena_lens,
             arena_slots: snapshot.arena_slots,
             payloads_len: snapshot.payloads_len,
+            live_slots,
+            remapped_ann,
+            payload_indexes,
         })
     }
+
+    /// Rebuild every declared field index from `points` and persist the result
+    /// into `dir`, which is the generation the compaction is about to publish.
+    /// Returns `None` when the collection declares no field index.
+    ///
+    /// The checkpointed content file of the *serving* generation is
+    /// deliberately not consulted: it is bound to another generation id and
+    /// would be discarded anyway.
+    fn stage_payload_indexes(
+        &self,
+        points: &[Option<NamedPoint>],
+        dir: &Path,
+        generation: u64,
+        lsn: u64,
+    ) -> Result<Option<crate::storage::PayloadIndexManager>> {
+        let defs = crate::storage::PayloadIndexManager::load_defs(&self.dir);
+        if defs.is_empty() {
+            return Ok(None);
+        }
+        let mut indexes = crate::storage::PayloadIndexManager::new();
+        for def in &defs {
+            let _ = indexes.declare(&def.field, def.schema, points.len());
+        }
+        let live: Vec<u32> = (0..points.len() as u32)
+            .filter(|slot| points[*slot as usize].is_some())
+            .collect();
+        let payloads: HashMap<u32, crate::types::Payload> = live
+            .iter()
+            .filter_map(|slot| {
+                points[*slot as usize]
+                    .as_ref()
+                    .and_then(|point| point.payload.clone())
+                    .map(|payload| (*slot, payload))
+            })
+            .collect();
+        let payloads = std::sync::Arc::new(payloads);
+        indexes.rebuild(
+            points.len(),
+            {
+                let payloads = payloads.clone();
+                move |slot| payloads.get(&slot).cloned()
+            },
+            live.into_iter(),
+        );
+        indexes.save(dir, generation, lsn)?;
+        Ok(Some(indexes))
+    }
+
+    /// Migrate every trained dense-space graph onto the compacted slot
+    /// numbering. Runs while the old generation's blobs are still the
+    /// published ones — `remap_topology` only compares old-slot distances, so
+    /// the authoritative column read here is the correct source.
+    ///
+    /// A space is left out (and therefore rebuilt after the switch) when it has
+    /// no trained graph, when the migration declines, or when the migrated node
+    /// set does not cover the new rows exactly.
+    fn stage_remapped_graphs(
+        &self,
+        points: &[Option<NamedPoint>],
+        remap: &[Option<u32>],
+        live_slots: &BTreeMap<String, Vec<u32>>,
+    ) -> BTreeMap<String, crate::index::HnswIndex> {
+        let mut out = BTreeMap::new();
+        if live_slots.is_empty() {
+            return out;
+        }
+        let old_ann = self.ann.load();
+        let old_blobs = self.blobs.load();
+        for (name, slots) in live_slots {
+            let Some(ann) = old_ann.get(name) else { continue };
+            if !ann.is_trained() {
+                continue;
+            }
+            let Some((space_idx, dim, dtype, qparams)) = self.vector_access_params(name) else {
+                continue;
+            };
+            let Some(column) = old_blobs.get(name) else {
+                continue;
+            };
+            let reader = column.reader();
+            let access = super::vector_access::NamedVectorAccess::from_points(
+                points, reader, space_idx, dim, dtype, qparams,
+            );
+            if let Some((index, orphaned)) = ann.remap_into(slots, remap, &access) {
+                if !orphaned.is_empty() {
+                    tracing::debug!(
+                        space = %name,
+                        orphaned = orphaned.len(),
+                        "compaction migrated the hnsw topology and repaired ground edges"
+                    );
+                }
+                out.insert(name.clone(), index);
+            }
+        }
+        out
+    }
+
 
     /// Materialize one payload from its committed blob.
     fn load_payload(&self, blob: Option<BlobRef>) -> Result<Option<Payload>> {

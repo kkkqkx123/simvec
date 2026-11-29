@@ -72,18 +72,28 @@ impl HnswIndex {
                     adjacency.retain(|&s| s != slot && !deleted(s + slot_base));
                     previous
                 };
-                let Some(vector) = access.get((peer_slot + slot_base) as u64) else {
+                // The peer's own vector is only ever used as the origin of the
+                // reselect distances, so it is never materialized: existence is
+                // a metadata probe and every distance below is node→node. For a
+                // typed space that removes the per-candidate decode (and its
+                // allocation) from this repair pass entirely.
+                let peer_global = (peer_slot + slot_base) as u64;
+                if !access.has_vector(peer_global) {
                     continue;
-                };
+                }
                 let cap = self.layer_cap(layer);
                 let mut candidates = Vec::with_capacity(cap + peers.len());
                 for &existing in &previous {
                     if existing == peer_slot || deleted(existing + slot_base) {
                         continue;
                     }
-                    if let Some(other) = access.get((existing + slot_base) as u64) {
+                    if let Some(dist) = access.distance_between(
+                        peer_global,
+                        (existing + slot_base) as u64,
+                        self.metric,
+                    ) {
                         candidates.push(Cand {
-                            dist: self.distance(&vector, &other),
+                            dist,
                             slot: existing,
                         });
                     }
@@ -92,9 +102,13 @@ impl HnswIndex {
                     if other == peer_slot || other == slot || deleted(other + slot_base) {
                         continue;
                     }
-                    if let Some(other_vector) = access.get((other + slot_base) as u64) {
+                    if let Some(dist) = access.distance_between(
+                        peer_global,
+                        (other + slot_base) as u64,
+                        self.metric,
+                    ) {
                         candidates.push(Cand {
-                            dist: self.distance(&vector, &other_vector),
+                            dist,
                             slot: other,
                         });
                     }

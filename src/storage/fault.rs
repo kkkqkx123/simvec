@@ -80,6 +80,7 @@ pub(crate) const POINTS: &[&str] = &[
     "checkpoint_after_flush",
     "checkpoint_after_tracker_publish",
     "compaction_after_publish",
+    "named_compaction_staged",
 ];
 
 #[cfg(test)]

@@ -445,6 +445,12 @@ impl NamedStore {
                 "payload index on reserved field '_id' is not allowed".to_string(),
             ));
         }
+        // Take `gate` before `inner`, in the same order `commit_records` uses.
+        // Compaction releases `inner` for its whole staging phase, so a
+        // definition change that only held `inner` could land mid-stage and be
+        // overwritten by the staged index manager at publish — leaving the
+        // definition on disk but not in memory until a restart.
+        let _gate = self.gate.lock();
         let mut inner = self.inner.lock();
         let capacity = inner.points.len();
         inner
@@ -465,6 +471,8 @@ impl NamedStore {
 
     /// Drop a payload field index.
     pub fn delete_payload_index(&self, field: &str) -> Result<bool> {
+        // Same lock order as `create_payload_index`; see the comment there.
+        let _gate = self.gate.lock();
         let mut inner = self.inner.lock();
         if !inner.payload_indexes.delete(field) {
             return Ok(false);

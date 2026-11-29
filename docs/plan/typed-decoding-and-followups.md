@@ -124,12 +124,12 @@ access.distance_to(global as u64, query, self.metric)
 
 | 任务 | 触发条件 / 价值 | 所需前置 | 优先级 |
 |---|---|---|---|
-| **F1 · build/heal typed 零分配** | typed+ANN 的 checkpoint 重建/删除成为热点时；用 `distance_between(slot_a, slot_b, metric)` + 双 scratch 重写 `build.rs`/`heal.rs` 的向量间距离循环 | 本轮 T1/T3 的 scratch 机制 | 中 |
-| **F2 · delete 增量图迁移** | 删除密集、compaction 全量重建成本过高时；借鉴 qdrant `old_to_new` + `GraphLayersHealer::save_into_builder`，在 compaction 时增量迁移图拓扑而非全量 build | 需新增图拓扑的 slot 重映射逻辑 | 中 |
+| **F1 · build/heal typed 零分配** ☑ | 触发条件已满足，已落地（`db7ab5d` + `70b1db7`）：`VectorAccess::{has_vector, distance_between}` + 双 scratch（`PAIR_A`/`PAIR_B`）重写 `build.rs`/`heal.rs` 的向量间距离；候选侧不再 `get()`，每节点解码次数实测 ≤ 1 | 本轮 T1/T3 的 scratch 机制 | 中 → 已交付 |
+| **F2 · delete 增量图迁移** ☑ | 已落地（`f8d4ecb`）：`src/index/hnsw/remap.rs` 沿 `old_to_new` 迁移拓扑（丢边 + 地面层二跳重选），借鉴 qdrant `old_to_new` / `save_into_builder` 的思路；`GRAPH_BUILDS == 0` 证明未重建 | 需新增图拓扑的 slot 重映射逻辑 | 中 → 已交付 |
 | **D13 · Multi 量化** | 有 Multi 规模/召回/cost benchmark 证据后；用 `MultivectorOffset{start,count}` + 子向量定长码 + 量化域 MaxSim，须新磁盘格式 ADR + versioning | 格式版本评审 + benchmark | 低 |
-| **D15 · 读不中断快照** | 后台压实延迟成为 SLO 瓶颈时；组件级 `AtomicRefCell` 快照 + append-only 段 + `held_deletes` gate + 原子 swap，须 `Inner` 七状态 Arc 化 ADR | 大规模重构 ADR | 低 |
+| **D15 · 读不中断快照** ☑ | 已按保守方案落地（`313d374`，`ann-authoritative-vectors-design.md` A14）：plan/stage/publish 三段，stage 只持 `gate`、读继续由旧代服务；**未**做 `Inner` 七状态 Arc 化（ADR 仍可另议） | 大规模重构 ADR（本次未需要） | 低 → 已交付 |
 
-> 四项均为"能力补齐/性能优化"而非正确性缺陷，各自需独立 ADR 与验证，不在本轮范围。
+> 四项均为"能力补齐/性能优化"而非正确性缺陷。F1 / F2 / D15 已随 F–H 轮交付（见 `docs/plan/named-multi-sparse-fgh-execution.md`）；D13 仍待 benchmark 门槛证据与格式 ADR。
 
 ## 5. 验证矩阵
 
@@ -147,6 +147,7 @@ access.distance_to(global as u64, query, self.metric)
 | I2 view_for_score 复用 | ☑ 已完成并验证 | `point_blobs.rs` 去掉中间 `decode_vector_typed` 分配，直写 scratch；named/kind exact + checkpoint 全绿 |
 | I3 distance_to + cand_dist | ☑ 已完成并验证 | `vector_access.rs` 新增 object-safe `distance_to`；`NamedVectorAccess` 覆写（thread_local scratch）；`cand_dist` 改走它；`typed_f16_dense_space_builds_and_probes_ann` 端到端验证 ANN/exact top hit 一致 |
 | I4 文档 + 全量验证 | ☑ 已完成并验证 | 本文 + 全量 lib/集成/fault/c_api/CLI 全绿 |
-| 后续：F1 / F2 / D13 / D15 | ⏸ 后续任务 | 见 §4，各自需独立 ADR |
+| 后续：F1 / F2 / D15 | ☑ 已完成并验证 | F1 `distance_between` + 双 scratch（`typed_build_decode_count_is_linear_in_nodes`、`typed_heal_decodes_once_per_peer`）；F2 `hnsw/remap.rs` + `SpaceAnn::remap_into`（`compaction_remaps_graph_instead_of_rebuilding`、`remapped_graph_keeps_recall_after_compaction`）；D15 plan/stage/publish（`reads_are_served_while_compaction_stages`、`compaction_publish_is_short`、`named_compaction_crash_test.rs`） |
+| 后续：D13（Multi 量化） | ⏸ 后续任务 | 见 §4，需新格式 ADR + benchmark 证据 |
 
 （图例：☐ 未开始 / ☑ 已完成并验证 / ⏸ 后续任务）

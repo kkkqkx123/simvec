@@ -11,7 +11,7 @@
 
 ## 0. 公共约束（每项都必须满足）
 
-1. `cargo test --offline --ignore-rust-version -p simvec` 全绿。本轮收尾实测：**479 lib + 118 集成（19 个文件），0 failed**；`cargo build --features c_api` 通过且 `include/simvec.h` 无 diff；`sh scripts/build-cli.sh` 等价路径（`cargo test --manifest-path cli/Cargo.toml --target-dir target`）5+2+4 全绿。本机 rustc 1.93 低于仓库声明的 1.97，故带 `--ignore-rust-version`，发版仍需按 `AGENTS.md:7` 复核。
+1. `cargo test --offline --ignore-rust-version -p simvec` 全绿。本轮收尾实测：**492 lib + 22 个集成文件 130 通过（另 2 例按设计 `#[ignore]`），0 failed**；`cargo build --features c_api` 通过且 `include/simvec.h` 无 diff；`sh scripts/build-cli.sh` 等价路径（`cargo test --manifest-path cli/Cargo.toml --target-dir target`）5+2+4 全绿。本机 rustc 1.93 低于仓库声明的 1.97，故带 `--ignore-rust-version`，发版仍需按 `AGENTS.md:7` 复核。
 2. 涉及 C ABI 时：`cargo build --features c_api` → 提交重新生成的 `include/simvec.h` → 同步 `docs/binding-matrix.md` 与五个绑定（`AGENTS.md:22-23`）。本轮没有新增/删除导出函数，头文件无 diff。
 3. 磁盘格式变更只在**派生数据**上做（ANN 图、量化码、postings 索引）；权威数据仍是列式 blob + snapshot + WAL。派生文件损坏只允许降级（exact scan / 未量化），不允许 poison 集合。
 4. 不引入 legacy 读路径：格式变化用版本号表达，旧版本文件直接丢弃重建（`AGENTS.md:26-28`）。
@@ -27,9 +27,9 @@
 | C | 稀疏索引残余：多词剪枝、df 口径、写入放大 | P-4、P-3 | 中 | ☑ |
 | D | per-space 量化生效 | C-1 残项、D13 | 中高 | ☑ |
 | E | checkpoint 增量持久化 | P-1 | 中高 | ☑ |
-| F | named/kind 的 Range 搜索 | C-7 | 低 | ☐ 下一轮 |
-| G | typed build/heal 零分配与图迁移 | F1、F2 | 中 | ☐ 下一轮 |
-| H | 压实读不中断 | D15 | 高 | ☐ 下一轮 |
+| F | named/kind 的 Range 搜索 | C-7 | 低 | ☑ |
+| G | typed build/heal 零分配与图迁移 | F1、F2 | 中 | ☑ |
+| H | 压实读不中断 | D15 | 高 | ☑ |
 
 依赖关系：B →（E 的可观测前提，已兑现：E 的 `dirty()`/`needs_rebuild()` 直接喂给 `SpaceStatus`）；E →（H 的收益前提）；D 依赖 A 的文档口径统一；C 与 F 相互独立。
 
@@ -229,9 +229,11 @@ postings 是派生数据：回退代码后删除 `postings/` 目录即可按旧�
 | Java/R 绑定的命名向量封装 | 需要同步 JNI 桥接与 R `.Call` 声明，单独提交；本轮只在 `docs/binding-matrix.md` 如实登记缺口 |
 | 集群能力（shard/副本/Raft/远端对象存储） | 本地库范围外 |
 
-## 8. F/G/H（下一轮）
+## 8. F/G/H（已落地）
 
-> 细化到「改哪个符号、验收测试名、提交拆分、放弃判据」的方案见 `docs/plan/named-multi-sparse-fgh-plan.md`；本节只留一句话目标。
+> 细化到「改哪个符号、验收测试名、提交拆分、放弃判据」的方案见 `docs/plan/named-multi-sparse-fgh-plan.md`，落地差异见 `docs/plan/named-multi-sparse-fgh-execution.md`；本节只留一句话目标。
+>
+> **下一阶段（I/J/K/L：查询语义统一、阈值表达力、稀疏 on_disk 与槽稳定 patch、Multi 量化）见 `docs/plan/named-multi-sparse-ijk-plan.md`。**
 
 - **F（C-7）**：放开 `SearchMode::Range` 于 named/kind：`reject_exact_query_controls` 只保留 `nprobe` 拒绝；候选循环按 radius 过滤（分数已精确）。验收：Range 结果 == 「分数 ≥ 阈值」的精确集合，named dense/sparse/multi 各一例。
 - **G（F1/F2）**：`build.rs`/`heal.rs` 的向量间距离改走 `distance_between(slot_a, slot_b, metric)` + 双 thread-local scratch；压实用 `old_to_new` 迁移图拓扑而非重建。验收：typed dtype 空间 checkpoint 分配次数下降、压实后召回不降。
@@ -246,4 +248,8 @@ postings 是派生数据：回退代码后删除 `postings/` 目录即可按旧�
 | C | ☑ | `kind_store/score.rs` 多词剪枝；`postings.rs::flush_checkpoint` + `merge_chains`；单测 12 例 |
 | D | ☑ | `src/storage/space_quant.rs`；`QuantStore::rebuild_from_access`；`SpaceAnn` 量化遍历；`tests/named_quantized_ann_test.rs` 4 例 |
 | E | ☑ | `SpaceAnn` 槽位集哈希 + `rows.bin` sidecar + `mark_needs_rebuild`；单测 4 例 |
-| F/G/H | ☐ | 不在本轮 |
+| F | ☑ | `reject_exact_query_controls` 放行 `Range`；`tests/named_range_search_test.rs` 10 例 |
+| G | ☑ | `VectorAccess::{has_vector, distance_between}` + `NamedVectorAccess` 双 scratch；`index/hnsw/remap.rs` + `SpaceAnn::{remap_into, adopt_remapped}` + `compact` 接线；单测 6 例 + `tests/named_ann_compaction_test.rs` |
+| H | ☑ | `compact` 拆 plan/stage/publish + payload 索引挪到 stage + 定义入口补 `gate` + `named_compaction_staged` 故障点；单测 4 例 + `tests/named_compaction_crash_test.rs` |
+
+F/G/H 的细化方案与落地差异见 `docs/plan/named-multi-sparse-fgh-plan.md`（原文）与 `docs/plan/named-multi-sparse-fgh-execution.md`（执行记录）。实测收尾：**492 lib + 22 个集成文件 130 通过（另 2 例按设计 `#[ignore]`），0 failed**；`cargo test --manifest-path cli/Cargo.toml` 11 通过；`include/simvec.h` 无 diff。

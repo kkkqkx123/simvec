@@ -4,9 +4,11 @@
 
 ## 实施状态（复核基线 `be27483`，2026-11-29）
 
-> 逐项结论以**代码**为唯一事实源。本版逐条读码取证，并在本机跑全量测试：`cargo test --offline --ignore-rust-version -p simvec` → **479 lib + 118 集成，0 failed**；`cargo build --offline --ignore-rust-version --features c_api` 通过且 `include/simvec.h` 无 diff（仓库要求 rustc ≥ 1.97，本机 1.93，故加该开关；发版仍应按 `AGENTS.md:7` 用满足版本的工具链复核）。本轮完成 A–E 五个切片后重跑；CLI 5+2+4 亦全绿。
+> 逐项结论以**代码**为唯一事实源。本版逐条读码取证，并在本机跑全量测试：`cargo test --offline --ignore-rust-version -p simvec` → **479 lib + 118 集成，0 failed**；`cargo build --offline --ignore-rust-version --features c_api` 通过且 `include/simvec.h` 无 diff（仓库要求 rustc ≥ 1.97，本机 1.93，故加该开关；发版仍应按 `AGENTS.md:7` 用满足版本的工具链复核）。本轮完成 A–E 五个切片后重跑；CLI 5+2+4 亦全绿。**该行是 A–E 轮的基线数字，F–H 收尾后为 492 lib + 130 集成，见下一段。**
 >
 > 逐条状态见 `docs/analysis/named-multi-sparse-issue-list.md` 的"落地状态总表"；本文件只做阶段级汇总与剩余排期。
+>
+> **F/G/H 收尾（基线 `313d374`）**：F（named/kind 放行 `Range`）、G-0/G-1（`VectorAccess::distance_between` + build/heal 节点级零分配）、G-2（压实沿 `old_to_new` 迁移图拓扑）、H（压实拆 plan/stage/publish，stage 期间读不被阻塞）均已落地。全量 `cargo test -p simvec` → **492 lib + 22 个集成文件 130 通过（另 2 例按设计 `#[ignore]`），0 failed**；`--features c_api` 通过且 `include/simvec.h` 无 diff；CLI 5+2+4 全绿。逐提交差异与偏差取舍见 `docs/plan/named-multi-sparse-fgh-execution.md`。
 >
 > 注：`docs/plan/design/06-observability-and-consistency.md:9,66` 与 `docs/plan/remaining-work-plan.md:39,121` 中"remediation `:8,11`"的行号引用是上一轮的历史记录，已随本节重写失效；其语义（F-3 曾误记为已落地）已由本节与状态表覆盖，行号不再维护。
 
@@ -20,7 +22,7 @@
 | 5 按空间 ANN/量化 | P-1、F-3 深修、C-3（ANN/量化） | ☑ 兑现 | 删除 `ann/vectors.bin`；`VectorAccess` + `distance_to` 零分配打分；写路径增量 insert/heal；`ef` 解冻；**checkpoint 增量持久化**（槽位集哈希 + `rows.bin` sidecar，只有「行被旁路改动 / 增长 >25%」才重建）；**per-space 量化遍历**（`HnswQuantCtx`，候选仍精确 rescore） | 图内过滤未做（D10，ADR 决策） |
 | 6 文档/绑定/运维收尾 | D-3、C-2 绑定部分 | ☑ 兑现 | `AGENTS.md` 已更新（含具名量化与增量持久化）；`README.md`/`README_zh.md` 压实与量化描述同步；`docs/binding-matrix.md` 计数 58 + 命名向量行 + Java/R 缺口如实登记；C ABI 无变更（头文件无 diff） | Java/R 绑定仍未封装 `update_named_vectors`（绑定层缺口，已登记，非本轮范围） |
 
-**已按 ADR 收敛/不做**（不是遗漏，见 `docs/plan/remaining-work-plan.md §2.2`、`docs/plan/ann-authoritative-vectors-design.md §7`、`docs/plan/typed-decoding-and-followups.md §1`）：图内过滤 D10、Multi 点级 ANN D12、Multi 量化 D13、压实读不中断 D15、per-space ACK 水位 D17、段级压实（被 `PayloadStore::put_at` 原地写阻塞，`AGENTS.md:34`）。
+**已按 ADR 收敛/不做**（不是遗漏，见 `docs/plan/remaining-work-plan.md §2.2`、`docs/plan/ann-authoritative-vectors-design.md §7`、`docs/plan/typed-decoding-and-followups.md §1`）：图内过滤 D10、Multi 点级 ANN D12、Multi 量化 D13、per-space ACK 水位 D17、段级压实（被 `PayloadStore::put_at` 原地写阻塞，`AGENTS.md:34`）。D15（压实读不中断）曾列在本清单，现已按 A14 落地，移出。
 
 ## 排期原则
 
@@ -44,28 +46,33 @@
 | D per-space 量化 | C-1 残项 / D13 | ☑ | `src/storage/space_quant.rs` + `QuantStore::rebuild_from_access` + 量化遍历；`tests/named_quantized_ann_test.rs` 4 例 |
 | E checkpoint 增量持久化 | P-1 | ☑ | 槽位集哈希 + `rows.bin` sidecar + `mark_needs_rebuild`；单测 4 例（图和 Arc 指针在 checkpoint 后不变） |
 
-验证：`cargo test --offline --ignore-rust-version -p simvec` → **479 lib + 118 集成，0 failed**；`--features c_api` 通过且 `include/simvec.h` 无 diff；CLI 5+2+4 全绿。
+验证（A–E 轮）：`cargo test --offline --ignore-rust-version -p simvec` → **479 lib + 118 集成，0 failed**；`--features c_api` 通过且 `include/simvec.h` 无 diff；CLI 5+2+4 全绿。F–H 轮收尾：492 lib + 130 集成（22 个文件，另 2 例 `#[ignore]`）、CLI 5+2+4，全绿。
 
-### 未开始（F–H，下一轮）
+### 本轮已完成（F–H，基线 `313d374`）
+
+> 下面三节保留当时的方案与验收口径，末尾各加"落地情况"。与方案的偏差（`adopt_remapped` 拆分、图修复内移、`rebuild_ann` 靠哈希短路、`PlanPoint` 未采用）见 `docs/plan/named-multi-sparse-fgh-execution.md §6`。
 
 #### R-F named/kind 的 Range 搜索（C-7）
 
 - **改动**：放开 `src/types/query.rs:484-497` 对 `SearchMode::Range` 的拒绝，在 named/kind 的候选循环里按 radius 过滤（分数已由 exact/ANN 路径给出）；`nprobe` 仍拒绝（无 IVF）。
 - **验收**：新增集成测试——named dense/sparse/multi 各一例，Range 结果 = “所有分数 ≥ 阈值”的精确集合（与 TopK 路径同源）；`SearchMode::TopK` 仍按现行为处理。
 - **依赖**：无。**回滚**：纯逻辑。
+- **落地情况（`0bb47d1`）**：☑ 只改白名单——候选循环未动，因为阈值过滤与 `offset+limit` 截断本来就在打分之后；额外挡住非有限 `radius`。`tests/named_range_search_test.rs` 10 例（含 kind、filter+offset、上限回退、dense 一致性、TopK 仍拒绝）。
 
 #### R-G typed build/heal 零分配与图迁移（F1 / F2）
 
 - **改动**：①`build.rs`/`heal.rs` 的向量间距离改走 `distance_between(slot_a, slot_b, metric)` + 双 thread-local scratch（`typed-decoding-and-followups.md §4 F1`）；②compaction 时用 `old_to_new` 映射迁移图拓扑，避免全量 build（同文 §4 F2，参考 `graph_layers_healer.rs`）。
 - **验收**：typed dtype 空间的 checkpoint 重建分配次数下降（测试内计数或 `QUICK=1` 自比）；compaction 后召回不降；图文件仍为派生数据。
+- **落地情况（`db7ab5d` + `70b1db7` + `f8d4ecb`）**：☑ F1 由 `VectorAccess::{has_vector, distance_between}` 兑现，build/heal 的候选侧不再 `get()`；顺带修掉 `rebuild_ann` 用 `get().is_some()` 判存在导致的每节点白解码。F2 由新 `src/index/hnsw/remap.rs`（沿 `old_to_new` 迁移 + 地面层二跳重选）与 `SpaceAnn::{remap_into, adopt_remapped}` 兑现，`GRAPH_BUILDS == 0` 即证明未重建；迁移被拒时回退 `rebuild_from_access`。证据：`typed_build_decode_count_is_linear_in_nodes`、`typed_heal_decodes_once_per_peer`、`compaction_remaps_graph_instead_of_rebuilding`、`remapped_graph_keeps_recall_after_compaction`、`tests/named_ann_compaction_test.rs`。
 
 #### R-H 压实读不中断（D15）
 
 - **改动**：按 `design/05` 与 `remaining-work-plan.md §2.3` 的保守收敛，先做“短 gate + 现有 stage/publish”的读路径改造试点（`inner` 七状态 Arc 化 → `NamedServing` ArcSwap 快照），或在 `design/05 §4.1` 的完整方案上出 ADR 后实施。
 - **验收**：压实期间并发查询 P99 不出现秒级阻塞（本机自比，不做跨机结论）；poison 语义、WAL 截断顺序不变。
 - **依赖**：R-E（图增量后压实重建成本下降，收益才明显）。**风险**：`Inner` 大规模重构，独立提交 + 独立回滚。
+- **落地情况（`313d374`）**：☑ 按"保守收敛"路线落地，未做 `Inner` 七状态 Arc 化——`compact` 拆成 plan（持 `gate`+`inner`，只复制槽表）/ stage（只持 `gate`，读继续由旧代服务）/ publish（重取 `inner`，O(1) 句柄切换，先 `drop(inner)` 再截断 WAL 与回收旧代）；payload 索引与图迁移都挪进 stage，加 `PlanGuard` 校验 `live_count`/`next_lsn`，并给 `create_payload_index`/`delete_payload_index` 补 `gate`。证据：`reads_are_served_while_compaction_stages`、`compaction_publish_is_short`、`payload_index_definition_survives_concurrent_compaction`、`concurrent_reads_and_writes_during_compaction_stay_consistent`、`tests/named_compaction_crash_test.rs`（`named_compaction_staged` 故障点）。
 
-#### 不排期（决策不做）
+### 不排期（决策不做）
 
 Multi 点级 ANN（D12）、Multi 量化（D13，需先有 benchmark 门槛证据）、per-space ACK 水位（D17）、段级压实（被 `PayloadStore::put_at` 原地写阻塞）、集群能力。
 
@@ -227,16 +234,17 @@ spaces.json              # 每空间 index/quantization/dtype/name->u16 映射�
 
 ## 问题 ID → 阶段映射
 
-| 阶段 | 覆盖问题 | 状态（A–E 后） |
+| 阶段 | 覆盖问题 | 状态（A–H 后） |
 | --- | --- | --- |
 | 0 | F-1、F-2、F-3（最小）、D-1、D-2 | ☑ 全部兑现 |
 | 1 | P-2、C-6 | ☑ 兑现 |
 | 2 | C-1、C-4、P-6、C-2、C-3（存储部分） | ☑ C-4/C-2/C-3（存储）/C-1（含量化生效）兑现；P-6 仅余“不重倒排稀疏空间” |
 | 3 | P-7、P-5、O-1 | ☑ 全部兑现 |
 | 4 | P-3、P-4、C-5 | ☑ 兑现；余 `on_disk` 字典与 `cursor` 流式化（未排期） |
-| 5 | P-1、F-3（深修）、C-3（ANN/量化）、C-1（量化生效） | ☑ P-1/C-1（量化）兑现；D10 图内过滤与 R-G/R-H 未做 |
+| 5 | P-1、F-3（深修）、C-3（ANN/量化）、C-1（量化生效） | ☑ P-1/C-1（量化）兑现；R-G（`distance_between` + 拓扑迁移）、R-H（plan/stage/publish）已补齐；D10 图内过滤仍按 ADR 不做 |
 | 6 | D-3、绑定与文档总检 | ☑ 兑现（含 D-4、D-5） |
-| 剩余切片 | R-F / R-G / R-H（见"剩余任务"）；C-7 与 P-3/P-4/P-6 残余 | ☐ 未开始 |
+| 剩余切片 | R-F / R-G / R-H | ☑ 全部落地（基线 `313d374`），C-7 关闭 |
+| 未排期残余 | P-3 字典 `on_disk` / `cursor` 流式化、P-4 per-posting 量化参数、P-6 稀疏空间按 id 寻址（避免重倒排） | ☐ 未排期（均有取舍理由，见各条"残余"列） |
 
 ## 明确不做
 

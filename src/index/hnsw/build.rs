@@ -205,14 +205,17 @@ impl HnswIndex {
             return;
         };
 
-        let entry_vec = access.get((entry.slot + slot_base) as u64);
-        let mut ep = match entry_vec {
-            Some(ev) => vec![Cand {
-                dist: self.distance(vector, &ev),
-                slot: entry.slot,
-            }],
-            None => return,
+        let Some(entry_dist) = access.distance_to(
+            (entry.slot + slot_base) as u64,
+            vector,
+            self.metric,
+        ) else {
+            return;
         };
+        let mut ep = vec![Cand {
+            dist: entry_dist,
+            slot: entry.slot,
+        }];
 
         // Phase 1: greedy descent through layers above `level` (ef = 1).
         let mut lc = entry.level;
@@ -331,9 +334,16 @@ impl HnswIndex {
                 if out.len() == lm {
                     break;
                 }
-                let Some(cv) = access.get((cand.slot + slot_base) as u64) else {
+                // Only the *pair* distances need vectors. Probing existence
+                // through `has_vector` keeps a typed source from decoding the
+                // candidate just to test it, and every pairwise check below
+                // goes through `distance_between`, which decodes both sides
+                // into reused scratches instead of allocating one `Vec` per
+                // pair (`lm` pairs per candidate).
+                let cand_slot = (cand.slot + slot_base) as u64;
+                if !access.has_vector(cand_slot) {
                     continue;
-                };
+                }
                 // Pairwise checks stay sequential: the fan-out is at most `lm`
                 // distances (~microseconds), far below rayon task-routing cost.
                 // Routing each check through the global pool made builds orders
@@ -342,13 +352,17 @@ impl HnswIndex {
                 // the multi-worker build path, not this inner loop.
                 let mut closer = true;
                 for s in out.iter() {
-                    let Some(rv) = access.get((s.slot + slot_base) as u64) else {
+                    let Some(pair_dist) = access.distance_between(
+                        cand_slot,
+                        (s.slot + slot_base) as u64,
+                        self.metric,
+                    ) else {
                         closer = false;
                         break;
                     };
                     // Strictly-farther-from-every-selected means diverse enough
                     // to keep (pgvector CheckElementCloser).
-                    if self.distance(&cv, &rv) <= cand.dist {
+                    if pair_dist <= cand.dist {
                         closer = false;
                         break;
                     }
@@ -404,10 +418,13 @@ impl HnswIndex {
         // The pool and the selection output reuse the per-thread link buffers
         // and the adjacency list is rewritten in place (it was full, so the
         // reselected set fits), which removes every per-overflow allocation
-        // from this hot path.
-        let Some(nv) = access.get((neighbor + slot_base) as u64) else {
+        // from this hot path. Distances are node→node, so they come from
+        // `distance_between` (no per-pair decode allocation for typed
+        // sources); the neighbor's own vector is never materialized.
+        let neighbor_slot = (neighbor + slot_base) as u64;
+        if !access.has_vector(neighbor_slot) {
             return;
-        };
+        }
         let previous = adj.clone();
         let mut new = Vec::with_capacity(lm);
         LINK_SCRATCH.with(|link_cell| {
@@ -415,11 +432,12 @@ impl HnswIndex {
             let HnswLinkScratch { pool, selected } = &mut *link;
             pool.clear();
             pool.extend(adj.iter().filter_map(|&s| {
-                let v = access.get((s + slot_base) as u64)?;
-                Some(Cand {
-                    dist: self.distance(&nv, &v),
-                    slot: s,
-                })
+                let dist = access.distance_between(
+                    neighbor_slot,
+                    (s + slot_base) as u64,
+                    self.metric,
+                )?;
+                Some(Cand { dist, slot: s })
             }));
             pool.push(Cand {
                 dist: dist_to_neighbor,
