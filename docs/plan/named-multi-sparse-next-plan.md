@@ -3,6 +3,8 @@
 > 输入：对 `d02e64b` 的逐条代码核查，结论见 `docs/plan/named-multi-sparse-status-audit.md`；差异分析基线见 `docs/analysis/named-multi-sparse-comparison.md`，原始问题清单见 `docs/analysis/named-multi-sparse-issue-list.md`。对照 Qdrant `23065a0`（v1.20.2）。
 > 编号沿用 `issue-list.md`（F/P/C/O/D 前缀），并新增本次核查发现的 R 类（Remediation 文档与代码不符）。已修复的 F-1/F-2/C-1/C-2/C-4/C-6、MultiArena、列式化不再列入本方案，只在需要时作为上下文引用。
 > 所有任务必须遵守 `AGENTS.md` 的六条实施约束（见本文 §6）。
+>
+> **本文已被取代（保留作历史方案）。** 本文阶段的条目随后在 `be27483` 基线上落地，本轮又完成 A–E 五个切片；现行任务清单、改法与验收在 `docs/plan/named-multi-sparse-task-list.md`，阶段级状态在 `docs/plan/named-multi-sparse-remediation.md`，逐条状态在 `docs/analysis/named-multi-sparse-issue-list.md` §"落地状态总表"。§1 的"当前仍然成立"以那三份文档为准。
 
 ## 1. 问题清单（当前仍然成立）
 

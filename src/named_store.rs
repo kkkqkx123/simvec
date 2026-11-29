@@ -231,11 +231,27 @@ impl NamedStore {
         };
         let ann = self.ann.load();
         let postings = self.postings.load();
+        let multi = self.multi.load();
         for (name, meta) in &self.spaces {
-            let ann_trained = ann
-                .get(name)
-                .map(|index| index.is_trained())
-                .unwrap_or(false);
+            let index = ann.get(name);
+            let ann_trained = index.map(|index| index.is_trained()).unwrap_or(false);
+            let (ann_needs_rebuild, ann_dirty) = match index {
+                Some(index) => {
+                    let rows = if index.is_trained() {
+                        0
+                    } else {
+                        // An untrained space only needs a build if some live
+                        // point actually carries it; stop at the first hit.
+                        let space_idx = self.order_of(name);
+                        u64::from(match space_idx {
+                            Some(idx) => inner.points.iter().flatten().any(|p| p.blobs.contains_key(&idx)),
+                            None => false,
+                        })
+                    };
+                    (index.needs_rebuild(rows), index.dirty())
+                }
+                None => (false, false),
+            };
             let postings_source = match meta.kind {
                 crate::types::VectorKind::Sparse => postings
                     .get(name)
@@ -250,6 +266,12 @@ impl NamedStore {
                     .to_string(),
                 _ => "none".to_string(),
             };
+            // Only Multi spaces have in-place overwrite; a growing sub-vector
+            // list abandons the old arena region, which slot ratios cannot see.
+            let (blob_garbage_bytes, blob_garbage_ratio) = multi
+                .get(name)
+                .map(|arena| (arena.garbage_bytes(), arena.garbage_ratio()))
+                .unwrap_or((0, 0.0));
             out.insert(
                 name.clone(),
                 crate::types::SpaceStatus {
@@ -257,12 +279,31 @@ impl NamedStore {
                     persisted_lsn: lsn,
                     postings_source,
                     ann_trained,
+                    ann_needs_rebuild,
+                    ann_dirty,
+                    quantization: self.quantization_state(name),
                     garbage_ratio: garbage,
+                    blob_garbage_bytes,
+                    blob_garbage_ratio,
                     live_count: live,
                 },
             );
         }
         out
+    }
+
+    /// Quantization state string for one space, consumed by `space_status`.
+    /// Codes live next to the space's graph, so the ANN map is the single
+    /// source: `"off"` when the space declares none (or only declares an
+    /// unsupported kind), `"ready"` when codes are built, `"partial"` when the
+    /// space configured codes but the file is missing or stale.
+    fn quantization_state(&self, space: &str) -> String {
+        match self.ann.load().get(space) {
+            Some(index) => index.quantization_state().to_string(),
+            // No ANN tier: any declared quantization is inert, because only
+            // graph traversal reads codes.
+            None => "off".to_string(),
+        }
     }
 
     fn ensure_not_poisoned(&self) -> Result<()> {

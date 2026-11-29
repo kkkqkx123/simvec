@@ -179,6 +179,10 @@ impl KindStore {
             _ => "none",
         }
         .to_string();
+        let (blob_garbage_bytes, blob_garbage_ratio) = self
+            .multi()
+            .map(|arena| (arena.garbage_bytes(), arena.garbage_ratio()))
+            .unwrap_or((0, 0.0));
         out.insert(
             self.kind.as_name().to_string(),
             crate::types::SpaceStatus {
@@ -187,7 +191,12 @@ impl KindStore {
                 postings_source,
                 // kind collections (sparse/multi) never publish an ANN graph.
                 ann_trained: false,
+                ann_needs_rebuild: false,
+                ann_dirty: false,
+                quantization: "off".to_string(),
                 garbage_ratio: garbage,
+                blob_garbage_bytes,
+                blob_garbage_ratio,
                 live_count: live,
             },
         );

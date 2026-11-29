@@ -3,6 +3,8 @@
 > 核查对象：`docs/plan/named-multi-sparse-remediation.md`（阶段 0–6）与它引用的两份分析文档。
 > 核查基线：simvec `d02e64b`（`update advanced vec`，当前 HEAD）、上一提交 `57fc0cf`（`update doc`）；对照 Qdrant `23065a0`（v1.20.2，与既有分析文档基线一致）。
 > 方法：以**当前代码**为准逐条复核，不采信文档中的“实施状态”自述；证据格式为 `路径:行号`。本文只做核查与结论，修改方案见 `docs/plan/named-multi-sparse-next-plan.md`。
+>
+> **本文是 `d02e64b` 时点的快照核查，结论已过期。** 阶段 3–6 及 F-3 扩宽/回退随后落地（`be27483` 基线），本轮又完成 A–E（文档收尾、可观测性、稀疏残余、per-space 量化、checkpoint 增量持久化）；当前状态见 `docs/analysis/named-multi-sparse-issue-list.md` §"落地状态总表"与 `docs/plan/named-multi-sparse-task-list.md`，本文保留作取证方法与基线对照，不再更新行号。
 
 ## 1. 结论摘要
 

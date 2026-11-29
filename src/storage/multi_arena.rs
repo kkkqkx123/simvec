@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use memmap2::{Mmap, MmapOptions};
 use parking_lot::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::error::{Result, VectorSearchError};
 use crate::storage::point_blobs::BlobRef;
@@ -33,6 +33,11 @@ pub(crate) struct MultiArena {
     offsets: std::fs::File,
     state: RwLock<ArenaState>,
     dirty: AtomicBool,
+    /// Bytes abandoned by a region move: a point whose sub-vector count grows
+    /// past its reserved capacity gets a fresh tail region and the old one is
+    /// never reused. Slot-based garbage ratios cannot see this, because the
+    /// point stays live and the slot count does not change.
+    garbage: AtomicU64,
 }
 
 struct ArenaState {
@@ -58,6 +63,7 @@ impl MultiArena {
                 map: None,
             }),
             dirty: AtomicBool::new(false),
+            garbage: AtomicU64::new(0),
         })
     }
 
@@ -81,6 +87,7 @@ impl MultiArena {
             offsets.set_len(expected_off)?;
         }
         let map = map_all(&vectors, vec_len)?;
+        let garbage = garbage_from_offsets(&offsets, slots, vec_len)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             vectors,
@@ -91,6 +98,7 @@ impl MultiArena {
                 map,
             }),
             dirty: AtomicBool::new(false),
+            garbage: AtomicU64::new(garbage),
         })
     }
 
@@ -117,9 +125,12 @@ impl MultiArena {
         } else {
             None
         };
-        let (off, capacity) = match existing {
-            Some((off, _, capacity)) if bytes.len() as u64 <= capacity as u64 => (off, capacity),
-            _ => (state.vec_len, bytes.len() as u32),
+        let (off, capacity, abandoned) = match existing {
+            Some((off, _, capacity)) if bytes.len() as u64 <= capacity as u64 => (off, capacity, 0),
+            // The point outgrew its reserved region: allocate at the tail and
+            // count the old region's bytes as garbage (it is never reused).
+            Some((_, _, capacity)) => (state.vec_len, bytes.len() as u32, capacity as u64),
+            None => (state.vec_len, bytes.len() as u32, 0),
         };
         write_at(&self.vectors, &bytes, off)?;
         let end = off + bytes.len() as u64;
@@ -140,6 +151,9 @@ impl MultiArena {
             state.slots = slot as u64 + 1;
         }
         drop(state);
+        if abandoned > 0 {
+            self.garbage.fetch_add(abandoned, Ordering::Relaxed);
+        }
         self.dirty.store(true, Ordering::Relaxed);
         Ok(BlobRef {
             off,
@@ -165,6 +179,23 @@ impl MultiArena {
         self.state.read().vec_len
     }
 
+    /// Bytes abandoned by region moves, counted since the arena was opened.
+    /// Recomputed from the offset records at open, so a restart does not lose
+    /// the accumulated value and a crash tail cannot inflate it.
+    pub(crate) fn garbage_bytes(&self) -> u64 {
+        self.garbage.load(Ordering::Relaxed)
+    }
+
+    /// Abandoned bytes as a fraction of the mapped arena, `0.0` when empty.
+    pub(crate) fn garbage_ratio(&self) -> f64 {
+        let mapped = self.mapped_bytes();
+        if mapped == 0 {
+            0.0
+        } else {
+            self.garbage_bytes() as f64 / mapped as f64
+        }
+    }
+
     pub(crate) fn sync(&self) -> Result<()> {
         if !self.dirty.load(Ordering::Relaxed) {
             return Ok(());
@@ -183,6 +214,27 @@ impl MultiArena {
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
+}
+
+/// Bytes of a `vectors.bin` prefix that no live offset record points at.
+///
+/// The arena only ever appends, and a region is abandoned exactly when its
+/// point outgrew the reserved capacity, so `mapped − Σ capacity` is the exact
+/// garbage at open time. Saturates at 0 for a truncated or partially written
+/// file instead of reporting a bogus negative.
+fn garbage_from_offsets(
+    offsets: &std::fs::File,
+    slots: u64,
+    vec_len: u64,
+) -> Result<u64> {
+    let mut live_capacity: u64 = 0;
+    for slot in 0..slots {
+        let mut raw = [0u8; OFFSET_RECORD_BYTES];
+        read_at(offsets, &mut raw, slot * OFFSET_RECORD_BYTES as u64)?;
+        live_capacity = live_capacity
+            .saturating_add(u32::from_le_bytes(raw[12..16].try_into().expect("4 bytes")) as u64);
+    }
+    Ok(vec_len.saturating_sub(live_capacity))
 }
 
 /// Borrow one point's sub-vectors out of an arena mapping.
@@ -283,5 +335,33 @@ mod tests {
         assert_eq!(arena.slots(), 1);
         let map = arena.map().unwrap();
         assert_eq!(multi_slice(&map, c, 2).unwrap(), &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0]);
+    }
+
+    #[test]
+    fn garbage_bytes_tracks_region_moves_and_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("arena");
+        {
+            let arena = MultiArena::create(&root).unwrap();
+            // First write reserves capacity = 4 floats = 16 bytes.
+            arena.put(0, 2, &[1.0, 2.0, 3.0, 4.0]).unwrap();
+            assert_eq!(arena.garbage_bytes(), 0, "no move yet");
+            // Shrink: still fits, so the region is reused and nothing is lost.
+            arena.put(0, 2, &[9.0, 8.0]).unwrap();
+            assert_eq!(arena.garbage_bytes(), 0, "in-place reuse is not garbage");
+            // Grow past capacity: the 16-byte region is abandoned.
+            arena.put(0, 2, &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0]).unwrap();
+            assert_eq!(arena.garbage_bytes(), 16);
+            let ratio = arena.garbage_ratio();
+            assert!(ratio > 0.0 && ratio < 1.0, "ratio: {ratio}");
+            arena.sync().unwrap();
+            assert_eq!(arena.garbage_bytes(), 16);
+        }
+        let reopened = MultiArena::open(&root, 40, 1).unwrap();
+        assert_eq!(
+            reopened.garbage_bytes(),
+            16,
+            "garbage is recomputed from the offset records at open"
+        );
     }
 }

@@ -409,8 +409,15 @@ impl KindStore {
             arena.sync()?;
         }
         // The manifest carries `lsn`: it is the promise that these postings
-        // describe exactly the snapshot written below.
-        self.postings.load().flush(Some(lsn))?;
+        // describe exactly the snapshot written below. df excludes tombstones
+        // so IDF and the postings-vs-scan planner see live frequencies only.
+        self.postings.load().flush_checkpoint(lsn, |slot| {
+            inner
+                .points
+                .get(slot as usize)
+                .and_then(|point| point.as_ref())
+                .is_some()
+        })?;
         self.checkpoint_payloads(inner)?;
         let snapshot = KindSnapshot {
             lsn,

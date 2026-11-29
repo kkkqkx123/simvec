@@ -28,13 +28,15 @@
 //! - **pending**: postings applied since the last flush, in memory, bounded by
 //!   [`SOFT_FLUSH_BYTES`] so a write burst cannot grow the heap without bound.
 //! - **chains**: for each term, the list of `(offset, len, count)` records
-//!   written so far. Appending is O(1) per term; a term with more than
-//!   [`MAX_CHAINS`] records gets its bucket rewritten into one record, which is
-//!   amortized against the bytes appended to that bucket.
+//!   written so far. Appending is O(1) per term, and a soft flush only
+//!   appends: a term that has been flushed many times is never rewritten
+//!   inline, so a writer never pays for a whole-bucket rewrite. Records are
+//!   merged per term at the checkpoint (`merge_chains`), the commit point.
 //!
 //! Deleted points leave their postings behind. Readers filter at the point
-//! where the slot's liveness is already known, and compaction — which renumbers
-//! slots anyway — rebuilds the index from scratch and drops tombstoned slots.
+//! where the slot's liveness is already known; document frequency is
+//! recomputed over live slots at each checkpoint, and compaction — which
+//! renumbers slots anyway — rebuilds the index from scratch.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -59,10 +61,6 @@ const BLOCK_SIZE: usize = 128;
 /// Pending postings size at which the write path flushes without waiting for
 /// a checkpoint.
 const SOFT_FLUSH_BYTES: usize = 8 * 1024 * 1024;
-
-/// Records a single term may accumulate before its bucket is rewritten into
-/// one record per term.
-const MAX_CHAINS: usize = 8;
 
 /// File name of the term dictionary.
 const MANIFEST_FILE: &str = "manifest.bin";
@@ -527,7 +525,35 @@ impl Postings {
 
     /// Append the pending window to the bucket files. `lsn` is `Some` only at
     /// a checkpoint: it is what makes the appended postings durable.
+    ///
+    /// Every slot is treated as live for document-frequency accounting; use
+    /// [`Postings::flush_checkpoint`] from a store that knows its tombstones.
     pub fn flush(&self, lsn: Option<u64>) -> Result<()> {
+        self.flush_inner(lsn, None)
+    }
+
+    /// Checkpoint flush with the caller's liveness predicate.
+    ///
+    /// Two things differ from a plain `flush(Some(lsn))`:
+    ///
+    /// - **df excludes tombstones.** Posting records keep deleted slots (a
+    ///   record cannot be edited in place), so summing record counts
+    ///   over-reports document frequency and skews both IDF and the
+    ///   postings-vs-scan planner. At a checkpoint the store holds the live
+    ///   slot table anyway, so df is recomputed over live slots only.
+    /// - **chains are merged here, not in the write path.** A term that was
+    ///   flushed many times accumulates one record per flush; merging them
+    ///   rewrites the whole bucket, so it belongs to the commit point instead
+    ///   of a soft flush that a writer is waiting on.
+    pub fn flush_checkpoint(&self, lsn: u64, is_live: impl Fn(u32) -> bool) -> Result<()> {
+        self.flush_inner(Some(lsn), Some(&is_live))
+    }
+
+    fn flush_inner(
+        &self,
+        lsn: Option<u64>,
+        is_live: Option<&dyn Fn(u32) -> bool>,
+    ) -> Result<()> {
         let seg_ids: Vec<u32> = self.segments.lock().keys().copied().collect();
         for seg_id in &seg_ids {
             let dir = self.seg_dir(*seg_id);
@@ -535,32 +561,32 @@ impl Postings {
             let state = segments.get(seg_id).expect("id from map").state.lock();
             flush_segment(&dir, state)?;
         }
-        if let Some(lsn) = lsn {
-            // A checkpoint recomputes df per segment and publishes a single
-            // manifest aggregating all segments. Compaction renumbers slots,
-            // so this recomputation also reclaims tombstoned document freq.
-            let mut snapshot: Vec<(u32, SegmentMeta, u8)> = Vec::new();
-            {
-                let segments = self.segments.lock();
-                for (seg_id, segment) in segments.iter() {
-                    let mut state = segment.state.lock();
-                    refresh_doc_freq(&mut state)?;
-                    snapshot.push((
-                        *seg_id,
-                        state_to_meta(&state),
-                        state.encoding.tag(),
-                    ));
-                }
+        let Some(lsn) = lsn else {
+            return Ok(());
+        };
+        // A checkpoint merges multi-chain terms, recomputes df per segment and
+        // publishes a single manifest aggregating all segments. Compaction
+        // renumbers slots, so this recomputation also reclaims dead df.
+        let mut snapshot: Vec<(u32, SegmentMeta, u8)> = Vec::new();
+        for seg_id in &seg_ids {
+            let dir = self.seg_dir(*seg_id);
+            let segments = self.segments.lock();
+            let segment = segments.get(seg_id).expect("id from map");
+            let mut state = segment.state.lock();
+            merge_chains(&dir, &mut state)?;
+            match is_live {
+                Some(is_live) => refresh_doc_freq_live(&mut state, is_live)?,
+                None => refresh_doc_freq(&mut state)?,
             }
-            write_manifest(
-                &self.dir,
-                lsn,
-                self.encoding,
-                self.segment_slots,
-                snapshot,
-            )?;
+            snapshot.push((*seg_id, state_to_meta(&state), state.encoding.tag()));
         }
-        Ok(())
+        write_manifest(
+            &self.dir,
+            lsn,
+            self.encoding,
+            self.segment_slots,
+            snapshot,
+        )
     }
 
     /// Bytes the postings occupy on disk plus the pending window.
@@ -600,8 +626,10 @@ impl Postings {
 }
 
 /// Flush one segment's pending window into its bucket files. Extracted from
-/// the old single-index flush; identical durability semantics (append, then
-/// bounded rewrite), scoped to one segment directory.
+/// the old single-index flush; identical durability semantics (append only,
+/// no rewrite), scoped to one segment directory. Merging a term's accumulated
+/// records is deferred to [`merge_chains`] at the checkpoint, so a soft flush
+/// never rewrites a bucket while a writer waits.
 fn flush_segment(dir: &Path, mut state: parking_lot::MutexGuard<'_, State>) -> Result<()> {
     if state.pending.is_empty() {
         return Ok(());
@@ -616,25 +644,33 @@ fn flush_segment(dir: &Path, mut state: parking_lot::MutexGuard<'_, State>) -> R
     }
     state.pending_bytes = 0;
 
-    let mut rewritten: Vec<u32> = Vec::new();
     for (bucket_id, mut records) in by_bucket {
         records.sort_unstable_by_key(|(term, _)| *term);
-        match append_bucket(&mut state, dir, bucket_id, &records) {
-            Ok(needs_rewrite) => {
-                if needs_rewrite {
-                    rewritten.push(bucket_id);
-                }
-            }
-            Err(error) => {
-                requeue(&mut state, records);
-                return Err(error);
-            }
+        if let Err(error) = append_bucket(&mut state, dir, bucket_id, &records) {
+            requeue(&mut state, records);
+            return Err(error);
         }
     }
+    Ok(())
+}
 
-    rewritten.sort_unstable();
-    rewritten.dedup();
-    for bucket_id in rewritten {
+/// Merge every term that accumulated more than one record into a single
+/// record per term, bucket by bucket. Checkpoint-only: this rewrites whole
+/// bucket files, which is affordable once per commit point but not in the
+/// middle of a write burst.
+///
+/// The chain count between two checkpoints is therefore bounded by the number
+/// of flushes in that window instead of by a hard cap, and a lookup after a
+/// checkpoint reads exactly one record per term and segment.
+fn merge_chains(dir: &Path, state: &mut State) -> Result<()> {
+    let mut dirty_buckets: Vec<u32> = Vec::new();
+    for (bucket_id, terms) in &state.dict {
+        if terms.values().any(|chains| chains.len() > 1) {
+            dirty_buckets.push(*bucket_id);
+        }
+    }
+    dirty_buckets.sort_unstable();
+    for bucket_id in dirty_buckets {
         state.rewrite_bucket(dir, bucket_id)?;
     }
     Ok(())
@@ -794,14 +830,13 @@ impl State {
     }
 }
 
-/// Append one bucket's records and register their chains. Returns whether the
-/// bucket now needs a rewrite.
+/// Append one bucket's records and register their chains.
 fn append_bucket(
     state: &mut State,
     dir: &Path,
     bucket_id: u32,
     records: &[(u32, Vec<Posting>)],
-) -> Result<bool> {
+) -> Result<()> {
     let mut buffer = Vec::new();
     let mut placed: Vec<(u32, Chain)> = Vec::with_capacity(records.len());
     for (term, postings) in records {
@@ -833,30 +868,39 @@ fn append_bucket(
     };
     state.lens.insert(bucket_id, base + buffer.len() as u64);
 
-    let mut needs_rewrite = false;
     let terms = state.dict.entry(bucket_id).or_default();
     for (term, chain) in placed {
-        let entry = terms.entry(term).or_default();
-        entry.push(Chain {
+        terms.entry(term).or_default().push(Chain {
             off: base as u32 + chain.off,
             len: chain.len,
             count: chain.count,
         });
-        if entry.len() > MAX_CHAINS {
-            needs_rewrite = true;
-        }
     }
-    Ok(needs_rewrite)
+    Ok(())
 }
 
 /// Recompute per-term distinct document counts from flushed and pending
-/// postings. Checkpoint-only.
+/// postings, counting every slot (tests, and callers without a live table).
+/// Checkpoint-only.
 fn refresh_doc_freq(state: &mut State) -> Result<()> {
+    refresh_doc_freq_with(state, &|_| true)
+}
+
+/// Same as [`refresh_doc_freq`], but only counts slots the caller still
+/// serves. Deleted points keep their postings, so a df that includes them
+/// understates IDF and biases the planner towards the posting path.
+fn refresh_doc_freq_live(state: &mut State, is_live: &dyn Fn(u32) -> bool) -> Result<()> {
+    refresh_doc_freq_with(state, is_live)
+}
+
+fn refresh_doc_freq_with(state: &mut State, is_live: &dyn Fn(u32) -> bool) -> Result<()> {
     let mut docs: HashMap<u32, HashSet<u32>> = HashMap::new();
     for (term, postings) in &state.pending {
         let set = docs.entry(*term).or_default();
         for posting in postings {
-            set.insert(posting.slot);
+            if is_live(posting.slot) {
+                set.insert(posting.slot);
+            }
         }
     }
     for (bucket_id, terms) in &state.dict {
@@ -877,13 +921,16 @@ fn refresh_doc_freq(state: &mut State) -> Result<()> {
                     )));
                 }
                 decode_record(&map[start..end], &mut |slot, _| {
-                    set.insert(slot);
+                    if is_live(slot) {
+                        set.insert(slot);
+                    }
                 })?;
             }
         }
     }
     state.doc_freq = docs
         .into_iter()
+        .filter(|(_, slots)| !slots.is_empty())
         .map(|(term, slots)| (term, slots.len() as u32))
         .collect();
     Ok(())
@@ -1292,20 +1339,45 @@ mod tests {
     fn repeated_flushes_collapse_into_one_record_per_term() {
         let dir = tempfile::tempdir().unwrap();
         let postings = open(dir.path(), None);
-        for round in 0..(MAX_CHAINS as u32 + 4) {
+        const FLUSHES: u32 = 12;
+        for round in 0..FLUSHES {
             postings.index(round, &[7], &[1.0]).unwrap();
             postings.flush(None).unwrap();
         }
+        // A soft flush only appends: the term keeps one chain per flush, and
+        // nothing is rewritten while a writer may be waiting.
+        {
+            let segments = postings.segments.lock();
+            let state = segments.get(&0).expect("segment 0").state.lock();
+            let chains = state.dict.get(&bucket_of(7)).unwrap().get(&7).unwrap();
+            assert_eq!(chains.len(), FLUSHES as usize, "soft flushes append only");
+        }
         postings.flush(Some(1)).unwrap();
-        let segments = postings.segments.lock();
-        let state = segments.get(&0).expect("segment 0").state.lock();
-        let chains = state.dict.get(&bucket_of(7)).unwrap().get(&7).unwrap();
-        assert!(chains.len() <= MAX_CHAINS, "chains must be bounded: {chains:?}");
-        drop(state);
-        drop(segments);
+        {
+            let segments = postings.segments.lock();
+            let state = segments.get(&0).expect("segment 0").state.lock();
+            let chains = state.dict.get(&bucket_of(7)).unwrap().get(&7).unwrap();
+            assert_eq!(chains.len(), 1, "checkpoint merges the chains: {chains:?}");
+        }
         let weights: Vec<u32> = collect(&postings, 7).into_iter().map(|(s, _)| s).collect();
-        assert_eq!(weights.len(), MAX_CHAINS as usize + 4);
-        assert_eq!(weights, (0..(MAX_CHAINS as u32 + 4)).collect::<Vec<_>>());
+        assert_eq!(weights.len(), FLUSHES as usize);
+        assert_eq!(weights, (0..FLUSHES).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn live_predicate_excludes_tombstoned_slots_from_document_frequency() {
+        let dir = tempfile::tempdir().unwrap();
+        let postings = open(dir.path(), None);
+        for slot in 0..5u32 {
+            postings.index(slot, &[7], &[1.0]).unwrap();
+        }
+        // Three of the five slots are tombstoned.
+        postings.flush_checkpoint(1, |slot| slot < 2).unwrap();
+        assert_eq!(postings.document_frequency(7), 2);
+        // A term whose postings are all dead reports zero, not a phantom df.
+        postings.index(9, &[11], &[1.0]).unwrap();
+        postings.flush_checkpoint(2, |slot| slot != 9).unwrap();
+        assert_eq!(postings.document_frequency(11), 0);
     }
 
     #[test]

@@ -73,7 +73,7 @@ let query = SearchQuery::new(vec![0.1; 384], 10)
 
 集合声明的是“空间名 -> 空间参数”的映射：每个空间独立选择 dense、sparse 或 multi，以及自己的维度和距离。单向量集合只是只含默认空名空间的特例；`CollectionConfig::new` / `with_sparse` / `with_multi` 是它的便捷构造器。点用同一个 `vectors` map 承载所有空间，查询可指定一个或多个目标；多目标检索按 RRF 融合。`VectorPoint::vector()` / `SearchQuery::primary_vector()` 是 dense 单空间路径的只读快捷方式。
 
-稀疏空间不设词表上界，索引允许乱序唯一输入并在写入与查询侧归一；检索直接按 posting 权重累加打分，支持过滤下推与 TopK 截断。多向量以 `flat + dim` 扁平存储，比较器为 MaxSim；Multi 种类集合与具名集合的 Multi 空间都使用逐空间偏移 arena（`vectors.bin` + `offsets.bin`），更新时原地复用已预留容量（具名点为每空间保留稳定的 arena 槽号，即使 sparse posting 迫使点槽位迁移也不影响容量复用）。每个具名空间各自携带 `index` / `quantization` 配置（经 `with_index` / `with_quantization`）：配置了 HNSW 的 dense 空间拥有自己的图，而 Flat、sparse 与 multi 空间仍走精确扫描，不受支持的组合在配置期即被拒绝。空间按列独立存储，因此对已存在点的部分 upsert 只覆盖声明的空间、保留其余空间；新点则必须声明全部空间。具名检索回传时返回完整向量映射，也可经 `update_named_vectors`（含 C ABI）按空间增量 patch，种类与具名压实为手动 `compact_collection`。
+稀疏空间不设词表上界，索引允许乱序唯一输入并在写入与查询侧归一；检索直接按 posting 权重累加打分，支持过滤下推与 TopK 截断。多向量以 `flat + dim` 扁平存储，比较器为 MaxSim；Multi 种类集合与具名集合的 Multi 空间都使用逐空间偏移 arena（`vectors.bin` + `offsets.bin`），更新时原地复用已预留容量（具名点为每空间保留稳定的 arena 槽号，即使 sparse posting 迫使点槽位迁移也不影响容量复用）。每个具名空间各自携带 `index` / `quantization` 配置（经 `with_index` / `with_quantization`）：配置了 HNSW 的 dense 空间拥有自己的图，并在配置了量化时拥有自己的标量 int8 / 二值码文件（`spaces/<space>/quant/`），用于加速图遍历，而返回分数始终由权威向量重算；Flat、sparse 与 multi 空间仍走精确扫描，不受支持的组合（含具名空间的产品量化）在配置期即被拒绝。空间按列独立存储，因此对已存在点的部分 upsert 只覆盖声明的空间、保留其余空间；新点则必须声明全部空间。具名检索回传时返回完整向量映射，也可经 `update_named_vectors`（含 C ABI）按空间增量 patch。种类与具名集合在后台**自动压实**：墓碑槽位占比达到 20% 且死槽不少于 1000 时由维护线程触发（`needs_compaction`）；`compact_collection` 仍可立即强制执行一次，或在该阈值以下主动回收。
 
 ### 存储布局
 

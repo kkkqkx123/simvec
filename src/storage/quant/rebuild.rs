@@ -309,3 +309,92 @@ impl QuantStore {
         Ok(())
     }
 }
+
+impl QuantStore {
+    /// Rebuild codes from an authoritative [`VectorAccess`] source.
+    ///
+    /// The dense path reads rows out of a `vectors.bin` segment set; a named
+    /// space's authoritative vectors live in per-space blob columns and are
+    /// only reachable through `VectorAccess`. Scalar calibration and the
+    /// encode pass are otherwise identical to [`QuantStore::rebuild`].
+    ///
+    /// Product quantization is rejected: it needs a trained codebook plus the
+    /// build scheduling the named path does not have, so a named space keeps
+    /// traversing exact vectors instead of silently serving untrained codes.
+    pub fn rebuild_from_access(
+        &self,
+        slots: &[u32],
+        access: &dyn crate::index::VectorAccess,
+        dim: usize,
+        stopped: &AtomicBool,
+    ) -> Result<()> {
+        match &self.config.quant_type {
+            QuantizationType::Scalar { quantile, .. } => {
+                let quantile = quantile.unwrap_or(0.99);
+                let sample_slots = stride_sample(slots, SCALAR_SAMPLE_VALUES / dim.max(1));
+                let mut values: Vec<f32> = Vec::with_capacity(sample_slots.len() * dim);
+                for slot in &sample_slots {
+                    if let Some(vector) = access.get(u64::from(*slot)) {
+                        values.extend_from_slice(&vector);
+                    }
+                }
+                let (min, max) = if values.is_empty() {
+                    (0.0, 1.0)
+                } else if (quantile - 1.0).abs() < 1e-6 || quantile >= 1.0 {
+                    (
+                        values.iter().copied().fold(f32::INFINITY, f32::min),
+                        values.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+                    )
+                } else {
+                    let low_idx = ((1.0 - quantile) / 2.0 * values.len() as f32) as usize;
+                    let high_idx = (((1.0 + quantile) / 2.0 * values.len() as f32) as usize)
+                        .min(values.len() - 1);
+                    values.select_nth_unstable_by(low_idx, |a, b| a.total_cmp(b));
+                    let min = values[low_idx];
+                    values.select_nth_unstable_by(high_idx, |a, b| a.total_cmp(b));
+                    (min, values[high_idx])
+                };
+                let range = max - min;
+                let scale = if range.abs() < 1e-9 { 1.0 } else { range / 255.0 };
+                {
+                    let mut meta = self.meta.write();
+                    meta.scalar_min = Some(min);
+                    meta.scalar_max = Some(max);
+                    meta.scalar_scale = Some(scale);
+                    meta.ready = true;
+                    save_meta(&self.meta_path, &meta)?;
+                }
+                for slot in slots {
+                    if stopped.load(Ordering::Relaxed) {
+                        return Err(stopped_err());
+                    }
+                    if let Some(vector) = access.get(u64::from(*slot)) {
+                        self.write_slot(u64::from(*slot), &vector)?;
+                    }
+                }
+                self.file.lock().sync_all()?;
+                Ok(())
+            }
+            QuantizationType::Binary { .. } => {
+                {
+                    let mut meta = self.meta.write();
+                    meta.ready = true;
+                    save_meta(&self.meta_path, &meta)?;
+                }
+                for slot in slots {
+                    if stopped.load(Ordering::Relaxed) {
+                        return Err(stopped_err());
+                    }
+                    if let Some(vector) = access.get(u64::from(*slot)) {
+                        self.write_slot(u64::from(*slot), &vector)?;
+                    }
+                }
+                self.file.lock().sync_all()?;
+                Ok(())
+            }
+            QuantizationType::Product { .. } => Err(VectorSearchError::InvalidConfig(
+                "product quantization is not supported for named vector spaces".to_string(),
+            )),
+        }
+    }
+}

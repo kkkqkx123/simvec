@@ -203,16 +203,16 @@ design/05 倾向 D15=完整 ArcSwap 快照、design/04 倾向 04-b scalar 量化
 | C · D11 ef 解冻 | per-query 优先 | ☑ 已完成并验证 | `query.rs:reject_exact_query_controls` 允许 `SearchMode::KNN`（取 `ef_search`），仍拒绝 TopK/Range/nprobe/quantization；`per_query_ef_is_honored` 通过 |
 | D · O-1 可观测性 | 不碰 C ABI | ☑ 已完成并验证 | `types/info.rs` 增 `SpaceStatus`+`by_space`（serde default，`MaintenanceStatus` 去 Eq 因 f64）；`named_store.rs`/`kind_store.rs` 增 `space_status()`；`engine/maintenance.rs` 不再硬编码；`tests/maintenance_status_test.rs`（4 测试）；CLI 4 测试 + c_api 构建通过 |
 | E · 04-a query norm | 不做量化（D13） | ☑ 已完成并验证 | `score.rs` 增 `MultiQueryScorer` + `max_sim_with_norms`（Cosine query 子向量范数每查询算一次，其余 metric 原路径）；named/kind read.rs 循环外构造 scorer、Multi 分支复用；2 个 1e-4 一致性单测；463 单测全绿 |
-| F · P-1（安全子集） | 指纹跳过静止重建 | ☑ 已完成并验证 | `space_ann.rs` 增 `rows_fingerprint` + `built_fingerprint`，`rebuild` 对相同行集 no-op；`rebuild_fingerprint_skips_identical_rows` 单测；464 单测全绿 |
+| F · P-1（安全子集） | 指纹跳过静止重建 → **本轮升级为槽位集哈希** | ☑ 已完成并验证 | `space_ann.rs` 用顺序无关的 `slots_hash`（`slot_hash` + `wrapping_add`，插入/删除 O(1) 前进）+ `rows.bin` sidecar 取代 `rows_fingerprint`/`built_fingerprint`；`checkpoint_after_incremental_writes_persists_without_rebuilding`、`slot_set_hash_is_order_independent_and_member_sensitive` 单测；有写入的 checkpoint 不再重建整图 |
 | F · D8 删双份向量 | 后续方案兑现 | ☑ 已完成并验证 | 见 `docs/plan/ann-authoritative-vectors-design.md`：引入 `VectorAccess: Sync`，`SpaceAnn` 去 `vectors`/`ann/vectors.bin`；`rebuild_probe_and_reopen_without_vectors_file` 断言无双份向量 |
-| F · D9 增量 insert/heal | 后续方案兑现 | ☑ 已完成并验证 | `write.rs::commit_records_locked` 接线 `sync_ann_incremental`；`insert_point`/`delete_point` 增量维护；`named_dense_space_incremental_ann_without_checkpoint` 端到端验证。注意 A9 收敛：checkpoint 仍全量重建（详见新方案 §7） |
+| F · D9 增量 insert/heal | 后续方案兑现 | ☑ 已完成并验证 | `write.rs::commit_records_locked` 接线 `sync_ann_incremental`；`insert_point`/`delete_point` 增量维护；`named_dense_space_incremental_ann_without_checkpoint` 端到端验证。原 A9 收敛（checkpoint 仍全量重建）已由本轮槽位集哈希撤销，详见 `ann-authoritative-vectors-design.md` A9/A10 |
 | G · P-5 后台压实 | D15 保守收敛 | ☑ 已完成并验证 | `named/kind read.rs` 增 `needs_compaction()`（槽比例≥0.2 且垃圾≥1000）；worker Compact 三态分派；`maintenance_sweep` 对 named/kind 调度；`schedule_compaction` + `after_named_kind_mutation`（data.rs 五个写入口）；`tests/background_compaction_test.rs`（3 测试）；fault injection 矩阵不回退 |
 
 > **最终验证（全部切片完成后）**：
-> - `cargo test --offline -p simvec` 全绿：464 lib 单测 + 全部集成目标（含 fault injection、三个新测试文件），0 failed。
+> - `cargo test --offline -p simvec` 全绿：464 lib 单测 + 全部集成目标（含 fault injection、三个新测试文件），0 failed。（本轮 A–E 完成后为 **479 lib + 118 集成**，0 failed。）
 > - `cargo build --offline --features c_api` 通过；`sh scripts/build-cli.sh` + `cargo test --offline --manifest-path cli/Cargo.toml --target-dir target` 全绿（5+2+4 测试）。
 > D11 落地事实修正：`reject_exact_query_controls` 原拒绝**所有** `search_mode`（含 KNN），并非方案最初的推测"未拒绝 hnsw_ef"；实际修复为放行 KNN 模式。
-> AGENTS.md 已按 §37-39 更新第 34、35 行（named/kind 加入后台压实 + by_space 状态 + 指纹跳过；named dense ANN 只存拓扑、从权威列读取、写路径增量维护），替换陈旧陈述而非追加历史。
+> AGENTS.md 已按 §37-39 更新第 34、35 行（named/kind 加入后台压实 + by_space 状态 + checkpoint 增量持久化；named dense ANN 只存拓扑、从权威列读取、写路径增量维护），替换陈旧陈述而非追加历史。
 >
 > **追加轮（D8/D9，见 `ann-authoritative-vectors-design.md`）最终验证**：
 > - lib 单测 466 passed（新增 `named_dense_space_incremental_ann_without_checkpoint`），0 failed。

@@ -1,6 +1,8 @@
 # 绑定功能矩阵：C API / Python / JavaScript / Go / Java / R / WASM
 
-统计口径：C 侧以 `include/simvec.h` 与 `src/c_api` 对照为准，两者一致，共 56 个导出函数。
+统计口径：C 侧以 `include/simvec.h` 与 `src/c_api` 对照为准，两者一致，共 58 个导出函数
+（`grep -oE "simvec_[a-z_]+" include/simvec.h | sort -u` 得到 60 个标识符，其中 `simvec_engine_t`
+与 `simvec_error_code_t` 是类型名，不计入函数数）。
 Python 侧看 `bindings/python/simvec/engine.py` 的 `Engine` 方法与 `_native.py` 的签名声明。
 JavaScript 侧看 `bindings/js/src/engine.js` 的 `Engine` 方法与 `native.js` 的签名声明。
 Go 侧看 `bindings/go/engine.go` 的 `Engine` 方法。
@@ -47,6 +49,7 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 | 单点写入 | `simvec_upsert` | `upsert`，支持任意浮点序列与 numpy 连续数组 | `upsert`，`Float32Array` 零拷贝，其余序列拷贝转换 | `Upsert`，`[]float32` 主形态另有 `Float32s` 辅助转换 | `upsert`，`float[]` 主形态另有 `double[]` 重载拷贝转换 | `simvec_upsert`，数值向量拷贝为连续单精度数组 |
 | 批量写入 | `simvec_upsert_batch` | `upsert_batch` | `upsertBatch` | `UpsertBatch` | `upsertBatch` | `simvec_upsert_batch` |
 | 按标识删除 | `simvec_delete` | `delete` | `delete` | `Delete` | `delete` | `simvec_delete` |
+| 命名向量部分更新 | `simvec_update_named_vectors` | `update_named_vectors`，只覆盖声明的空间 | `updateNamedVectors`，只覆盖声明的空间 | `UpdateNamedVectors`，`map[string][]float32` | 缺 | 缺 |
 | 批量删除 | `simvec_delete_batch` | `delete_batch` | `deleteBatch` | `DeleteBatch` | `deleteBatch` | `simvec_delete_batch` |
 | 按过滤器删除 | `simvec_delete_by_filter` | `delete_by_filter`，返回删除计数 | `deleteByFilter`，返回删除计数 | `DeleteByFilter`，返回删除计数 | `deleteByFilter`，返回删除计数 | `simvec_delete_by_filter`，返回删除计数 |
 | 整体替换载荷 | `simvec_set_payload` | `set_payload` | `setPayload` | `SetPayload` | `setPayload` | `simvec_set_payload` |
@@ -59,6 +62,11 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 
 该分组五端完全对齐，无缺口。向量缓冲仅在调用期间持有，
 不再随引擎实例长期累积。
+
+命名向量相关能力（`with_vectors` 的多空间写入、`update_named_vectors` 的部分更新）
+目前只覆盖 C API 与 Python / JS / Go 三端；Java 与 R 绑定尚未封装任何命名向量接口
+（其 `upsert` 仍走单空间签名），这是绑定层的整体缺口，不单是本节某一行的遗漏，
+补全需要同步 JNI 桥接与 R `.Call` 声明。
 
 ## 事务
 
@@ -293,7 +301,7 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 
 ## Go 绑定对照
 
-Go 绑定（`bindings/go`，cgo 薄封装）与 C API 全量对齐，52 个导出函数逐一映射，
+Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 58 个导出函数，逐一映射，
 方法命名按 Go 首字母大写驼峰改写，语义与 Python 和 JavaScript 两绑定一致：
 存在性查询返回布尔值，删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
 过滤删除与压缩返回计数，查询与读取返回解析后的通用结构，默认配置未设置时返回空。
@@ -313,7 +321,8 @@ Go 绑定（`bindings/go`，cgo 薄封装）与 C API 全量对齐，52 个导�
 
 ## Java 绑定对照
 
-Java 绑定（`bindings/java`，JNI 薄封装）与 C API 全量对齐，52 个导出函数逐一映射，
+Java 绑定（`bindings/java`，JNI 薄封装）覆盖 58 个导出函数中的 57 个，唯一缺口是
+`simvec_update_named_vectors`（JNI 层尚未提供 `nUpdateNamedVectors`），
 方法命名按 Java 首字母小写驼峰改写，语义与 Python、JavaScript、Go 绑定一致：
 存在性查询返回布尔值，删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
 过滤删除与压缩返回计数，查询与读取返回解析后的通用结构，默认配置未设置时返回空。
@@ -336,8 +345,8 @@ Java 绑定（`bindings/java`，JNI 薄封装）与 C API 全量对齐，52 个�
 
 ## R 绑定对照
 
-R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）与 C API 全量对齐，
-50 个导出函数逐一映射，函数命名按 R 小写下划线风格改写为 `simvec_*`，
+R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖 58 个导出函数中的 57 个，
+缺口同为 `simvec_update_named_vectors`，其余函数命名按 R 小写下划线风格改写为 `simvec_*`，
 语义与 Python、JavaScript、Go、Java 绑定一致：存在性查询返回逻辑值，
 删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
 过滤删除与压缩返回计数，查询与读取返回解析后的列表结构，

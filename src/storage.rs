@@ -58,6 +58,7 @@ pub(crate) mod segmented_blobs;
 pub(crate) mod snapshot;
 pub(crate) mod spaces_meta;
 pub(crate) mod space_ann;
+pub(crate) mod space_quant;
 mod tombstones;
 pub(crate) mod vectors;
 mod wal;

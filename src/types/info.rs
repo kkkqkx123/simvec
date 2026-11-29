@@ -131,9 +131,36 @@ pub struct SpaceStatus {
     /// Whether a trained ANN graph is published for this space.
     #[serde(default)]
     pub ann_trained: bool,
+    /// Whether the published graph no longer covers the space's current rows
+    /// (or a space with points has no graph yet), i.e. the next checkpoint
+    /// will rebuild it. `false` with `ann_trained == true` means the graph
+    /// matches the authoritative rows.
+    #[serde(default)]
+    pub ann_needs_rebuild: bool,
+    /// Whether the graph changed after its last durable write. A graph that is
+    /// dirty but not `needs_rebuild` only needs to be re-persisted, not
+    /// rebuilt — this is the incremental-maintenance signal.
+    #[serde(default)]
+    pub ann_dirty: bool,
+    /// Quantization state of this space: `"off"` (not configured),
+    /// `"ready"` (codes built and usable), `"partial"` (configured but the
+    /// code file is missing/stale, so the ANN traverses exact vectors).
+    #[serde(default = "default_quantization_state")]
+    pub quantization: String,
     /// Ratio of dead slots `(len - live) / len`, `0.0` for an empty store.
     #[serde(default)]
     pub garbage_ratio: f64,
+    /// Bytes abandoned inside this space's own storage. Only Multi spaces
+    /// report a non-zero value: their arena overwrites in place and abandons a
+    /// region when a point's sub-vector count outgrows its reserved capacity.
+    /// Dense/sparse columns append one blob per point version and reclaim the
+    /// old one only at compaction, so their byte garbage equals the slot
+    /// garbage already reported by `garbage_ratio`.
+    #[serde(default)]
+    pub blob_garbage_bytes: u64,
+    /// `blob_garbage_bytes` as a fraction of the space's mapped bytes.
+    #[serde(default)]
+    pub blob_garbage_ratio: f64,
     /// Number of live points visible to this space.
     #[serde(default)]
     pub live_count: u64,
@@ -141,6 +168,10 @@ pub struct SpaceStatus {
 
 fn default_postings_source() -> String {
     "none".to_string()
+}
+
+fn default_quantization_state() -> String {
+    "off".to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

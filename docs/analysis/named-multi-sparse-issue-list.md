@@ -2,9 +2,9 @@
 
 本文是 `docs/analysis/named-multi-sparse-comparison.md` 的执行输入。每条问题带证据、影响和可验收标准；分阶段落地顺序见 `docs/plan/named-multi-sparse-remediation.md`。
 
-> **实施进展（本文保留基线证据与行号，不回填）：** 逐项落地状态以代码为唯一事实源，不在本文写死完成/未完成断言（尤其旧版本曾误记 F-3 已做最小修复，实际长期未兑现，现已按 `remaining-work-plan.md` 切片 A 真正实现）。查询入口：`docs/plan/named-multi-sparse-status-audit.md`、`docs/plan/design/README.md`、`docs/plan/remaining-work-plan.md`。本文问题清单本身仍是基线证据与验收标准，供上述方案引用。
+> **实施进展（本文保留基线证据与行号，不回填；当前状态见 §"落地状态总表"）：** 逐项落地状态以代码为唯一事实源。本版于 `be27483`（2026-11-29）逐条复核并跑通全量测试，随后在同一基线上完成 A–E 五个切片（文档收尾、可观测性、稀疏残余、per-space 量化、checkpoint 增量持久化），结果集中在下方"落地状态总表"；每条问题的验收标准保持原样，作为残余工作的判定依据（历史教训：旧版本曾误记 F-3 已做最小修复，实际长期未兑现，现已真正实现）。查询入口：`docs/plan/named-multi-sparse-task-list.md`、`docs/plan/named-multi-sparse-status-audit.md`、`docs/plan/design/README.md`、`docs/plan/remaining-work-plan.md`、`docs/plan/named-multi-sparse-remediation.md`。
 
-基线：simvec `57fc0cf` / Qdrant `23065a0`（v1.20.2）。证据 `src/…:行号` 为 simvec，`lib/…:行号` 为 Qdrant。
+基线：simvec `57fc0cf`（问题取证基线）/ 复核基线 `be27483`（当前 HEAD）/ Qdrant `23065a0`（v1.20.2）。证据 `src/…:行号` 为 simvec，`lib/…:行号` 为 Qdrant；补录的残余条目行号以 `be27483` 为准。
 
 ## 严重级别
 
@@ -15,6 +15,37 @@
 | C | 能力差距：对照 Qdrant 缺失的一等公民能力，影响适用面 |
 | O | 运维/可观测性问题 |
 | D | 文档漂移 |
+
+## 落地状态总表（复核基线 `be27483`，2026-11-29 本轮 A–E 后已回填）
+
+状态图例：☑ 已兑现（按本文原验收标准） / ◐ 部分兑现（有明确残余） / ☐ 未做 / ⛔ 决策不做（有 ADR）。复核方式：逐条读代码 + `cargo test --offline --ignore-rust-version -p simvec`（**479 lib + 118 集成，0 failed**；`--features c_api` 通过且 `include/simvec.h` 无 diff）。本轮改动明细见 `docs/plan/named-multi-sparse-task-list.md`。
+
+| ID | 状态 | 证据（`be27483`） | 残余验收缺口 |
+| --- | --- | --- | --- |
+| F-1 | ☑ | `src/types/query.rs:113-126`（`contribution = weight * result.score`）；回归 `src/named_store_tests.rs:880` | — |
+| F-2 | ☑ | `src/named_store/read.rs:531-549`（每路 `offset=None`，融合后 skip 一次）；回归 `src/named_store_tests.rs:903` | — |
+| F-3 | ☑ | `src/named_store/read.rs:307-370`（ef/k 抬升 ≤3 轮 → exact 回退 → `SearchRetry::EfDoubling`）；`tests/named_filtered_ann_test.rs`（3 测试） | 采用方案 A（上层扩宽），图内过滤仍未做 → D10 |
+| P-1 | ☑ | 双份向量已删（`src/storage/space_ann.rs`，无 `ann/vectors.bin`）；写路径增量 `src/named_store/write.rs`；checkpoint 只做增量持久化——槽位集哈希（`slots_hash`，插入/删除 O(1) 前进）+ `rows.bin` sidecar（`save_topology`，先图后 sidecar）+ WAL 回放 `mark_needs_rebuild`，拓扑与 `Arc` 指针在 checkpoint 后不变 | —（压缩编解码语义残留见 R-G） |
+| P-2 | ☑ | 列式 `src/named_store.rs:52-60,316`；单次列借用 `src/named_store/read.rs:373-380`；posting 命中路径不再解码 blob | —（`named_entry` 已降级为 `dead_code`） |
+| P-3 | ☑ | 规划器改为 Σdf + 过滤基数上界（`src/kind_store/score.rs`）；Dot + 非负权重下**多 term** k 路归并 + 全局上界剪枝（`sparse_candidate_scores_pruned`）；回归 `pruned_multiterm_dot_matches_exact` / `pruned_multiterm_respects_filter` / `pruned_disables_itself_for_negative_weights` | `Postings::cursor` 仍物化并按 slot 排序（热词 O(df) 分配），未排期；Cosine / 负权重仍回退全量累加 |
+| P-4 | ☑ | v2 格式 + CRC/manifest 绑定 lsn；delta-bitpack；f32/f16 权重；写路径彻底 append-only（删 `MAX_CHAINS`），整桶重写移到 `flush_checkpoint` 的 `merge_chains`；df 剔除墓碑（`refresh_doc_freq_with` / `refresh_doc_freq_live`）；回归 `repeated_flushes_collapse_into_one_record_per_term` / `live_predicate_excludes_tombstoned_slots_from_document_frequency` | 字典仍全量常驻（`on_disk`/lazy 未做，未排期）；per-posting 量化参数未做 |
+| P-5 | ☑ | `needs_compaction`（`src/named_store/read.rs:70-77`）；worker 三态分派 + sweep（`src/engine/maintenance.rs:254-271,410-417`）；`tests/background_compaction_test.rs`（3 测试） | 读不中断（D15）、字节级垃圾比（D16）另立 O-2 |
+| P-6 | ◐ | 列式后只重写目标空间列（`src/named_store/lifecycle.rs:1120-1140`） | patch 仍分配新槽（`:1119`）并**重倒排全部稀疏空间**（`:1141-1150`，slot 寻址所限）；`named_patch_*` 语义测试按新布局保留 |
+| P-7 | ☑ | `src/engine/data.rs:326-358` 三态分派；`tests/named_kind_field_index_test.rs`（5 测试） | 基数只做精确上界（D3 决策不做近似 + `explain`） |
+| C-1 | ☑ | 每空间 `index`/`quantization`/`dtype`（`src/types/config/vectors.rs`）；`spaces.json` v2 + checksum；**per-space 量化已生效**：`src/storage/space_quant.rs`（`spaces/<space>/quant/{quant.bin,quant_meta.bin}`）+ `QuantStore::rebuild_from_access` + 量化遍历 + 候选精确 rescore；`tests/named_quantized_ann_test.rs`（4 测试） | per-query 覆盖仍按设计拒绝；Product 对 named 明确 `InvalidConfig`；D13 的 Multi 量化仍 ⛔ |
+| C-2 | ☑ | 部分空间 upsert 合并语义（`src/named_store/write.rs:268-275`、`lifecycle.rs:1022-1075`：未声明空间 blob 原样保留，sparse posting 重绑新槽）；C ABI 已暴露 `simvec_update_named_vectors` | 未声明空间虽不重写向量，但 slot 迁移仍要重绑其 posting（与 P-6 同源） |
+| C-3 | ◐ | `MultiArena`（`src/storage/multi_arena.rs`）+ `arena_slots` 解耦（`src/named_store.rs:58-61`）；Cosine query norm 单例（`src/kind_store/score.rs:436-463`） | 点级 ANN ⛔（D12）；Multi 量化 ⛔（D13）；Multi 仍全表 MaxSim，无 offsets 定位/预取 |
+| C-4 | ☑ | `spaces.json` v2 `space_order` 持久化并纳入 checksum（`src/storage/spaces_meta.rs:42-68`） | — |
+| C-5 | ☑ | `SparseModifier::{None,Idf}` + `datatype`（`src/types/config/vectors.rs`）；`apply_idf_weights`（`src/kind_store/score.rs`）；df 已剔除墓碑——checkpoint 用 live 谓词刷新，空 live 集直接归零，IDF 不再因墓碑虚高 | — |
+| C-6 | ☑ | 每路预算 `max(4*limit, limit+offset)`（`src/named_store/read.rs:531-537`） | — |
+| O-1 | ☑ | `SpaceStatus` + `by_space`；新增 `ann_trained`/`ann_needs_rebuild`/`ann_dirty`/`quantization`/`garbage_ratio`/`blob_garbage_bytes`/`blob_garbage_ratio`/`live_count`（全部 `serde(default)` 保持向前兼容）；`MultiArena::garbage_bytes` 在 `put` 增长时累加、重开时按 offsets 重算；`tests/maintenance_status_test.rs`（7 测试） | per-space ACK 水位按 D17 不做 |
+| D-1 | ☑ | `README.md:76`、`README_zh.md:76` 改为每空间 `index`/`quantization` + exact 边界 | — |
+| D-2 | ☑ | `docs/issue/storage-comparison-with-qdrant.md:7` 改为指向本文/`comparison`/`design`/`remaining-work-plan`，无裸链接 | — |
+| D-3 | ☑ | `AGENTS.md` 已按新布局/新 ANN 语义替换旧描述，本轮补上 per-space 量化落地描述（`spaces/<space>/quant/`、只用于图遍历、缺文件降级精确遍历、Product 不支持）；README 压实描述（D-4）与 binding-matrix（D-5）已同步 | — |
+| C-7（新增） | ☐ | named/kind 仍拒绝 `SearchMode::Range`（`src/types/query.rs`），仅放行 KNN | Qdrant 支持 radius/range 搜索；排期见 R-F |
+| O-2（新增） | ☑ | `ann_needs_rebuild`/`ann_dirty` 区分“图脏”与“待重建”；`blob_garbage_bytes`/`blob_garbage_ratio` 给出字节级膨胀（dense/sparse 一版本一 blob，字节比 ≡ 槽比；Multi 原地改写另有独立信号）；`tests/maintenance_status_test.rs::multi_space_reports_byte_level_garbage` | — |
+| D-4（新增） | ☑ | `README.md` / `README_zh.md` 改为“named/kind 墓碑槽比 ≥20% 且 ≥1000 时后台自动压实，`compact_collection` 仍可手动触发”，与 `src/engine/maintenance.rs` 一致 | — |
+| D-5（新增） | ☑ | `docs/binding-matrix.md` 计数改为 58（60 标识符 − 2 类型名），补“命名向量部分更新”行；按符号 diff 如实登记 Go 58/58、Java 57/58、R 57/58，共同缺 `simvec_update_named_vectors`（JNI 桥与 R `.Call` 均未建，属绑定层缺口而非缺一行） | — |
 
 ## F：功能性问题
 
@@ -180,6 +211,32 @@
 - **证据**：`AGENTS.md:37-39` 维护规则。
 - **现象**：C-1/C-3/O-1 会改变空间配置、索引分层与维护边界。
 - **验收**：对应阶段提交中同时替换 `AGENTS.md` 的陈旧描述，而不是追加变更历史；改 C ABI 时按 `AGENTS.md:22` 重新生成并提交 `include/simvec.h`，同步 `docs/binding-matrix.md` 与相关绑定。
+
+### D-4（新增）README 压实描述与后台压实实现相反
+
+- **级别**：D
+- **证据**：`README.md:76`、`README_zh.md:76` 仍写 “kind/named compaction stays a manual `compact_collection` operation”；实现已把它们纳入后台 worker（`src/engine/maintenance.rs:254-271,410-417`），`AGENTS.md:34` 已如实描述。
+- **现象**：读者会以为 named/kind 仍需人工压实，与 P-5 的交付相反。
+- **验收**：两处 README 改为“named/kind 按墓碑槽比例（≥20% 且 ≥1000）自动压实，`compact_collection` 仍可手动触发”；不追加历史说明。
+
+### D-5（新增）绑定矩阵未覆盖 `simvec_update_named_vectors` 且函数计数过期
+
+- **级别**：D
+- **证据**：`docs/binding-matrix.md:3` 统计口径“共 56 个导出函数”，`include/simvec.h` 当前导出 58 个；`simvec_update_named_vectors`（`include/simvec.h:704`）已被 Python/JS/Go/Java/R 封装（如 `bindings/python/simvec/engine.py`、`bindings/go/engine.go`），矩阵中无对应行。
+- **现象**：C-2 的部分 upsert/patch 能力在矩阵上不可见，绑定的能力边界被低估。
+- **验收**：矩阵补“命名向量部分更新”行（五端 + C ABI），并把函数计数更新为 58；R 侧自有辅助函数（`simvec_closed` 等）注明“非 C ABI 导出”。
+
+## 残余验收补充（本轮 A–E 后仍有效的未满足项）
+
+原验收标准不变；以下是**仍未满足部分**的精确判定口径，供残余任务引用（排期见 `docs/plan/named-multi-sparse-remediation.md` 的 R-F/R-G/R-H 与“不排期”清单）。P-1 / C-1 / C-5 / O-1 / O-2 / D-3 / D-4 / D-5 的残余条款已在本轮闭合，不再列出。
+
+| ID | 未满足的验收条款 | 判定口径 |
+| --- | --- | --- |
+| P-3 | “倒排按 query 权重降序处理并维护 top-k 上界” | 多 term 全局上界已做（Dot + 非负权重）；未做的是 `cursor()` 改为流式游标——当前仍物化并按 slot 排序，热词 `O(df)` 分配；Cosine 需先做尺度换算才能复用同一上界 |
+| P-4 | “提供 `on_disk` 选项” | 字典需支持按需 mmap/lazy 载入；当前打开即全量 `HashMap`（`src/storage/postings.rs`）。per-posting 量化参数同样未做 |
+| P-6 | “patch 只重写目标空间的向量记录，并为该空间单独更新 posting” | 列式写入已满足；未满足的是“其他空间字节不变**且不重倒排**”——patch 仍新槽并重倒排全部稀疏空间（`src/named_store/lifecycle.rs`），需为稀疏空间引入按 id 寻址或 slot 稳定化 |
+| C-3 | “先完成 offsets 与原地更新，再评估 point-level HNSW + 量化” | offsets/原地更新已满足；点级 ANN 按 D12 不做，量化按 D13 后置，需补 benchmark 门槛证据再重启 |
+| C-7 | named/kind 的 `SearchMode::Range` | 需放开 `src/types/query.rs` 的拒绝并在候选循环按 radius 过滤，见 R-F |
 
 ## 实施约束（所有任务必须遵守）
 

@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
 use crate::error::{Result, VectorSearchError};
-use crate::storage::postings::Postings;
+use crate::storage::postings::{PostingCursor, Postings};
 use crate::types::{DistanceMetric, SparseModifier, VectorData, VectorView};
 
 /// Multiply each query weight by its inverse document frequency.
@@ -162,15 +162,23 @@ impl Ord for ScoreKey {
 
 /// Top-K posting accumulation with an early-out bound.
 ///
-/// The bound is deliberately narrow to stay exact: it applies only when the
-/// query has a single term, uses the Dot metric (no per-slot norm division),
-/// and has a non-negative query weight. In that case the remaining maximum
-/// contribution of the cursor is `q_w * max_next_weight()`, a sound upper bound
-/// on any unvisited posting's partial score; once we hold `top_k` candidates
-/// whose worst score already exceeds that bound, no future posting can enter
-/// the result and traversal stops. Negative weights, multi-term queries and
-/// Cosine fall back to [`sparse_candidate_scores`] unchanged, because their
-/// contributions are not bounded by a single cursor weight.
+/// The bound stays exact by covering every query shape explicitly:
+///
+/// - **Dot, all query weights non-negative**: a candidate's score is
+///   `Σ_term q_w · w_term`, and each term's contribution for a slot that has
+///   not been finalized yet is bounded by `q_w · cursor.max_next_weight()`.
+///   Summing that bound over all terms gives a sound upper bound on any
+///   unvisited slot, so once the retained `top_k` worst score exceeds it,
+///   traversal stops.
+/// - **Negative weights**: the bound is not monotone (a negative weight makes
+///   the largest stored weight the *worst* contribution), so pruning is
+///   disabled, matching Qdrant.
+/// - **Cosine**: the score divides by the stored norm, so a single weight
+///   bound no longer bounds the score. Disabled.
+///
+/// Slots are finalized in ascending order: a slot is scored once every cursor
+/// that contains it has contributed, which is exactly when the merge leaves it
+/// behind. Rejected slots (filter) still advance their cursors.
 pub(crate) fn sparse_candidate_scores_pruned(
     postings: &Postings,
     norms: &HashMap<u32, f32>,
@@ -181,22 +189,61 @@ pub(crate) fn sparse_candidate_scores_pruned(
     mut accept: Option<&mut dyn FnMut(u32) -> Result<bool>>,
 ) -> Result<Vec<(u32, f32)>> {
     let prunable = metric == DistanceMetric::Dot
-        && indices.len() == 1
-        && values.first().is_some_and(|w| *w >= 0.0)
-        && top_k > 0;
+        && top_k > 0
+        && !indices.is_empty()
+        && indices.len() == values.len()
+        && values.iter().all(|w| *w >= 0.0);
     if !prunable {
         return sparse_candidate_scores(postings, norms, indices, values, metric, accept);
     }
 
-    let q_w = values[0];
-    let mut cursor = postings.cursor(indices[0]);
+    // One cursor per term; each yields postings in ascending slot order and
+    // knows the largest weight it still has to hand out.
+    let mut cursors: Vec<PostingCursor> = indices.iter().map(|term| postings.cursor(*term)).collect();
     // Min-heap of the retained top-K partial scores (higher-is-better).
     let mut heap: BinaryHeap<std::cmp::Reverse<ScoreKey>> = BinaryHeap::new();
     let mut scores: HashMap<u32, f32> = HashMap::new();
+    let mut current: Vec<Option<(u32, f32)>> = cursors.iter_mut().map(|cursor| cursor.next()).collect();
     let mut failure: Option<VectorSearchError> = None;
-    while let Some((slot, stored_weight)) = cursor.next() {
+
+    loop {
+        let Some(min_slot) = current.iter().flatten().map(|(slot, _)| *slot).min() else {
+            break;
+        };
+        if heap.len() >= top_k {
+            // Sound upper bound for `min_slot` and everything after it: each
+            // cursor still holds its current posting plus the tail behind it,
+            // so the best possible remaining score is the weighted sum of
+            // those per-term maxima.
+            let bound: f32 = (0..cursors.len())
+                .map(|i| {
+                    let pending = current[i].map_or(0.0, |(_, weight)| weight);
+                    values[i] * cursors[i].max_next_weight().max(pending)
+                })
+                .sum();
+            let worst = heap
+                .peek()
+                .map(|std::cmp::Reverse(ScoreKey(value))| *value)
+                .unwrap_or(f32::NEG_INFINITY);
+            if worst >= bound {
+                break;
+            }
+        }
+        // Accumulate every cursor sitting on `min_slot`, then advance exactly
+        // those; the others are strictly beyond it, so this score is final.
+        let mut score = 0.0f32;
+        for i in 0..cursors.len() {
+            let Some((slot, stored_weight)) = current[i] else {
+                continue;
+            };
+            if slot != min_slot {
+                continue;
+            }
+            score += values[i] * stored_weight;
+            current[i] = cursors[i].next();
+        }
         if let Some(accept) = accept.as_mut() {
-            match accept(slot) {
+            match accept(min_slot) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(error) => {
@@ -205,25 +252,19 @@ pub(crate) fn sparse_candidate_scores_pruned(
                 }
             }
         }
-        let partial = q_w * stored_weight;
-        scores.insert(slot, partial);
-        if heap.len() < top_k {
-            heap.push(std::cmp::Reverse(ScoreKey(partial)));
-        } else if let Some(&std::cmp::Reverse(ScoreKey(worst))) = heap.peek() {
-            if partial > worst {
-                heap.pop();
-                heap.push(std::cmp::Reverse(ScoreKey(partial)));
-            }
+        // Zero-contribution candidates are not results: an all-zero query must
+        // not surface every point sharing a term with a score of zero. Same
+        // rule as the exact path, so both agree on this edge case.
+        if score == 0.0 {
+            continue;
         }
-        // Sound early-out: the worst retained score already exceeds the
-        // largest contribution any remaining posting can add.
-        if heap.len() == top_k {
-            let worst = heap
-                .peek()
-                .map(|std::cmp::Reverse(ScoreKey(v))| *v)
-                .unwrap_or(f32::NEG_INFINITY);
-            if worst >= q_w * cursor.max_next_weight() {
-                break;
+        scores.insert(min_slot, score);
+        if heap.len() < top_k {
+            heap.push(std::cmp::Reverse(ScoreKey(score)));
+        } else if let Some(&std::cmp::Reverse(ScoreKey(worst))) = heap.peek() {
+            if score > worst {
+                heap.pop();
+                heap.push(std::cmp::Reverse(ScoreKey(score)));
             }
         }
     }
@@ -571,8 +612,11 @@ mod tests {
         assert_eq!(sorted_top(exact, 10), sorted_top(pruned, 10));
     }
 
+    /// Negative query weights make the bound non-monotone, so the pruned
+    /// entry point must delegate to the exact accumulation and still return
+    /// every candidate.
     #[test]
-    fn pruned_falls_back_exact_for_negative_or_multiterm() {
+    fn pruned_disables_itself_for_negative_weights() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.keep();
         let p = Postings::open(&path, None).unwrap();
@@ -596,6 +640,66 @@ mod tests {
             &p, &HashMap::new(), &[3], &[-1.0], DistanceMetric::Dot, 5, None,
         ).unwrap();
         assert_eq!(sorted_top(exact_neg, 20), sorted_top(via_pruned_neg, 20));
+    }
+
+    /// A two-term Dot query is pruned as well, and pruning must not change a
+    /// single score: the merge keeps per-term weights of slots that share a
+    /// term while leaving others behind.
+    #[test]
+    fn pruned_multiterm_dot_matches_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.keep();
+        let p = Postings::open(&path, None).unwrap();
+        // Term 1 is rare and heavy, term 2 is common and light; half the
+        // slots carry both, the rest only the common term.
+        for slot in 0..120u32 {
+            let mut indices = vec![2u32];
+            let mut values = vec![0.01 * slot as f32];
+            if slot % 3 == 0 {
+                indices.push(1);
+                values.push(1.0 + slot as f32 * 0.5);
+            }
+            p.index(slot, &indices, &values).unwrap();
+        }
+        p.flush(Some(1)).unwrap();
+
+        let query_indices = [1u32, 2];
+        let query_values = [1.0f32, 0.5];
+        let exact = sparse_candidate_scores(
+            &p, &HashMap::new(), &query_indices, &query_values, DistanceMetric::Dot, None,
+        ).unwrap();
+        let pruned = sparse_candidate_scores_pruned(
+            &p, &HashMap::new(), &query_indices, &query_values, DistanceMetric::Dot, 8, None,
+        ).unwrap();
+        let exact_top = sorted_top(exact, 8);
+        let pruned_top = sorted_top(pruned, 8);
+        assert_eq!(exact_top.len(), 8);
+        assert_eq!(exact_top, pruned_top);
+    }
+
+    /// A filter must not resurrect pruned-away slots: rejected candidates are
+    /// advanced past, accepted ones are scored exactly as the unpruned path.
+    #[test]
+    fn pruned_multiterm_respects_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.keep();
+        let p = Postings::open(&path, None).unwrap();
+        for slot in 0..60u32 {
+            p.index(slot, &[5, 6], &[slot as f32 * 0.1, 0.5]).unwrap();
+        }
+        p.flush(Some(1)).unwrap();
+        let keep_even = |slot: u32| -> Result<bool> { Ok(slot % 2 == 0) };
+        let mut exact_accept = keep_even;
+        let exact = sparse_candidate_scores(
+            &p, &HashMap::new(), &[5, 6], &[1.0, 1.0], DistanceMetric::Dot, Some(&mut exact_accept),
+        ).unwrap();
+        let mut pruned_accept = keep_even;
+        let pruned = sparse_candidate_scores_pruned(
+            &p, &HashMap::new(), &[5, 6], &[1.0, 1.0], DistanceMetric::Dot, 5, Some(&mut pruned_accept),
+        ).unwrap();
+        let exact_top = sorted_top(exact, 5);
+        assert_eq!(exact_top, sorted_top(pruned, 5));
+        assert!(exact_top.iter().all(|(slot, _)| slot % 2 == 0));
     }
 
     /// Scoring with a preprocessed MultiQueryScorer must match the

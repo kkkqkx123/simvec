@@ -221,7 +221,11 @@ impl NamedStore {
         )?;
         let postings = open_postings(&data_dir, &meta.spaces, snapshot_lsn)?;
         let rebuild_postings = postings.values().any(|space| !space.was_restored());
-        let ann = build_ann_map_open(&data_dir, &meta.spaces)?;
+        // Quantized codes are sized by slot capacity, which the snapshot fixes.
+        let slot_capacity = snapshot.as_ref().map_or(0, |snapshot| {
+            snapshot.points.iter().map(|point| point.slot).max().map_or(0, |slot| u64::from(slot) + 1)
+        });
+        let ann = build_ann_map_open(&data_dir, &meta.spaces, slot_capacity)?;
         let store = Arc::new(Self {
             dir: dir.to_path_buf(),
             _dir_lock: dir_lock,
@@ -428,8 +432,9 @@ impl NamedStore {
 
     /// Rebuild each dense space's ANN from the authoritative columnar blob
     /// store via [`VectorAccess`]. No duplicate `vectors.bin` is written.
-    /// A graph whose row fingerprint is unchanged (no writes since last build)
-    /// is skipped by `SpaceAnn::rebuild_from_access`. A space whose points
+    /// A graph that already covers the current row set (same slot-set hash as
+    /// the last build) is not rebuilt by `SpaceAnn::rebuild_from_access`; only
+    /// its topology and `rows.bin` sidecar are persisted. A space whose points
     /// never carry that space is left untrained.
     fn rebuild_ann(&self, inner: &Inner) -> Result<()> {
         if self.ann.load().is_empty() {
@@ -515,7 +520,13 @@ impl NamedStore {
         // the generation advances.
         self.rebuild_ann(inner)?;
         for postings in self.postings.load().values() {
-            postings.flush(Some(lsn))?;
+            postings.flush_checkpoint(lsn, |slot| {
+                inner
+                    .points
+                    .get(slot as usize)
+                    .and_then(|point| point.as_ref())
+                    .is_some()
+            })?;
         }
         self.checkpoint_payloads(inner)?;
         let blob_lens = self
@@ -654,7 +665,8 @@ impl NamedStore {
         inner.points = staged_state.points;
         inner.reverse = staged_state.reverse;
         inner.norms = staged_state.norms;
-        let new_ann = build_ann_map_open(&data_dir, &self.spaces)?;
+        let slot_capacity = inner.points.len() as u64;
+        let new_ann = build_ann_map_open(&data_dir, &self.spaces, slot_capacity)?;
         self.ann.store(Arc::new(new_ann));
         self.rebuild_ann(&inner)?;
         self.rebuild_payload_indexes_in(&mut inner);
@@ -861,6 +873,11 @@ impl NamedStore {
 
     fn replay_txn(&self, txn: &WalTxn) -> Result<()> {
         let mut inner = self.inner.lock();
+        // Replay mutates authoritative rows without going through the
+        // incremental ANN maintenance, so every published graph is marked
+        // unknown and gets rebuilt at the next checkpoint. Without this the
+        // graph's row hash would still claim the pre-replay row set.
+        let mut touched_vectors = false;
         for record in &txn.ops {
             match record {
                 WalRecord::UpsertVectors {
@@ -869,19 +886,23 @@ impl NamedStore {
                     payload,
                 } => {
                     self.apply_upsert(&mut inner, id.clone(), vectors.clone(), payload.clone())?;
+                    touched_vectors = true;
                 }
                 WalRecord::PatchNamedVectors { id, vectors } => {
                     self.apply_patch(&mut inner, id.clone(), vectors.clone())?;
+                    touched_vectors = true;
                 }
                 WalRecord::Delete { point_id } => {
                     if let Some(slot) = inner.reverse.get_str(point_id) {
                         inner.tombstone_slot(slot);
+                        touched_vectors = true;
                     }
                 }
                 WalRecord::DeleteBatch { point_ids } => {
                     for point_id in point_ids {
                         if let Some(slot) = inner.reverse.get_str(point_id) {
                             inner.tombstone_slot(slot);
+                            touched_vectors = true;
                         }
                     }
                 }
@@ -932,6 +953,11 @@ impl NamedStore {
                         self.dir.display()
                     )));
                 }
+            }
+        }
+        if touched_vectors {
+            for index in self.ann.load().values() {
+                index.mark_needs_rebuild();
             }
         }
         Ok(())
@@ -1469,6 +1495,7 @@ fn build_ann_map(
                 meta.vector_size,
                 meta.distance,
                 config.clone(),
+                meta.quantization.as_ref(),
             )?),
         );
     }
@@ -1480,6 +1507,7 @@ fn build_ann_map(
 fn build_ann_map_open(
     gen_dir: &Path,
     spaces: &BTreeMap<String, NamedSpaceMeta>,
+    slot_capacity: u64,
 ) -> Result<BTreeMap<String, Arc<crate::storage::space_ann::SpaceAnn>>> {
     let mut map = BTreeMap::new();
     for (name, meta) in spaces {
@@ -1497,6 +1525,8 @@ fn build_ann_map_open(
                 meta.vector_size,
                 meta.distance,
                 config.clone(),
+                meta.quantization.as_ref(),
+                slot_capacity,
             )?),
         );
     }
