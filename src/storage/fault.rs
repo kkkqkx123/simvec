@@ -18,8 +18,8 @@
 //! that flushed the very state the window is about.
 //!
 //! Names are part of the test contract, so they are stable strings declared by
-//! the caller (`fault_point("apply_before_ack")`). The table of live points is
-//! in `docs/plan/storage-next-phase-stages.md` §2.2.
+//! the caller (`fault_point("apply_before_ack")`). The live points are the ones
+//! handed to the child process through `SIMVEC_FAULT`.
 
 use std::sync::OnceLock;
 

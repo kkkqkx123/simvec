@@ -370,6 +370,23 @@ fn max_sim(
     dim: usize,
     metric: crate::types::DistanceMetric,
 ) -> f32 {
+    max_sim_with_norms(query, None, stored, dim, metric)
+}
+
+/// MaxSim core with optional precomputed query sub-vector norms.
+///
+/// For Cosine, `distance_cosine` recomputes `|q|` for every (query, stored)
+/// sub-vector pair. When the same query is scored against many points, that
+/// term is invariant and can be computed once per query. `q_norms[i]`则是第
+/// `i` 个 query 子向量范数的缓存；`None` 走原始 `distance()` 路径（其余 metric
+/// 的 query 侧没有可提取的不变量，保持原样以确保与 `naive` 完全一致）。
+fn max_sim_with_norms(
+    query: &crate::types::MultiVector,
+    q_norms: Option<&[f32]>,
+    stored: &[f32],
+    dim: usize,
+    metric: crate::types::DistanceMetric,
+) -> f32 {
     use crate::types::DistanceMetric::{Cosine, Dot, Euclid, Manhattan};
     let to_score: fn(f32) -> f32 = match metric {
         Dot => |d| -d,
@@ -377,11 +394,32 @@ fn max_sim(
         Euclid | Manhattan => |d| 1.0 / (1.0 + d.sqrt()),
     };
     let dim = dim.max(1);
+    let cosine_norms = if metric == Cosine { q_norms } else { None };
     let mut total = 0f32;
-    for q in query.vectors() {
+    for (i, q) in query.vectors().enumerate() {
         let Some(best) = stored
             .chunks_exact(dim)
-            .map(|d| to_score(crate::distance::distance(metric, q, d)))
+            .map(|d| {
+                let dist = if let Some(norms) = cosine_norms {
+                    // Equivalent to `distance_cosine(q, d)` but with |q|
+                    // taken from the per-query cache instead of recomputed.
+                    let mut dot = 0f32;
+                    let mut norm_d = 0f32;
+                    for (x, y) in q.iter().zip(d) {
+                        dot += x * y;
+                        norm_d += y * y;
+                    }
+                    let denom = norms[i] * norm_d.sqrt();
+                    if denom == 0.0 {
+                        1.0
+                    } else {
+                        1.0 - (dot / denom).clamp(-1.0, 1.0)
+                    }
+                } else {
+                    crate::distance::distance(metric, q, d)
+                };
+                to_score(dist)
+            })
             .max_by(|a, b| a.total_cmp(b))
         else {
             return 0.0;
@@ -389,6 +427,41 @@ fn max_sim(
         total += best;
     }
     total
+}
+
+/// Per-query preprocessed state for Multi (MaxSim) scoring.
+///
+/// Mirrors Qdrant's `TMetric::preprocess`: the invariant query-side work (the
+/// L2 norm of each query sub-vector under Cosine) is computed exactly once in
+/// [`MultiQueryScorer::new`] and reused for every candidate point. Exact /
+/// ANN-candidate rescoring share one scorer, so the query norm is never
+/// recomputed per pair. Non-Cosine metrics carry no cache and delegate to the
+/// unchanged kernel, keeping the `naive` 1e-4 contract.
+pub(crate) struct MultiQueryScorer {
+    q_norms: Option<Vec<f32>>,
+    metric: crate::types::DistanceMetric,
+}
+
+impl MultiQueryScorer {
+    /// Preprocess the query: cache per-sub-vector norms for Cosine.
+    pub(crate) fn new(query: &crate::types::MultiVector, metric: crate::types::DistanceMetric) -> Self {
+        let q_norms = if metric == crate::types::DistanceMetric::Cosine {
+            Some(
+                query
+                    .vectors()
+                    .map(|q| q.iter().map(|x| x * x).sum::<f32>().sqrt())
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        Self { q_norms, metric }
+    }
+
+    /// Score one point's stored sub-vectors against the preprocessed query.
+    pub(crate) fn score(&self, query: &crate::types::MultiVector, stored: &[f32], dim: usize) -> f32 {
+        max_sim_with_norms(query, self.q_norms.as_deref(), stored, dim, self.metric)
+    }
 }
 
 #[cfg(test)]
@@ -523,5 +596,53 @@ mod tests {
             &p, &HashMap::new(), &[3], &[-1.0], DistanceMetric::Dot, 5, None,
         ).unwrap();
         assert_eq!(sorted_top(exact_neg, 20), sorted_top(via_pruned_neg, 20));
+    }
+
+    /// Scoring with a preprocessed MultiQueryScorer must match the
+    /// un-cached `max_sim` path within 1e-4 for every metric.
+    #[test]
+    fn multi_query_scorer_matches_naive_max_sim() {
+        use crate::types::{MultiVector, VectorData};
+
+        let query = MultiVector::new(vec![
+            vec![0.2, 0.5, -0.1, 0.9],
+            vec![1.0, 0.0, 0.3, 0.4],
+            vec![0.0, 0.7, 0.7, 0.0],
+        ]);
+        // Deterministic pseudo-random stored sub-vectors.
+        let stored: Vec<f32> = (0..(6 * 4))
+            .map(|i| ((i * 37 + 11) % 97) as f32 / 97.0 - 0.5)
+            .collect();
+
+        for metric in [
+            DistanceMetric::Cosine,
+            DistanceMetric::Dot,
+            DistanceMetric::Euclid,
+            DistanceMetric::Manhattan,
+        ] {
+            let baseline = max_sim(&query, &stored, 4, metric);
+            let view = VectorData::Multi(query.clone());
+            let scorer = MultiQueryScorer::new(&query, metric);
+            let optimized = match &view {
+                VectorData::Multi(mv) => scorer.score(mv, &stored, 4),
+                _ => unreachable!(),
+            };
+            assert!(
+                (baseline - optimized).abs() < 1e-4,
+                "{metric:?}: baseline {baseline} vs scorer {optimized}"
+            );
+        }
+    }
+
+    /// Zero-norm query sub-vectors must keep the naive zero-score edge case.
+    #[test]
+    fn multi_query_scorer_zero_norm_matches() {
+        use crate::types::MultiVector;
+        let query = MultiVector::new(vec![vec![0.0; 4], vec![1.0, 0.0, 0.0, 0.0]]);
+        let stored = vec![0.1f32, 0.2, 0.3, 0.4, 0.9, 0.0, 0.0, 0.0];
+        let baseline = max_sim(&query, &stored, 4, DistanceMetric::Cosine);
+        let scorer = MultiQueryScorer::new(&query, DistanceMetric::Cosine);
+        let optimized = scorer.score(&query, &stored, 4);
+        assert!((baseline - optimized).abs() < 1e-4);
     }
 }

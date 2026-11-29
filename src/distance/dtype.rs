@@ -92,77 +92,94 @@ pub fn f32_to_f16(value: f32) -> u16 {
     sign | ((exp2 as u16) << 10) | (m10 as u16)
 }
 
-/// Decode `bytes` of an element dtype into owned f32 values.
+/// Decode `bytes` of an element dtype into `out`, reusing its allocation.
+///
+/// `out` is cleared and refilled in place, so repeated calls (e.g. per ANN
+/// candidate) allocate only on the first decode that exceeds capacity. This is
+/// the zero-allocation primitive behind typed ANN scoring: the caller keeps a
+/// reusable scratch buffer and the decoded slice never outlives that scratch.
 ///
 /// `dim` is the element count. For `Uint8` the byte layout is `[u8 * dim]`
 /// and the affine `scale`/`zero_point` are supplied by `params` (carried in
 /// the enclosing blob/vector header). For `Binary` it is `ceil(dim/8)` packed
 /// bytes (bit 1 -> +1.0, bit 0 -> -1.0); for `F16` it is `dim * 2` bytes.
+pub fn decode_typed_into(
+    dtype: VectorDataType,
+    dim: usize,
+    bytes: &[u8],
+    params: QuantParams,
+    out: &mut Vec<f32>,
+) -> Result<()> {
+    // Validate the byte layout before touching `out`, so a malformed encoding
+    // never leaves a half-filled scratch (callers may reuse it after an error).
+    let expected = match dtype {
+        VectorDataType::F32 => dim.saturating_mul(4),
+        VectorDataType::F16 => dim.saturating_mul(2),
+        VectorDataType::Uint8 => dim,
+        VectorDataType::Binary => (dim + 7) / 8,
+        VectorDataType::Turbo => {
+            return Err(VectorSearchError::InvalidConfig(
+                "turbo vectors have no defined encoding".to_string(),
+            ));
+        }
+    };
+    if bytes.len() != expected {
+        return Err(VectorSearchError::CorruptData(format!(
+            "{} vector has {} bytes, expected {expected}",
+            dtype.as_name(),
+            bytes.len()
+        )));
+    }
+    out.clear();
+    out.reserve(dim);
+    match dtype {
+        VectorDataType::F32 => {
+            out.extend(
+                bytes
+                    .chunks_exact(4)
+                    .map(|chunk| f32::from_le_bytes(chunk.try_into().expect("4 bytes"))),
+            );
+        }
+        VectorDataType::F16 => {
+            out.extend(
+                bytes
+                    .chunks_exact(2)
+                    .map(|chunk| f16_to_f32(u16::from_le_bytes(chunk.try_into().expect("2 bytes")))),
+            );
+        }
+        VectorDataType::Uint8 => {
+            out.extend(
+                bytes
+                    .iter()
+                    .map(|q| (*q as f32 - params.zero_point) * params.scale),
+            );
+        }
+        VectorDataType::Binary => {
+            for i in 0..dim {
+                let bit = (bytes[i / 8] >> (i % 8)) & 1;
+                out.push(if bit == 1 { 1.0 } else { -1.0 });
+            }
+        }
+        VectorDataType::Turbo => unreachable!("validated above"),
+    }
+    Ok(())
+}
+
+/// Decode `bytes` of an element dtype into owned f32 values.
+///
+/// This is a thin wrapper over [`decode_typed_into`], kept as the single
+/// materializing entry point (retrieve / result materialization). Distance
+/// paths should use [`decode_typed_into`] with a reused scratch to avoid the
+/// per-call allocation.
 pub fn decode_typed(
     dtype: VectorDataType,
     dim: usize,
     bytes: &[u8],
     params: QuantParams,
 ) -> Result<Vec<f32>> {
-    match dtype {
-        VectorDataType::F32 => {
-            if bytes.len() != dim * 4 {
-                return Err(VectorSearchError::CorruptData(format!(
-                    "f32 vector has {} bytes, expected {}",
-                    bytes.len(),
-                    dim * 4
-                )));
-            }
-            Ok(bytes
-                .chunks_exact(4)
-                .map(|chunk| f32::from_le_bytes(chunk.try_into().expect("4 bytes")))
-                .collect())
-        }
-        VectorDataType::F16 => {
-            if bytes.len() != dim * 2 {
-                return Err(VectorSearchError::CorruptData(format!(
-                    "f16 vector has {} bytes, expected {}",
-                    bytes.len(),
-                    dim * 2
-                )));
-            }
-            Ok(bytes
-                .chunks_exact(2)
-                .map(|chunk| f16_to_f32(u16::from_le_bytes(chunk.try_into().expect("2 bytes"))))
-                .collect())
-        }
-        VectorDataType::Uint8 => {
-            if bytes.len() != dim {
-                return Err(VectorSearchError::CorruptData(format!(
-                    "uint8 vector has {} bytes, expected {}",
-                    bytes.len(),
-                    dim
-                )));
-            }
-            Ok(bytes
-                .iter()
-                .map(|q| (*q as f32 - params.zero_point) * params.scale)
-                .collect())
-        }
-        VectorDataType::Binary => {
-            let packed = (dim + 7) / 8;
-            if bytes.len() != packed {
-                return Err(VectorSearchError::CorruptData(format!(
-                    "binary vector has {} bytes, expected {packed}",
-                    bytes.len()
-                )));
-            }
-            let mut out = Vec::with_capacity(dim);
-            for i in 0..dim {
-                let bit = (bytes[i / 8] >> (i % 8)) & 1;
-                out.push(if bit == 1 { 1.0 } else { -1.0 });
-            }
-            Ok(out)
-        }
-        VectorDataType::Turbo => Err(VectorSearchError::InvalidConfig(
-            "turbo vectors have no defined encoding".to_string(),
-        )),
-    }
+    let mut out = Vec::with_capacity(dim);
+    decode_typed_into(dtype, dim, bytes, params, &mut out)?;
+    Ok(out)
 }
 
 /// Encode f32 values into `dtype` bytes. Quantized types are lossy on purpose;
@@ -417,5 +434,63 @@ mod tests {
             .sum();
         let got = crate::kind_store::score_view(&query, &stored, DistanceMetric::Dot);
         assert_close(got, exact, 1e-4 * exact.abs().max(1.0));
+    }
+
+    /// `decode_typed_into` must produce byte-identical values to the owned
+    /// `decode_typed` wrapper (single source of truth) for every dtype, and
+    /// must reuse a caller scratch without retaining stale tail elements.
+    #[test]
+    fn decode_typed_into_matches_owned_and_reuses_scratch() {
+        let dim = 12;
+        let a: Vec<f32> = (0..dim).map(|i| (i as f32 - 6.0) * 0.3).collect();
+        let params = QuantParams {
+            scale: 0.05,
+            zero_point: 128.0,
+        };
+        for dtype in [
+            VectorDataType::F32,
+            VectorDataType::F16,
+            VectorDataType::Uint8,
+            VectorDataType::Binary,
+        ] {
+            let encoded = encode_typed(&a, dtype, params).unwrap();
+            let owned = decode_typed(dtype, dim, &encoded, params).unwrap();
+
+            // Pre-fill a larger scratch with poison values; a correct decode
+            // clears it so no stale tail survives.
+            let mut scratch = vec![f32::NAN; dim + 8];
+            let capacity_before = scratch.capacity();
+            decode_typed_into(dtype, dim, &encoded, params, &mut scratch).unwrap();
+            assert_eq!(scratch.len(), dim, "scratch must be trimmed to dim");
+            assert!(
+                scratch.iter().zip(owned.iter()).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "{dtype:?}: decode_typed_into diverged from decode_typed"
+            );
+            assert!(
+                scratch.capacity() >= capacity_before,
+                "scratch allocation must be reused, not shrunk"
+            );
+        }
+    }
+
+    /// Repeated decodes into the same scratch must not leak values from the
+    /// previous vector — the correctness condition behind typed ANN probes
+    /// sharing one thread-local buffer across many candidates.
+    #[test]
+    fn decode_typed_into_no_cross_vector_contamination() {
+        let dim = 8;
+        let params = QuantParams::default();
+        let a = vec![1.0f32; dim];
+        let b = vec![-2.0f32; dim];
+        let ea = encode_typed(&a, VectorDataType::F16, params).unwrap();
+        let eb = encode_typed(&b, VectorDataType::F16, params).unwrap();
+        let mut scratch = Vec::new();
+        decode_typed_into(VectorDataType::F16, dim, &ea, params, &mut scratch).unwrap();
+        decode_typed_into(VectorDataType::F16, dim, &eb, params, &mut scratch).unwrap();
+        assert!(scratch.iter().all(|v| (*v - -2.0).abs() < 1e-3));
+        let capacity = scratch.capacity();
+        decode_typed_into(VectorDataType::F16, dim, &ea, params, &mut scratch).unwrap();
+        assert_eq!(scratch.capacity(), capacity, "no reallocation on equal dim");
+        assert!(scratch.iter().all(|v| (*v - 1.0).abs() < 1e-3));
     }
 }

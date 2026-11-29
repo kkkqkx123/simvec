@@ -1,8 +1,6 @@
-use std::sync::Arc;
-
 use crate::error::Result;
 use crate::index::hnsw::{HnswQuantCtx, HnswSearchContext};
-use crate::storage::vectors::Vectors;
+use crate::index::VectorAccess;
 
 use super::*;
 
@@ -20,7 +18,7 @@ impl HnswIndex {
         &self,
         query: &[f32],
         qctx: Option<&HnswQuantCtx<'_>>,
-        vectors: &[Arc<memmap2::Mmap>],
+        access: &dyn VectorAccess,
         segment_slots: u32,
         slot: u32,
         slot_base: u32,
@@ -37,8 +35,10 @@ impl HnswIndex {
                 crate::storage::quant::QuantStore::distance_quantized_for_query(q.query, code),
             );
         }
-        let v = Vectors::read_slot(vectors, global as u64, segment_slots, self.dim)?;
-        Some(self.distance(query, v))
+        // Route through the access source so typed named spaces can decode
+        // into a reused scratch inside this call (zero per-candidate alloc);
+        // dense mmap keeps its zero-copy borrow via the default impl.
+        access.distance_to(global as u64, query, self.metric)
     }
 
     /// Greedy descent with `ef = 1`: repeatedly move to the closest neighbor
@@ -49,7 +49,7 @@ impl HnswIndex {
         query: &[f32],
         start: Cand,
         layer: u8,
-        vectors: &[Arc<memmap2::Mmap>],
+        access: &dyn VectorAccess,
         segment_slots: u32,
         qctx: Option<&HnswQuantCtx<'_>>,
         slot_base: u32,
@@ -69,7 +69,7 @@ impl HnswIndex {
                 let mut improved = false;
                 for &slot in buf.iter() {
                     let Some(dist) =
-                        self.cand_dist(query, qctx, vectors, segment_slots, slot, slot_base)
+                        self.cand_dist(query, qctx, access, segment_slots, slot, slot_base)
                     else {
                         continue;
                     };

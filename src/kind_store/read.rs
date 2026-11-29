@@ -78,6 +78,18 @@ impl KindStore {
         self.inner.lock().live_count
     }
 
+    /// Whether the dead-slot ratio warrants a background compaction.
+    /// Mirrors the named-store trigger: tombstoned-slot ratio plus a minimum
+    /// absolute garbage count to avoid thrashing small collections.
+    pub fn needs_compaction(&self) -> bool {
+        const COMPACTION_THRESHOLD: f64 = 0.2;
+        const MIN_GARBAGE: u64 = 1000;
+        let inner = self.inner.lock();
+        let len = inner.points.len() as u64;
+        let garbage = len.saturating_sub(inner.live_count);
+        garbage >= MIN_GARBAGE && (garbage as f64 / len as f64) >= COMPACTION_THRESHOLD
+    }
+
     /// Operational counters for this collection.
     pub fn metrics(&self) -> &crate::metrics::Metrics {
         &self.metrics
@@ -254,6 +266,12 @@ impl KindStore {
             }
             _ => None,
         };
+        // Preprocess the Multi query once (Cosine sub-vector norms) so
+        // MaxSim does not recompute |q| for every candidate pair.
+        let multi_scorer = match &owned {
+            VectorData::Multi(mv) => Some(crate::kind_store::MultiQueryScorer::new(mv, self.distance)),
+            _ => None,
+        };
         let params = crate::distance::dtype::QuantParams {
             scale: self.dtype_params.scale,
             zero_point: self.dtype_params.zero_point,
@@ -269,14 +287,21 @@ impl KindStore {
             };
             let score = if posting_scored {
                 sparse_score
+            } else if let (Some(scorer), VectorData::Multi(mv)) = (&multi_scorer, &owned) {
+                // Multi path: score with the preprocessed query (norm cached
+                // once per query). Fetch the stored sub-vectors from the arena.
+                let map = arena_map.as_ref().ok_or_else(|| {
+                    VectorSearchError::CorruptData(
+                        "multi vector point has no arena".to_string(),
+                    )
+                })?;
+                let flat = crate::storage::multi_arena::multi_slice(map, point.blob, self.dim)
+                    .ok_or_else(|| VectorSearchError::CorruptData(
+                        "multi vector references an invalid arena range".to_string(),
+                    ))?;
+                scorer.score(mv, flat, self.dim)
             } else {
-                let view = if let (Some(map), VectorData::Multi(_)) = (&arena_map, &owned) {
-                    let flat = crate::storage::multi_arena::multi_slice(map, point.blob, self.dim)
-                        .ok_or_else(|| VectorSearchError::CorruptData(
-                            "multi vector references an invalid arena range".to_string(),
-                        ))?;
-                    crate::types::VectorView::Multi { flat, dim: self.dim }
-                } else {
+                let view = {
                     let bytes = reader.bytes(point.blob).ok_or_else(|| {
                         VectorSearchError::CorruptData(
                             "point references a missing vector blob".to_string(),

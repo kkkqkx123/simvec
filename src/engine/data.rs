@@ -11,12 +11,24 @@ impl LocalVectorEngine {
     /// Upsert a point (WAL-backed).
     pub fn upsert(&self, collection: &str, point: VectorPoint) -> Result<()> {
         match self.require_handle(collection)? {
-            SpaceHandle::Named(named) => named
-                .upsert_batch(std::slice::from_ref(&point))
-                .inspect_err(|_| named.metrics().record_upsert_error()),
-            SpaceHandle::Kind(kind) => kind
-                .upsert_batch(std::slice::from_ref(&point))
-                .inspect_err(|_| kind.metrics().record_upsert_error()),
+            SpaceHandle::Named(named) => {
+                let result = named
+                    .upsert_batch(std::slice::from_ref(&point))
+                    .inspect_err(|_| named.metrics().record_upsert_error());
+                if result.is_ok() {
+                    self.after_named_kind_mutation(collection);
+                }
+                result
+            }
+            SpaceHandle::Kind(kind) => {
+                let result = kind
+                    .upsert_batch(std::slice::from_ref(&point))
+                    .inspect_err(|_| kind.metrics().record_upsert_error());
+                if result.is_ok() {
+                    self.after_named_kind_mutation(collection);
+                }
+                result
+            }
             SpaceHandle::Dense(store) => {
                 let result = store.apply_ops(&[WalRecord::Upsert {
                     point: WalPoint::from_point(&point)?,
@@ -34,12 +46,24 @@ impl LocalVectorEngine {
     /// Upsert a batch of points (WAL-backed, single transaction).
     pub fn upsert_batch(&self, collection: &str, points: &[VectorPoint]) -> Result<()> {
         match self.require_handle(collection)? {
-            SpaceHandle::Named(named) => named
-                .upsert_batch(points)
-                .inspect_err(|_| named.metrics().record_upsert_error()),
-            SpaceHandle::Kind(kind) => kind
-                .upsert_batch(points)
-                .inspect_err(|_| kind.metrics().record_upsert_error()),
+            SpaceHandle::Named(named) => {
+                let result = named
+                    .upsert_batch(points)
+                    .inspect_err(|_| named.metrics().record_upsert_error());
+                if result.is_ok() {
+                    self.after_named_kind_mutation(collection);
+                }
+                result
+            }
+            SpaceHandle::Kind(kind) => {
+                let result = kind
+                    .upsert_batch(points)
+                    .inspect_err(|_| kind.metrics().record_upsert_error());
+                if result.is_ok() {
+                    self.after_named_kind_mutation(collection);
+                }
+                result
+            }
             SpaceHandle::Dense(store) => {
                 let ops: Result<Vec<_>> = points
                     .iter()
@@ -85,12 +109,24 @@ impl LocalVectorEngine {
     /// Delete a point by id (WAL-backed). Deleting a missing id is a no-op.
     pub fn delete(&self, collection: &str, point_id: &PointId) -> Result<()> {
         match self.require_handle(collection)? {
-            SpaceHandle::Named(named) => named
-                .delete(point_id)
-                .inspect_err(|_| named.metrics().record_delete_error()),
-            SpaceHandle::Kind(kind) => kind
-                .delete(point_id)
-                .inspect_err(|_| kind.metrics().record_delete_error()),
+            SpaceHandle::Named(named) => {
+                let result = named
+                    .delete(point_id)
+                    .inspect_err(|_| named.metrics().record_delete_error());
+                if result.is_ok() {
+                    self.after_named_kind_mutation(collection);
+                }
+                result
+            }
+            SpaceHandle::Kind(kind) => {
+                let result = kind
+                    .delete(point_id)
+                    .inspect_err(|_| kind.metrics().record_delete_error());
+                if result.is_ok() {
+                    self.after_named_kind_mutation(collection);
+                }
+                result
+            }
             SpaceHandle::Dense(store) => {
                 let result = store.apply_ops(&[WalRecord::Delete {
                     point_id: point_id.to_string(),
@@ -108,12 +144,24 @@ impl LocalVectorEngine {
     /// Delete a batch of points (WAL-backed, single transaction).
     pub fn delete_batch(&self, collection: &str, point_ids: &[PointId]) -> Result<()> {
         match self.require_handle(collection)? {
-            SpaceHandle::Named(named) => named
-                .delete_batch(point_ids)
-                .inspect_err(|_| named.metrics().record_delete_error()),
-            SpaceHandle::Kind(kind) => kind
-                .delete_batch(point_ids)
-                .inspect_err(|_| kind.metrics().record_delete_error()),
+            SpaceHandle::Named(named) => {
+                let result = named
+                    .delete_batch(point_ids)
+                    .inspect_err(|_| named.metrics().record_delete_error());
+                if result.is_ok() {
+                    self.after_named_kind_mutation(collection);
+                }
+                result
+            }
+            SpaceHandle::Kind(kind) => {
+                let result = kind
+                    .delete_batch(point_ids)
+                    .inspect_err(|_| kind.metrics().record_delete_error());
+                if result.is_ok() {
+                    self.after_named_kind_mutation(collection);
+                }
+                result
+            }
             SpaceHandle::Dense(store) => {
                 let result = store.apply_ops(&[WalRecord::DeleteBatch {
                     point_ids: point_ids.iter().map(|id| id.to_string()).collect(),
@@ -131,12 +179,24 @@ impl LocalVectorEngine {
     /// Delete every point matching `filter`. Returns the number deleted.
     pub fn delete_by_filter(&self, collection: &str, filter: &VectorFilter) -> Result<u64> {
         match self.require_handle(collection)? {
-            SpaceHandle::Named(named) => named
-                .delete_by_filter(filter)
-                .inspect_err(|_| named.metrics().record_delete_error()),
-            SpaceHandle::Kind(kind) => kind
-                .delete_by_filter(filter)
-                .inspect_err(|_| kind.metrics().record_delete_error()),
+            SpaceHandle::Named(named) => {
+                let result = named
+                    .delete_by_filter(filter)
+                    .inspect_err(|_| named.metrics().record_delete_error());
+                if result.is_ok() {
+                    self.after_named_kind_mutation(collection);
+                }
+                result
+            }
+            SpaceHandle::Kind(kind) => {
+                let result = kind
+                    .delete_by_filter(filter)
+                    .inspect_err(|_| kind.metrics().record_delete_error());
+                if result.is_ok() {
+                    self.after_named_kind_mutation(collection);
+                }
+                result
+            }
             SpaceHandle::Dense(store) => {
                 let deleted = match store.delete_by_filter(filter) {
                     Ok(deleted) => deleted,

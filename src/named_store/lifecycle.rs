@@ -6,6 +6,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use crate::error::{Result, VectorSearchError};
+use crate::index::VectorAccess;
 use crate::metrics::Metrics;
 use crate::storage::multi_arena::MultiArena;
 use crate::storage::point_blobs::BlobRef;
@@ -198,17 +199,6 @@ impl NamedStore {
             }
         }
         let snapshot_lsn = snapshot.as_ref().map(|snapshot| snapshot.lsn);
-        let slot_capacity = snapshot
-            .as_ref()
-            .map(|snapshot| {
-                snapshot
-                    .points
-                    .iter()
-                    .map(|point| point.slot as u64 + 1)
-                    .max()
-                    .unwrap_or(1)
-            })
-            .unwrap_or(1);
         let blob_lens: HashMap<String, u64> = snapshot
             .as_ref()
             .map(|snapshot| snapshot.blob_lens.iter().cloned().collect())
@@ -231,7 +221,7 @@ impl NamedStore {
         )?;
         let postings = open_postings(&data_dir, &meta.spaces, snapshot_lsn)?;
         let rebuild_postings = postings.values().any(|space| !space.was_restored());
-        let ann = build_ann_map_open(&data_dir, &meta.spaces, slot_capacity)?;
+        let ann = build_ann_map_open(&data_dir, &meta.spaces)?;
         let store = Arc::new(Self {
             dir: dir.to_path_buf(),
             _dir_lock: dir_lock,
@@ -436,72 +426,35 @@ impl NamedStore {
         self.checkpoint_from_locked(&mut inner)
     }
 
-    /// Rebuild each dense space's ANN from the live points. Reads vectors out
-    /// of the committed blob stream through one reader pass; a space whose
-    /// points never carry that space is simply left untrained.
+    /// Rebuild each dense space's ANN from the authoritative columnar blob
+    /// store via [`VectorAccess`]. No duplicate `vectors.bin` is written.
+    /// A graph whose row fingerprint is unchanged (no writes since last build)
+    /// is skipped by `SpaceAnn::rebuild_from_access`. A space whose points
+    /// never carry that space is left untrained.
     fn rebuild_ann(&self, inner: &Inner) -> Result<()> {
         if self.ann.load().is_empty() {
             return Ok(());
         }
-        let blobs_map = self.blobs.load_full();
         let ann = self.ann.load();
         for (name, index) in ann.iter() {
-            let Some(space_idx) = self.order_of(name) else { continue };
-            let (dtype, dtype_params) = self
-                .dtype_map
-                .get(name)
-                .copied()
-                .unwrap_or((crate::types::VectorDataType::F32, DtypeParams::default()));
-            let qparams = crate::distance::dtype::QuantParams {
-                scale: dtype_params.scale,
-                zero_point: dtype_params.zero_point,
+            let Some((space_idx, dim, dtype, qparams)) = self.vector_access_params(name) else {
+                continue;
             };
-            let typed = dtype != crate::types::VectorDataType::F32;
-            let store = blobs_map.get(name).ok_or_else(|| {
+            let column = self.blobs.load().get(name).cloned().ok_or_else(|| {
                 VectorSearchError::CorruptData(format!("missing vector column for {name}"))
             })?;
-            let reader = store.reader();
-            let mut arena: Vec<Box<[f32]>> = Vec::new();
+            let reader = column.reader();
+            let access = super::vector_access::NamedVectorAccess::new(
+                inner, reader, space_idx, dim, dtype, qparams,
+            );
             let mut slots: Vec<u32> = Vec::with_capacity(inner.live_count as usize);
             for (slot, point) in inner.points.iter().enumerate() {
                 let Some(point) = point else { continue };
-                let Some(blob) = point.blobs.get(&space_idx) else { continue };
-                let Some(bytes) = reader.bytes(*blob) else { continue };
-                if typed {
-                    if let Ok(crate::types::VectorData::Dense(values)) =
-                        crate::storage::point_blobs::decode_vector_typed(bytes, qparams)
-                    {
-                        arena.push(values.into_boxed_slice());
-                        slots.push(slot as u32);
-                    }
-                } else if matches!(
-                    crate::storage::point_blobs::decode_vector(bytes),
-                    Some(crate::types::VectorView::Dense(_))
-                ) {
+                if point.blobs.contains_key(&space_idx) && access.get(slot as u64).is_some() {
                     slots.push(slot as u32);
                 }
             }
-            if typed {
-                let rows: Vec<(u32, &[f32])> = slots
-                    .into_iter()
-                    .zip(arena.iter())
-                    .map(|(slot, values)| (slot, values.as_ref()))
-                    .collect();
-                index.rebuild(&rows)?;
-            } else {
-                let mut rows: Vec<(u32, &[f32])> = Vec::with_capacity(slots.len());
-                for slot in slots {
-                    let point = inner.points[slot as usize].as_ref().expect("live slot");
-                    let blob = point.blobs.get(&space_idx).expect("entry present");
-                    let bytes = reader.bytes(*blob).expect("blob present");
-                    if let Some(crate::types::VectorView::Dense(values)) =
-                        crate::storage::point_blobs::decode_vector(bytes)
-                    {
-                        rows.push((slot, values));
-                    }
-                }
-                index.rebuild(&rows)?;
-            }
+            index.rebuild_from_access(&slots, &access)?;
         }
         Ok(())
     }
@@ -701,8 +654,7 @@ impl NamedStore {
         inner.points = staged_state.points;
         inner.reverse = staged_state.reverse;
         inner.norms = staged_state.norms;
-        let ann_capacity = inner.points.len() as u64;
-        let new_ann = build_ann_map_open(&data_dir, &self.spaces, ann_capacity)?;
+        let new_ann = build_ann_map_open(&data_dir, &self.spaces)?;
         self.ann.store(Arc::new(new_ann));
         self.rebuild_ann(&inner)?;
         self.rebuild_payload_indexes_in(&mut inner);
@@ -1528,7 +1480,6 @@ fn build_ann_map(
 fn build_ann_map_open(
     gen_dir: &Path,
     spaces: &BTreeMap<String, NamedSpaceMeta>,
-    slot_capacity: u64,
 ) -> Result<BTreeMap<String, Arc<crate::storage::space_ann::SpaceAnn>>> {
     let mut map = BTreeMap::new();
     for (name, meta) in spaces {
@@ -1546,7 +1497,6 @@ fn build_ann_map_open(
                 meta.vector_size,
                 meta.distance,
                 config.clone(),
-                slot_capacity,
             )?),
         );
     }

@@ -58,7 +58,12 @@ pub(crate) struct HnswQuantCtx<'a> {
 
 pub(crate) struct HnswSearchContext<'a> {
     pub tombstones: Option<&'a TombstoneBits>,
-    pub vectors: &'a [Arc<memmap2::Mmap>],
+    /// Authoritative vector source for graph traversal. Dense collections
+    /// pass an `MmapVectorAccess`; named dense spaces pass a blob-backed
+    /// source so no duplicate vector file is needed.
+    pub vectors: &'a dyn crate::index::VectorAccess,
+    /// Kept for the quantized traversal path, which reads its own snapshot
+    /// with the same segment width. Unused by the exact vector path.
     pub segment_slots: u32,
     /// Global slot added to this graph's local node ids.
     pub slot_base: u32,

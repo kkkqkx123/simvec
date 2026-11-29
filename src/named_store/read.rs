@@ -61,6 +61,21 @@ impl NamedStore {
         self.inner.lock().live_count
     }
 
+    /// Whether the dead-slot ratio warrants a background compaction.
+    /// Uses the tombstoned-slot ratio (the only garbage signal available
+    /// without a new arena `garbage_bytes()` API) and a minimum absolute
+    /// garbage count to avoid thrashing small collections. Only serving
+    /// collections are ever asked; scratch/quarantine handles are skipped by
+    /// the maintenance sweep.
+    pub fn needs_compaction(&self) -> bool {
+        const COMPACTION_THRESHOLD: f64 = 0.2;
+        const MIN_GARBAGE: u64 = 1000;
+        let inner = self.inner.lock();
+        let len = inner.points.len() as u64;
+        let garbage = len.saturating_sub(inner.live_count);
+        garbage >= MIN_GARBAGE && (garbage as f64 / len as f64) >= COMPACTION_THRESHOLD
+    }
+
     /// Operational counters for this collection.
     pub fn metrics(&self) -> &crate::metrics::Metrics {
         &self.metrics
@@ -286,28 +301,83 @@ impl NamedStore {
         }
         if full_scan || !matches!(owned, VectorData::Sparse { .. }) {
             // Dense spaces with a trained ANN probe the graph for candidates;
-            // untrained/absent graphs fall back to a full exact scan. The
-            // probe only narrows candidates — final scores are recomputed from
-            // the authoritative blob encoding below, so recall loss from the
-            // approximation never changes a returned result's score.
-            let ann_hits = if let crate::types::VectorData::Dense(values) = &owned {
-                self.ann
-                    .load()
-                    .get(target)
-                    .filter(|index| index.is_trained())
-                    .and_then(|index| {
-                        let ef = (limit.saturating_mul(8)).clamp(32, 512);
-                        index.probe(values, ef, limit.saturating_mul(4).max(ef)).ok()
-                    })
-            } else {
-                None
-            };
-            if let Some(hits) = ann_hits {
-                candidates = hits
-                    .into_iter()
-                    .map(|(_score, slot)| (slot, 0.0))
-                    .collect();
-            } else {
+            // untrained/absent graphs fall back to a full exact scan. A
+            // graph probe has no knowledge of the filter, so a selective filter
+            // can leave far fewer survivors than `limit`. We widen ef/k a few
+            // times and, if that is still not enough, fall back to a full exact
+            // scan. Final scores are always recomputed from the authoritative
+            // blob below, so widening/fallback never changes a result's score.
+            let mut used_ann = false;
+            if let crate::types::VectorData::Dense(values) = &owned {
+                let ann_guard = self.ann.load();
+                let ann = ann_guard.get(target).filter(|index| index.is_trained());
+                // Probe the graph against the authoritative columnar blob
+                // store, not a duplicate vector file. Bind the column Arc
+                // locally so the reader's borrow spans the whole probe loop.
+                let column = self.blobs.load().get(target).cloned();
+                let access = column.as_ref().and_then(|column| {
+                    let (idx, dim, dt, qp) = self.vector_access_params(target)?;
+                    let reader = column.reader();
+                    Some(super::vector_access::NamedVectorAccess::new(
+                        &inner, reader, idx, dim, dt, qp,
+                    ))
+                });
+                if let (Some(index), Some(access)) = (ann, access.as_ref()) {
+                    let needed = offset.saturating_add(limit);
+                    // The cardinality upper bound (when a derived field index
+                    // is present) tells us how many points can possibly match;
+                    // asking the graph for more than that is pointless.
+                    let target_n = filter_cardinality_max
+                        .map(|c| c.min(needed))
+                        .unwrap_or(needed);
+                    // Per-query ef takes precedence; otherwise use the
+                    // previous default. The graph config default is a floor.
+                    let mut ef = query
+                        .hnsw_ef()
+                        .unwrap_or_else(|| (limit.saturating_mul(8)).clamp(32, 512));
+                    let mut k = limit.saturating_mul(4).max(ef);
+                    let mut hits: Vec<(f32, u32)> = Vec::new();
+                    let mut rounds = 0usize;
+                    let mut kept = 0usize;
+                    loop {
+                        hits = match index.probe(values, ef, k, access) {
+                            Ok(h) => h,
+                            Err(_) => break,
+                        };
+                        kept = hits
+                            .iter()
+                            .filter(|(_, slot)| {
+                                inner
+                                    .points
+                                    .get(*slot as usize)
+                                    .and_then(|p| p.as_ref())
+                                    .is_some()
+                                    && accept(*slot).unwrap_or(false)
+                            })
+                            .count();
+                        if kept >= target_n || rounds >= 3 {
+                            break;
+                        }
+                        rounds += 1;
+                        ef = ef.saturating_mul(2);
+                        k = k.saturating_mul(2).max(needed.saturating_add(ef));
+                    }
+                    if rounds > 0 {
+                        self.metrics
+                            .record_search_retry(crate::metrics::SearchRetry::EfDoubling);
+                    }
+                    if kept >= target_n {
+                        candidates = hits
+                            .into_iter()
+                            .map(|(_score, slot)| (slot, 0.0))
+                            .collect();
+                        used_ann = true;
+                    }
+                    // else: too few filter-passing candidates even after
+                    // widening — fall through to a full exact scan below.
+                }
+            }
+            if !used_ann {
                 candidates = (0..inner.points.len() as u32)
                     .filter(|slot| inner.points[*slot as usize].is_some())
                     .map(|slot| (slot, 0.0))
@@ -336,6 +406,11 @@ impl NamedStore {
             }
             _ => None,
         };
+        // Preprocess the Multi query once (Cosine sub-vector norms).
+        let multi_scorer = match &owned {
+            VectorData::Multi(mv) => Some(crate::kind_store::MultiQueryScorer::new(mv, metric)),
+            _ => None,
+        };
         let (dtype, dtype_params) = self
             .dtype_map
             .get(target)
@@ -360,18 +435,22 @@ impl NamedStore {
             };
             let score = if posting_scored {
                 sparse_score
+            } else if let (Some(scorer), VectorData::Multi(mv), Some(map), Some(dim)) =
+                (&multi_scorer, &owned, &arena_map, multi_dim)
+            {
+                // Multi path: preprocessed query, arena-backed sub-vectors.
+                let Some(blob) = point.blobs.get(&index) else {
+                    continue;
+                };
+                let Some(flat) = crate::storage::multi_arena::multi_slice(map, *blob, dim) else {
+                    continue;
+                };
+                scorer.score(mv, flat, dim)
             } else {
                 let Some(blob) = point.blobs.get(&index) else {
                     continue;
                 };
-                let stored = if let (Some(map), Some(dim)) = (&arena_map, multi_dim) {
-                    let Some(flat) =
-                        crate::storage::multi_arena::multi_slice(map, *blob, dim)
-                    else {
-                        continue;
-                    };
-                    crate::types::VectorView::Multi { flat, dim }
-                } else {
+                let stored = {
                     let Some(entry) = reader.bytes(*blob) else {
                         continue;
                     };

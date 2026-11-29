@@ -77,7 +77,7 @@ pub(super) fn test_insert_and_probe_finds_blobs() {
                 10,
                 &HnswSearchContext {
                     tombstones: Some(&all_live(data.len())),
-                    vectors: &mmaps,
+                    vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
                     segment_slots: 128,
                     slot_base: 0,
                     filter_mask: None,
@@ -118,7 +118,7 @@ pub(super) fn test_probe_respects_tombstones() {
             100,
             &HnswSearchContext {
                 tombstones: Some(&tombstones),
-                vectors: &mmaps,
+                vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
                 segment_slots: 128,
                 slot_base: 0,
                 filter_mask: None,
@@ -137,7 +137,7 @@ pub(super) fn test_probe_respects_tombstones() {
             100,
             &HnswSearchContext {
                 tombstones: Some(&all_live(data.len())),
-                vectors: &mmaps,
+                vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
                 segment_slots: 128,
                 slot_base: 0,
                 filter_mask: None,
@@ -175,7 +175,7 @@ pub(super) fn test_incremental_insert_reaches_graph() {
             5,
             &HnswSearchContext {
                 tombstones: Some(&all_live(vectors.len())),
-                vectors: &mmaps2,
+                vectors: &crate::index::MmapVectorAccess::new(&mmaps2, 256, DIM),
                 segment_slots: 256,
                 slot_base: 0,
                 filter_mask: None,
@@ -250,7 +250,7 @@ pub(super) fn test_search_layer_result_never_exceeds_ef_with_dead_nodes() {
         0,
         &HnswSearchContext {
             tombstones: Some(&tombstones),
-            vectors: &mmaps,
+            vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
             segment_slots: 128,
             slot_base: 0,
             filter_mask: None,
@@ -355,7 +355,7 @@ pub(super) fn test_multiworker_build_registers_all_and_keeps_recall() {
             5,
             &HnswSearchContext {
                 tombstones: Some(&all_live(n)),
-                vectors: &mmaps,
+                vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
                 segment_slots: 128,
                 slot_base: 0,
                 filter_mask: None,
@@ -424,7 +424,7 @@ pub(super) fn test_persisted_roundtrip_preserves_topology() {
             10,
             &HnswSearchContext {
                 tombstones: Some(&all_live(data.len())),
-                vectors: &mmaps,
+                vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
                 segment_slots: 128,
                 slot_base: 0,
                 filter_mask: None,
@@ -439,7 +439,7 @@ pub(super) fn test_persisted_roundtrip_preserves_topology() {
             10,
             &HnswSearchContext {
                 tombstones: Some(&all_live(data.len())),
-                vectors: &mmaps,
+                vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
                 segment_slots: 128,
                 slot_base: 0,
                 filter_mask: None,
@@ -518,7 +518,7 @@ pub(super) fn test_recall_against_exact_scan() {
             5,
             &HnswSearchContext {
                 tombstones: Some(&all_live(n)),
-                vectors: &mmaps,
+                vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
                 segment_slots: 128,
                 slot_base: 0,
                 filter_mask: None,
@@ -568,7 +568,7 @@ pub(super) fn test_iterative_scan_improves_recall() {
 
     let ctx = HnswSearchContext {
         tombstones: Some(&all_live(n)),
-        vectors: &mmaps,
+        vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
         segment_slots: 128,
         slot_base: 0,
         filter_mask: None,
@@ -649,7 +649,7 @@ pub(super) fn test_iterative_scan_tuple_budget_truncates() {
 
     let ctx = HnswSearchContext {
         tombstones: Some(&all_live(n)),
-        vectors: &mmaps,
+        vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
         segment_slots: 128,
         slot_base: 0,
         filter_mask: None,
@@ -725,7 +725,7 @@ pub(super) fn test_concurrent_insert_and_probe_exercises_version_reload() {
                     5,
                     &HnswSearchContext {
                         tombstones: Some(&all_live(total_slots)),
-                        vectors: &mmaps,
+                        vectors: &crate::index::MmapVectorAccess::new(&mmaps, 256, DIM),
                         segment_slots: 256,
                         slot_base: 0,
                         filter_mask: None,
@@ -787,7 +787,7 @@ fn test_healing_removes_deleted_neighbor_without_rebuild() {
             8,
             &HnswSearchContext {
                 tombstones: Some(&tombstones),
-                vectors: &mmaps,
+                vectors: &crate::index::MmapVectorAccess::new(&mmaps, 256, DIM),
                 segment_slots: 256,
                 slot_base: 0,
                 filter_mask: None,

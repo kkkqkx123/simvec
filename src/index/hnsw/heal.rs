@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::*;
-use crate::storage::vectors::Vectors;
+use crate::index::VectorAccess;
 
 impl HnswIndex {
     /// Repair the layers of `slot` after it becomes non-live.
@@ -20,11 +20,25 @@ impl HnswIndex {
     /// `slot` is graph-local; `slot_base` maps it back to the global slot
     /// table used by `deleted`. Called under the store write lock, while
     /// searches may still traverse the graph under short per-layer locks.
+    /// Backwards-compatible mmap entry point for dense callers.
     pub(crate) fn heal_deleted(
         &self,
         slot: u32,
         vectors: &[Arc<memmap2::Mmap>],
         segment_slots: u32,
+        slot_base: u32,
+        deleted: impl Fn(u32) -> bool,
+    ) {
+        let access = crate::index::MmapVectorAccess::new(vectors, segment_slots, self.dim);
+        self.heal_deleted_with_access(slot, &access, slot_base, deleted);
+    }
+
+    /// Repair邻里 after `slot` becomes non-live, resolving vectors through
+    /// [`VectorAccess`]. Shared by dense (mmap) and named (blob) spaces.
+    pub(crate) fn heal_deleted_with_access(
+        &self,
+        slot: u32,
+        access: &dyn VectorAccess,
         slot_base: u32,
         deleted: impl Fn(u32) -> bool,
     ) {
@@ -58,12 +72,7 @@ impl HnswIndex {
                     adjacency.retain(|&s| s != slot && !deleted(s + slot_base));
                     previous
                 };
-                let Some(vector) = Vectors::read_slot(
-                    vectors,
-                    (peer_slot + slot_base) as u64,
-                    segment_slots,
-                    self.dim,
-                ) else {
+                let Some(vector) = access.get((peer_slot + slot_base) as u64) else {
                     continue;
                 };
                 let cap = self.layer_cap(layer);
@@ -72,14 +81,9 @@ impl HnswIndex {
                     if existing == peer_slot || deleted(existing + slot_base) {
                         continue;
                     }
-                    if let Some(other) = Vectors::read_slot(
-                        vectors,
-                        (existing + slot_base) as u64,
-                        segment_slots,
-                        self.dim,
-                    ) {
+                    if let Some(other) = access.get((existing + slot_base) as u64) {
                         candidates.push(Cand {
-                            dist: self.distance(vector, other),
+                            dist: self.distance(&vector, &other),
                             slot: existing,
                         });
                     }
@@ -88,22 +92,16 @@ impl HnswIndex {
                     if other == peer_slot || other == slot || deleted(other + slot_base) {
                         continue;
                     }
-                    if let Some(other_vector) = Vectors::read_slot(
-                        vectors,
-                        (other + slot_base) as u64,
-                        segment_slots,
-                        self.dim,
-                    ) {
+                    if let Some(other_vector) = access.get((other + slot_base) as u64) {
                         candidates.push(Cand {
-                            dist: self.distance(vector, other_vector),
+                            dist: self.distance(&vector, &other_vector),
                             slot: other,
                         });
                     }
                 }
                 candidates.sort_unstable_by(|a, b| a.dist.total_cmp(&b.dist));
                 candidates.dedup_by_key(|candidate| candidate.slot);
-                let selected =
-                    self.select_neighbors(&candidates, cap, vectors, segment_slots, slot_base);
+                let selected = self.select_neighbors(&candidates, cap, access, slot_base);
                 let replacement: Vec<u32> = selected.iter().map(|c| c.slot).collect();
                 {
                     let mut adjacency = peer.layer(layer).write();

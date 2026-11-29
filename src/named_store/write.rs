@@ -157,6 +157,12 @@ impl NamedStore {
             ops: records.clone(),
         })?;
         inner.next_lsn += 1;
+        // Collect slots whose ANN neighborhood must be maintained. Each
+        // upsert/patch allocates a fresh slot (append-only) and tombstones the
+        // old one; each delete tombstones its slot. The graph is updated once
+        // below, after every record is applied and vectors are readable.
+        let mut ann_insert: Vec<u32> = Vec::new();
+        let mut ann_heal: Vec<u32> = Vec::new();
         for record in records {
             match record {
                 WalRecord::UpsertVectors {
@@ -164,15 +170,28 @@ impl NamedStore {
                     vectors,
                     payload,
                 } => {
+                    let old = inner.reverse.get_str(&id);
                     self.apply_upsert(inner, id, vectors, payload)?;
+                    let new_slot = (inner.points.len() - 1) as u32;
+                    ann_insert.push(new_slot);
+                    if let Some(old) = old {
+                        ann_heal.push(old);
+                    }
                 }
                 WalRecord::PatchNamedVectors { id, vectors } => {
+                    let old = inner.reverse.get_str(&id);
                     self.apply_patch(inner, id, vectors)?;
+                    let new_slot = (inner.points.len() - 1) as u32;
+                    ann_insert.push(new_slot);
+                    if let Some(old) = old {
+                        ann_heal.push(old);
+                    }
                 }
                 WalRecord::Delete { point_id } => {
                     if let Some(slot) = inner.reverse.get_str(&point_id) {
                         inner.tombstone_slot(slot);
                         self.unregister_slot_index(inner, slot);
+                        ann_heal.push(slot);
                     }
                 }
                 WalRecord::DeleteBatch { point_ids } => {
@@ -180,6 +199,7 @@ impl NamedStore {
                         if let Some(slot) = inner.reverse.get_str(&point_id) {
                             inner.tombstone_slot(slot);
                             self.unregister_slot_index(inner, slot);
+                            ann_heal.push(slot);
                         }
                     }
                 }
@@ -232,6 +252,11 @@ impl NamedStore {
                     ));
                 }
             }
+        }
+        // Apply incremental ANN maintenance while `inner` is still held
+        // and every newly written vector is readable through its column.
+        if !ann_insert.is_empty() || !ann_heal.is_empty() {
+            self.sync_ann_incremental(inner, &ann_insert, &ann_heal);
         }
         self.metrics()
             .record_apply_txn(upserts, deletes, started.elapsed());

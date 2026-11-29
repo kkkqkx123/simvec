@@ -627,7 +627,7 @@ mod tests {
         }
     }
 
-    // --- F1: Elkan vs Lloyd correctness ---
+    // Elkan vs Lloyd correctness
 
     #[test]
     fn test_elkan_matches_lloyd_euclid() {
@@ -678,7 +678,7 @@ mod tests {
         assert_eq!(labels, [0, 0, 1, 1]);
     }
 
-    // --- F2: Spherical k-means correctness ---
+    // Spherical k-means correctness
 
     #[test]
     fn test_spherical_kmeans_cosine() {

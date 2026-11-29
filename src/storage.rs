@@ -696,6 +696,7 @@ impl CollectionStore {
             gate_wait_ms: self.last_gate_wait_us.load(AtomicOrdering::Relaxed) / 1000,
             error,
             segments,
+            by_space: std::collections::BTreeMap::new(),
         }
     }
 

@@ -318,14 +318,17 @@ pub fn view_for_score<'a>(
     if dtype == VectorDataType::F32 {
         return decode_vector(bytes);
     }
-    let data = decode_vector_typed(bytes, params).ok()?;
-    match data {
-        VectorData::Dense(values) => {
-            *scratch = values;
-            Some(VectorView::Dense(scratch))
-        }
-        _ => None,
+    // Decode straight into the caller's scratch: no intermediate owned
+    // `VectorData` allocation (the old path called `decode_vector_typed`,
+    // which collected a fresh Vec before moving it into `scratch`).
+    // `dim` comes from the blob header's first length field (element count).
+    if bytes.len() < VECTOR_HEADER_BYTES {
+        return None;
     }
+    let dim = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    crate::distance::dtype::decode_typed_into(dtype, dim, &bytes[VECTOR_HEADER_BYTES..], params, scratch)
+        .ok()?;
+    Some(VectorView::Dense(scratch))
 }
 
 /// Decode any supported element dtype into an owned `VectorData`. Unlike

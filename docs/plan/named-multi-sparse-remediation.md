@@ -4,13 +4,12 @@
 
 ## 实施状态
 
-- **阶段 0–2：已实现并通过回归**（`cargo +1.97.0 test -p simvec` 全绿；C ABI 构建、`sh scripts/build-cli.sh` 与 CLI 测试通过）。
-  - 阶段 0/1：DBSF 贡献分数、fused offset 单次应用、`named_entry` 零分配游标、sparse posting 命中跳过 blob 解码、query norm 单例、tie-break 无分配比较均已落地；两处新增回归测试 `dbsf_uses_weighted_normalized_scores`、`fused_search_applies_offset_once`。
-  - 阶段 2：`VectorSpaceConfig` per-space `index`/`quantization`；`spaces.json` v2 持久化 `space_order: name -> u16`；named 从行式 blob 改为**每空间列式 `points.bin`**；部分 upsert 保留未声明空间；patch 只重写目标列；每空间 ANN 配置生效（回归 `partial_upsert_preserves_undeclared_spaces`、`mixed_collection_indexes_only_the_dense_space`）；`MultiArena`（`vectors.bin`+`offsets.bin`）在 `VectorKind::Multi` kind 集合中提供 offsets、capacity 复用与原地更新（回归 `multi_updates_reuse_arena_capacity`）。
-  - 附带修复：pre-existing 测试 `test_stale_ratio_tracks_overwrite_count` 的硬编码分母（`blobs(6)` 实际产出 12 点），改为按 `data.len()` 推导。
-- **阶段 3–6：未实现**（过滤字段索引 / 后台压实、postings v2 与规划器、增量 HNSW 与量化、文档/绑定总检）。下表的“改动 / 验收”对这些阶段仍是待办规格。
-- **named multi 空间后续增强（本次）：** 阶段 2 遗留的“named collection 内 multi 仍走列式 `points.bin`”已补齐——每个 Multi 空间接入独立 `MultiArena`（`spaces/<space>/arena/`），`NamedPoint` 增加 `arena_slots`（每空间稳定槽号，独立于点槽位），覆盖 create/open/checkpoint/restore/compaction/upsert/patch 与打分/get/with_vector/scroll 全路径；`NamedSnapshot` 新增 `arena_lens`/`arena_slots`（serde default，旧快照缺少时 Multi 空间明确报 `CorruptData`，无非预期降级）。回归：`named_multi_space_uses_arena_and_reuses_capacity`、`named_multi_space_survives_checkpoint_reopen_and_compaction`、`named_multi_space_partial_upsert_keeps_undeclared_arena_space`。
-- 已知边界：per-space quantization 已配置/持久化，完整量化 rescore 属阶段 5；Multi 的 ANN（点级 MaxSim 图）仍属阶段 5。
+> 本节仅概述；逐项落地状态以**代码**为唯一事实源。详见 `docs/plan/named-multi-sparse-status-audit.md`（落地核查）、`docs/plan/design/README.md`（细化设计）与 `docs/plan/remaining-work-plan.md`（当前执行方案与状态表）。本文不再写死"已完成/未完成"断言，避免与代码漂移。
+
+- **阶段 0–2：已实现并经回归验证**（F-1/F-2/C-1/C-2/C-4/C-6、列式 `points.bin`、`MultiArena`、部分 upsert、query norm 单例等）。证据与回归名见 `named-multi-sparse-status-audit.md §2`。
+- **F-3（过滤 + ANN）**：历史文档曾误记为"最小修复已落地"，实际**长期未兑现**（见 status-audit §3.1 的 R-1）。现已在 `docs/plan/remaining-work-plan.md` 的切片 A 中真正实现——ANN 探测后扩宽 ef/k 并在不足时回退 exact scan，回归 `tests/named_filtered_ann_test.rs`。
+- **阶段 3–6 的其余项**：字段索引/基数（P-7）、posting v2/规划器/IDF（P-4/P-3'/C-5）已在上一个提交（`2693fec`）落地，证据见 `docs/plan/design/{01,02} §7`；增量 HNSW、图内过滤、Multi ANN/量化（点级图按 `D12` 决策不做）、后台压实（P-5）、可观测性（O-1）按 `docs/plan/remaining-work-plan.md` 的状态表推进，完成一项更新一项，不在此预写结论。
+- 已知边界：per-space quantization 已配置/持久化；点级 Multi ANN 按最终决策 D12 不做；量化 rescore 按 D13 暂不做。
 
 ## 排期原则
 

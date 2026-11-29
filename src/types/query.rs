@@ -475,11 +475,21 @@ impl SearchResult {
     }
 }
 
-/// Reject dense-only search controls on exact-scan collections.
+/// Reject unsupported search controls on named/kind (exact-scan) collections.
+///
+/// `SearchMode::KNN` is allowed: its `ef_search` is a genuine ANN recall knob
+/// that the named dense path now honors, and its `k` is just the result
+/// count. `TopK`/`Range`, `nprobe` (IVF-only) and per-query `quantization`
+/// remain dense-only and are still rejected.
 pub(crate) fn reject_exact_query_controls(query: &SearchQuery) -> crate::error::Result<()> {
-    if query.search_mode.is_some() || query.nprobe.is_some() || query.quantization.is_some() {
+    let unsupported_mode = match &query.search_mode {
+        None => false,
+        Some(SearchMode::KNN { .. }) => false,
+        Some(SearchMode::TopK(_)) | Some(SearchMode::Range { .. }) => true,
+    };
+    if unsupported_mode || query.nprobe.is_some() || query.quantization.is_some() {
         return Err(VectorSearchError::InvalidConfig(
-            "search_mode, nprobe and quantization controls only apply to dense collections"
+            "TopK/Range search modes, nprobe and quantization controls only apply to dense collections"
                 .to_string(),
         ));
     }

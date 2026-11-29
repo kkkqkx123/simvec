@@ -4,7 +4,7 @@
 
 参照版本：simvec `0ce056a`，qdrant `7c59b2d`。范围只包括本地引擎的原生存储；wasm 内存引擎不在讨论范围内。
 
-> **基线提示（2026-11）**：本文记录的是存储改造**之前**的基线与当时的判断，部分描述（WAL 用 `write_all` + `sync_all`、dense 数据整代单文件、CRC32、payload 无压缩等）已经过期。当前实现以 `AGENTS.md` 的存储章节为唯一事实源，本轮整改清单见 `docs/plan/storage-remediation-tasks.md`。历史结论保留原样，不再按代码回填。
+> **基线提示（2026-11）**：本文记录的是存储改造**之前**的基线与当时的判断，部分描述（WAL 用 `write_all` + `sync_all`、dense 数据整代单文件、CRC32、payload 无压缩等）已经过期。当前实现以 `AGENTS.md` 的存储章节为唯一事实源；命名/多/稀疏向量的差距分析见 `docs/analysis/named-multi-sparse-comparison.md`，细化的执行方案见 `docs/plan/design/README.md` 与 `docs/plan/remaining-work-plan.md`。历史结论保留原样，不再按代码回填。
 
 ## 结论
 

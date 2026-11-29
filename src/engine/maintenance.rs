@@ -73,19 +73,42 @@ impl LocalVectorEngine {
         Ok(())
     }
 
-    /// Per-segment durability state of a dense collection. Named and sparse
-    /// stores have no segment flush worker and report a single healthy segment.
+    /// Durability state of a collection. Dense stores report per-segment water
+    /// marks in `segments`; named/kind stores instead report real per-space
+    /// state in `by_space` — no more hardcoded `healthy/lsn=0`.
     pub fn maintenance_status(&self, collection: &str) -> Result<crate::types::MaintenanceStatus> {
-        let has_named = self.named_store(collection)?.is_some();
-        let has_kind = self.kind_store(collection)?.is_some();
-        if has_named || has_kind {
+        if let Some(named) = self.named_store(collection)? {
+            let by_space = named.space_status();
+            let lsn = by_space
+                .values()
+                .map(|s| s.persisted_lsn)
+                .max()
+                .unwrap_or(0);
             return Ok(crate::types::MaintenanceStatus {
-                healthy: true,
-                persisted_lsn: 0,
+                healthy: !named.is_poisoned(),
+                persisted_lsn: lsn,
                 wal_blob_bytes: 0,
                 gate_wait_ms: 0,
                 error: None,
                 segments: Vec::new(),
+                by_space,
+            });
+        }
+        if let Some(kind) = self.kind_store(collection)? {
+            let by_space = kind.space_status();
+            let lsn = by_space
+                .values()
+                .map(|s| s.persisted_lsn)
+                .max()
+                .unwrap_or(0);
+            return Ok(crate::types::MaintenanceStatus {
+                healthy: !kind.is_poisoned(),
+                persisted_lsn: lsn,
+                wal_blob_bytes: 0,
+                gate_wait_ms: 0,
+                error: None,
+                segments: Vec::new(),
+                by_space,
             });
         }
         Ok(self.store(collection)?.maintenance_status())
@@ -225,6 +248,45 @@ impl LocalVectorEngine {
             guard.remove(name);
         }
     }
+
+    /// Mutation-driven compaction signal for named/kind collections. Dense
+    /// stores go through `maybe_schedule_compaction` (segment garbage ratios);
+    /// named/kind use the dead-slot ratio exposed by `needs_compaction`. Both
+    /// share the `compact:{name}` dedup key, so bursts never flood the queue.
+    pub(super) fn after_named_kind_mutation(&self, collection: &str) {
+        let Some(jobs) = self.jobs.as_ref() else {
+            return;
+        };
+        let needs = {
+            let handles = self.stores.read();
+            match handles.get(collection) {
+                Some(SpaceHandle::Named(store)) => store.needs_compaction(),
+                Some(SpaceHandle::Kind(store)) => store.needs_compaction(),
+                _ => false,
+            }
+        };
+        if needs {
+            Self::schedule_compaction(collection, jobs, &self.in_flight);
+        }
+    }
+
+    /// Enqueue a compaction unless one is already scheduled/running. The
+    /// `compact:{name}` key deduplicates against the mutation-driven path.
+    pub(super) fn schedule_compaction(
+        name: &str,
+        jobs: &Sender<MaintenanceJob>,
+        in_flight: &Mutex<HashSet<String>>,
+    ) {
+        let key = format!("compact:{name}");
+        let mut guard = in_flight.lock();
+        if guard.contains(&key) {
+            return;
+        }
+        guard.insert(key.clone());
+        if jobs.send(MaintenanceJob::Compact(name.to_string())).is_err() {
+            guard.remove(&key);
+        }
+    }
 }
 
 pub(super) fn maintenance_loop(
@@ -252,20 +314,31 @@ pub(super) fn maintenance_loop(
                 in_flight.lock().remove(&name);
             }
             Ok(MaintenanceJob::Compact(name)) => {
-                let store = stores.read().get(&name).and_then(|h| h.as_dense().cloned());
-                if let Some(store) = store {
-                    match store.compact() {
-                        Ok(live) => tracing::debug!(
-                            collection = %name,
-                            live,
-                            "maintenance compaction done"
-                        ),
-                        Err(e) => tracing::warn!(
-                            collection = %name,
-                            error = %e,
-                            "maintenance compaction failed"
-                        ),
+                // Three-way dispatch. Dense/named/kind each own a
+                // `compact()`; the named/kind variants reuse the same
+                // staging→publish→poison→switch→truncate sequence as the
+                // manual `compact_collection` path, under the same commit gate.
+                let handle = stores.read().get(&name).cloned();
+                let result = match handle {
+                    Some(SpaceHandle::Dense(store)) => store.compact(),
+                    Some(SpaceHandle::Named(store)) => store.compact(),
+                    Some(SpaceHandle::Kind(store)) => store.compact(),
+                    None => {
+                        in_flight.lock().remove(&format!("compact:{name}"));
+                        continue;
                     }
+                };
+                match result {
+                    Ok(live) => tracing::debug!(
+                        collection = %name,
+                        live,
+                        "maintenance compaction done"
+                    ),
+                    Err(e) => tracing::warn!(
+                        collection = %name,
+                        error = %e,
+                        "maintenance compaction failed"
+                    ),
                 }
                 in_flight.lock().remove(&format!("compact:{name}"));
             }
@@ -328,8 +401,28 @@ pub(super) fn maintenance_sweep(
         if name.contains(".rebuild-") || name.contains(".old-") || name.contains(".suspect-") {
             continue;
         }
-        // Only dense collections own an ANN index; sparse/multi/named stores
-        // are exact-scan only and have no build/promotion lifecycle.
+        // Named/kind collections have no ANN build/promotion lifecycle,
+        // but they do accumulate dead slots and need background compaction.
+        // Schedule it from the same periodic sweep; the mutation hook
+        // can also enqueue earlier via the same dedup key.
+        match handle {
+            SpaceHandle::Named(store) => {
+                if store.needs_compaction() {
+                    tracing::info!(collection = %name, "named garbage ratio warrants compaction");
+                    LocalVectorEngine::schedule_compaction(name, jobs, in_flight);
+                }
+                continue;
+            }
+            SpaceHandle::Kind(store) => {
+                if store.needs_compaction() {
+                    tracing::info!(collection = %name, "kind garbage ratio warrants compaction");
+                    LocalVectorEngine::schedule_compaction(name, jobs, in_flight);
+                }
+                continue;
+            }
+            SpaceHandle::Dense(_) => {}
+        }
+
         let Some(store) = handle.as_dense() else {
             continue;
         };

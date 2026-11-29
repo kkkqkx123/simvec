@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::error::{Result, VectorSearchError};
 use crate::index::IndexBuildParams;
 use crate::metrics::timed_write_lock;
-use crate::storage::vectors::Vectors;
+use crate::index::{MmapVectorAccess, VectorAccess};
 use crate::types::HnswConfig;
 
 use super::*;
@@ -24,39 +24,60 @@ impl HnswIndex {
     /// `IndexBuildParams::progress`, when attached, is incremented once per
     /// processed slot and emits milestone debug logs.
     pub(crate) fn build(params: &IndexBuildParams<'_>, config: &HnswConfig) -> Result<Self> {
+        let access = MmapVectorAccess::new(params.vectors, params.segment_slots, params.dim);
+        let index = Self::build_from_access(
+            params.collection,
+            params.dim,
+            params.metric,
+            params.slots,
+            &access,
+            params.segment_slots,
+            params.slot_base,
+            params.progress,
+            config,
+        )?;
+        Ok(index)
+    }
+
+    /// Build a fresh index from an arbitrary [`VectorAccess`] source. Used by
+    /// named dense spaces, whose vectors live in the authoritative columnar
+    /// blob store rather than a duplicate `vectors.bin`. The insertion
+    /// algorithm is identical to [`Self::build`]; only the vector source is
+    /// swapped. `slots` are global slots; `access` resolves them directly.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_from_access(
+        collection: &str,
+        dim: usize,
+        metric: crate::types::DistanceMetric,
+        slots: &[u32],
+        access: &dyn VectorAccess,
+        segment_slots: u32,
+        slot_base: u32,
+        progress: Option<&AtomicU64>,
+        config: &HnswConfig,
+    ) -> Result<Self> {
         config.validate()?;
-        let mut seed = params.collection.len() as u64;
-        for b in params.collection.as_bytes() {
+        let mut seed = collection.len() as u64;
+        for b in collection.as_bytes() {
             seed = seed.wrapping_mul(0x100_0000_01b3) ^ (*b as u64);
         }
-        seed ^= params.slots.len() as u64;
+        seed ^= slots.len() as u64;
         seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
 
-        let index = Self::new(params.dim, params.metric, config, seed);
-        let total = params.slots.len() as u64;
+        let index = Self::new(dim, metric, config, seed);
+        let total = slots.len() as u64;
         // Milestone for periodic progress logging: every ~10% of a large
         // build, at most every 10k slots on huge corpora.
         let milestone = (total / 10).max(10_000);
         let insert_one = |index: &Self, slot: u32| {
-            if let Some(v) = Vectors::read_slot(
-                params.vectors,
-                (slot + params.slot_base) as u64,
-                params.segment_slots,
-                params.dim,
-            ) {
-                index.insert(
-                    slot,
-                    v,
-                    params.vectors,
-                    params.segment_slots,
-                    params.slot_base,
-                );
+            if let Some(v) = access.get((slot + slot_base) as u64) {
+                index.insert_with_access(slot, &v, access, segment_slots, slot_base);
             }
-            if let Some(progress) = params.progress {
+            if let Some(progress) = progress {
                 let done = progress.fetch_add(1, Ordering::Relaxed) + 1;
                 if done % milestone == 0 || done == total {
                     tracing::debug!(
-                        collection = %params.collection,
+                        collection = %collection,
                         done,
                         total,
                         "hnsw build progress"
@@ -66,7 +87,7 @@ impl HnswIndex {
         };
 
         let workers = match config.max_indexing_threads {
-            Some(threads) if threads >= 2 => threads.min(params.slots.len().max(1)),
+            Some(threads) if threads >= 2 => threads.min(slots.len().max(1)),
             _ => 1,
         };
         if workers > 1 {
@@ -84,7 +105,7 @@ impl HnswIndex {
                 for w in 0..workers {
                     scope.spawn(move || {
                         pool_ref.install(|| {
-                            for (i, &slot) in params.slots.iter().enumerate() {
+                            for (i, &slot) in slots.iter().enumerate() {
                                 if i % workers == w {
                                     insert_one(index_ref, slot);
                                 }
@@ -99,18 +120,18 @@ impl HnswIndex {
                 .build()
                 .map_err(|e| VectorSearchError::Internal(format!("hnsw build thread pool: {e}")))?;
             pool.install(|| {
-                for &slot in params.slots {
+                for &slot in slots {
                     insert_one(&index, slot);
                 }
             });
         } else {
-            for &slot in params.slots {
+            for &slot in slots {
                 insert_one(&index, slot);
             }
         }
         index
             .built_at_live_count
-            .store(params.slots.len() as u64, Ordering::Relaxed);
+            .store(slots.len() as u64, Ordering::Relaxed);
         Ok(index)
     }
 
@@ -126,11 +147,28 @@ impl HnswIndex {
     /// transitions (first node, higher-level promotion) run under
     /// [`Self::promote_lock`] with a fresh re-read so concurrent builders
     /// can neither orphan a first node nor clobber an already-higher entry.
+    /// Backwards-compatible mmap entry point. Dense callers keep their
+    /// existing signature; the vector source is wrapped for the trait path.
     pub(crate) fn insert(
         &self,
         slot: u32,
         vector: &[f32],
         vectors: &[Arc<memmap2::Mmap>],
+        segment_slots: u32,
+        slot_base: u32,
+    ) {
+        let access = MmapVectorAccess::new(vectors, segment_slots, self.dim);
+        self.insert_with_access(slot, vector, &access, segment_slots, slot_base);
+    }
+
+    /// Insert a point resolving its neighbors' vectors through [`VectorAccess`].
+    /// This is the single implementation shared by dense (mmap) and named
+    /// (authoritative blob) spaces.
+    pub(crate) fn insert_with_access(
+        &self,
+        slot: u32,
+        vector: &[f32],
+        access: &dyn VectorAccess,
         segment_slots: u32,
         slot_base: u32,
     ) {
@@ -167,15 +205,10 @@ impl HnswIndex {
             return;
         };
 
-        let entry_vec = Vectors::read_slot(
-            vectors,
-            (entry.slot + slot_base) as u64,
-            segment_slots,
-            self.dim,
-        );
+        let entry_vec = access.get((entry.slot + slot_base) as u64);
         let mut ep = match entry_vec {
             Some(ev) => vec![Cand {
-                dist: self.distance(vector, ev),
+                dist: self.distance(vector, &ev),
                 slot: entry.slot,
             }],
             None => return,
@@ -187,7 +220,7 @@ impl HnswIndex {
             let Some(&start) = ep.first() else {
                 return;
             };
-            let best = self.greedy_step(vector, start, lc, vectors, segment_slots, None, slot_base);
+            let best = self.greedy_step(vector, start, lc, access, segment_slots, None, slot_base);
             ep = vec![best];
             lc -= 1;
         }
@@ -201,7 +234,7 @@ impl HnswIndex {
                 layer,
                 &HnswSearchContext {
                     tombstones: None,
-                    vectors,
+                    vectors: access,
                     segment_slots,
                     slot_base,
                     filter_mask: None,
@@ -211,8 +244,7 @@ impl HnswIndex {
             let selected = self.select_neighbors(
                 &result.live,
                 self.layer_cap(layer),
-                vectors,
-                segment_slots,
+                access,
                 slot_base,
             );
             let previous = {
@@ -230,8 +262,7 @@ impl HnswIndex {
                     slot,
                     cand.dist,
                     layer,
-                    vectors,
-                    segment_slots,
+                    access,
                     slot_base,
                 );
             }
@@ -260,12 +291,11 @@ impl HnswIndex {
         &self,
         candidates: &[Cand],
         lm: usize,
-        vectors: &[Arc<memmap2::Mmap>],
-        segment_slots: u32,
+        access: &dyn VectorAccess,
         slot_base: u32,
     ) -> Vec<Cand> {
         let mut out = Vec::with_capacity(lm);
-        self.select_neighbors_into(candidates, lm, vectors, segment_slots, slot_base, &mut out);
+        self.select_neighbors_into(candidates, lm, access, slot_base, &mut out);
         out
     }
 
@@ -277,8 +307,7 @@ impl HnswIndex {
         &self,
         candidates: &[Cand],
         lm: usize,
-        vectors: &[Arc<memmap2::Mmap>],
-        segment_slots: u32,
+        access: &dyn VectorAccess,
         slot_base: u32,
         out: &mut Vec<Cand>,
     ) {
@@ -302,12 +331,7 @@ impl HnswIndex {
                 if out.len() == lm {
                     break;
                 }
-                let Some(cv) = Vectors::read_slot(
-                    vectors,
-                    (cand.slot + slot_base) as u64,
-                    segment_slots,
-                    self.dim,
-                ) else {
+                let Some(cv) = access.get((cand.slot + slot_base) as u64) else {
                     continue;
                 };
                 // Pairwise checks stay sequential: the fan-out is at most `lm`
@@ -318,18 +342,13 @@ impl HnswIndex {
                 // the multi-worker build path, not this inner loop.
                 let mut closer = true;
                 for s in out.iter() {
-                    let Some(rv) = Vectors::read_slot(
-                        vectors,
-                        (s.slot + slot_base) as u64,
-                        segment_slots,
-                        self.dim,
-                    ) else {
+                    let Some(rv) = access.get((s.slot + slot_base) as u64) else {
                         closer = false;
                         break;
                     };
                     // Strictly-farther-from-every-selected means diverse enough
                     // to keep (pgvector CheckElementCloser).
-                    if self.distance(cv, rv) <= cand.dist {
+                    if self.distance(&cv, &rv) <= cand.dist {
                         closer = false;
                         break;
                     }
@@ -360,8 +379,7 @@ impl HnswIndex {
         slot: u32,
         dist_to_neighbor: f32,
         layer: u8,
-        vectors: &[Arc<memmap2::Mmap>],
-        segment_slots: u32,
+        access: &dyn VectorAccess,
         slot_base: u32,
     ) {
         let Some(node) = self.node(neighbor) else {
@@ -387,12 +405,7 @@ impl HnswIndex {
         // and the adjacency list is rewritten in place (it was full, so the
         // reselected set fits), which removes every per-overflow allocation
         // from this hot path.
-        let Some(nv) = Vectors::read_slot(
-            vectors,
-            (neighbor + slot_base) as u64,
-            segment_slots,
-            self.dim,
-        ) else {
+        let Some(nv) = access.get((neighbor + slot_base) as u64) else {
             return;
         };
         let previous = adj.clone();
@@ -402,10 +415,9 @@ impl HnswIndex {
             let HnswLinkScratch { pool, selected } = &mut *link;
             pool.clear();
             pool.extend(adj.iter().filter_map(|&s| {
-                let v =
-                    Vectors::read_slot(vectors, (s + slot_base) as u64, segment_slots, self.dim)?;
+                let v = access.get((s + slot_base) as u64)?;
                 Some(Cand {
-                    dist: self.distance(nv, v),
+                    dist: self.distance(&nv, &v),
                     slot: s,
                 })
             }));
@@ -413,14 +425,7 @@ impl HnswIndex {
                 dist: dist_to_neighbor,
                 slot,
             });
-            self.select_neighbors_into(
-                pool.as_slice(),
-                lm,
-                vectors,
-                segment_slots,
-                slot_base,
-                selected,
-            );
+            self.select_neighbors_into(pool.as_slice(), lm, access, slot_base, selected);
             adj.clear();
             new.extend(selected.iter().map(|c| c.slot));
             adj.extend(new.iter().copied());

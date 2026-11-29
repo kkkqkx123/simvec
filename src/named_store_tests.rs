@@ -725,6 +725,158 @@ fn named_dense_space_builds_and_uses_ann_after_checkpoint() {
 }
 
 #[test]
+fn named_dense_space_incremental_ann_without_checkpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("named_ann_incremental");
+    let storage = crate::types::StorageConfig::default();
+    let hnsw = IndexConfig::Hnsw(crate::types::HnswConfig::default());
+    // Both spaces dense so the ANN tier is active (a sparse space stays exact).
+    let dense_spaces = BTreeMap::from([
+        ("text".to_string(), VectorSpaceConfig::dense(4, DistanceMetric::Cosine)),
+        ("image".to_string(), VectorSpaceConfig::dense(4, DistanceMetric::Dot)),
+    ]);
+    let store = NamedStore::create(
+        &dir,
+        "named_ann_incremental",
+        &dense_spaces,
+        None,
+        &hnsw,
+        &storage,
+    )
+    .unwrap();
+
+    // Seed enough points for a trained graph, then checkpoint to publish it.
+    let points: Vec<VectorPoint> = (0..48u32)
+        .map(|i| {
+            VectorPoint::with_named(
+                format!("p{i}"),
+                "text",
+                VectorData::dense(vec![i as f32, (i % 7) as f32, 1.0, 0.0]),
+            )
+            .with_named_vector("image", VectorData::dense(vec![i as f32, 0.0, 0.0, 1.0]))
+        })
+        .collect();
+    store.upsert_batch(&points).unwrap();
+    store.checkpoint().unwrap();
+    {
+        let ann = store.ann.load();
+        assert!(
+            ann.get("text").expect("dense space has an ANN index").is_trained(),
+            "checkpoint must publish a trained graph"
+        );
+    }
+    let baseline = store.ann.load().get("text").unwrap().node_count();
+
+    // Insert a fresh point WITHOUT a checkpoint. The graph must
+    // grow by one node and the point must be reachable through the ANN probe.
+    store
+        .upsert_batch(&[
+            VectorPoint::with_named(
+                "fresh",
+                "text",
+                VectorData::dense(vec![1000.0, 0.0, 0.0, 0.0]),
+            )
+            .with_named_vector("image", VectorData::dense(vec![1000.0, 0.0, 0.0, 0.0])),
+        ])
+        .unwrap();
+    assert_eq!(
+        store.ann.load().get("text").unwrap().node_count(),
+        baseline + 1,
+        "incremental upsert must add one graph node without a checkpoint"
+    );
+    let hits = store
+        .search(&named_query(
+            "text",
+            VectorData::dense(vec![1000.0, 0.0, 0.0, 0.0]),
+        ))
+        .unwrap();
+    assert!(!hits.is_empty(), "ANN must return candidates");
+    assert_eq!(
+        hits[0].id,
+        PointId::from("fresh"),
+        "incrementally inserted point must be the top hit"
+    );
+
+    // Heal a deleted point WITHOUT a checkpoint. The tombstoned slot must no longer
+    // surface even though its node stays in the graph until compaction.
+    store.delete(&PointId::from("fresh")).unwrap();
+    let hits = store
+        .search(&named_query(
+            "text",
+            VectorData::dense(vec![1000.0, 0.0, 0.0, 0.0]),
+        ))
+        .unwrap();
+    assert!(
+        hits.iter().all(|r| r.id != PointId::from("fresh")),
+        "deleted point must not survive the ANN path"
+    );
+}
+
+#[test]
+fn typed_f16_dense_space_builds_and_probes_ann() {
+    use crate::types::VectorDataType;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("named_typed_ann");
+    let storage = crate::types::StorageConfig::default();
+    let hnsw = IndexConfig::Hnsw(crate::types::HnswConfig::default());
+    // An F16 dense space with an ANN tier: the probe path must decode typed
+    // blobs into a reused scratch (distance_to) and still return exact top hits.
+    let dense_spaces = BTreeMap::from([(
+        "text".to_string(),
+        VectorSpaceConfig::dense_typed(4, DistanceMetric::Cosine, VectorDataType::F16),
+    )]);
+    let store =
+        NamedStore::create(&dir, "named_typed_ann", &dense_spaces, None, &hnsw, &storage).unwrap();
+    let points: Vec<VectorPoint> = (0..64u32)
+        .map(|i| {
+            VectorPoint::with_named(
+                format!("p{i}"),
+                "text",
+                VectorData::dense(vec![i as f32, (i % 7) as f32, 1.0, 0.0]),
+            )
+        })
+        .collect();
+    store.upsert_batch(&points).unwrap();
+    store.checkpoint().unwrap();
+    {
+        let ann = store.ann.load();
+        assert!(
+            ann.get("text").expect("dense space has an ANN index").is_trained(),
+            "typed dense space must publish a trained graph"
+        );
+    }
+
+    // Query exactly at p3's vector; the ANN path must return p3 as top hit,
+    // proving typed decode + distance produce the same ordering as exact scan.
+    let hits = store
+        .search(&named_query("text", VectorData::dense(vec![3.0, 3.0 % 7.0, 1.0, 0.0])))
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].id, PointId::from("p3"));
+
+    // Sanity: the same store's exact path (Flat space) agrees on the top hit.
+    let flat_spaces = BTreeMap::from([(
+        "text".to_string(),
+        VectorSpaceConfig::dense_typed(4, DistanceMetric::Cosine, VectorDataType::F16),
+    )]);
+    let flat = NamedStore::create(
+        &tmp.path().join("named_typed_flat"),
+        "named_typed_flat",
+        &flat_spaces,
+        None,
+        &IndexConfig::Flat,
+        &storage,
+    )
+    .unwrap();
+    flat.upsert_batch(&points).unwrap();
+    let flat_hits = flat
+        .search(&named_query("text", VectorData::dense(vec![3.0, 3.0 % 7.0, 1.0, 0.0])))
+        .unwrap();
+    assert_eq!(flat_hits[0].id, hits[0].id, "ANN and exact top hits must agree");
+}
+
+#[test]
 fn dbsf_uses_weighted_normalized_scores() {
     use crate::types::{FusionConfig, SearchResult};
 

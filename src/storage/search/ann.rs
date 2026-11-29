@@ -3,7 +3,7 @@ use super::super::vectors::Vectors;
 use super::super::CollectionStore;
 use crate::error::Result;
 use crate::index::hnsw::{HnswQuantCtx, HnswSearchContext};
-use crate::index::IvfSearchContext;
+use crate::index::{IvfSearchContext, MmapVectorAccess};
 use crate::metrics::{SearchPath, SearchRetry};
 use crate::types::{SearchQuery, SearchResult};
 
@@ -72,9 +72,10 @@ impl CollectionStore {
                 }),
                 _ => None,
             };
+            let access = MmapVectorAccess::new(snap.vsnap, snap.segment_slots, snap.dim);
             let ctx = HnswSearchContext {
                 tombstones: Some(snap.tombstones),
-                vectors: snap.vsnap,
+                vectors: &access,
                 segment_slots: snap.segment_slots,
                 slot_base: segment.start,
                 filter_mask: snap.filter_mask,
@@ -112,9 +113,10 @@ impl CollectionStore {
                 }),
                 _ => None,
             };
+            let access = MmapVectorAccess::new(snap.vsnap, snap.segment_slots, snap.dim);
             let ctx = HnswSearchContext {
                 tombstones: Some(snap.tombstones),
-                vectors: snap.vsnap,
+                vectors: &access,
                 segment_slots: snap.segment_slots,
                 slot_base: segment.start,
                 filter_mask: snap.filter_mask,

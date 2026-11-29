@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::config::CollectionConfig;
@@ -78,7 +80,7 @@ pub struct SegmentDurability {
 }
 
 /// Durability state of the per-segment flush worker.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaintenanceStatus {
     pub healthy: bool,
     /// Lowest LSN durable in every segment (the WAL ACK floor before pins).
@@ -102,6 +104,43 @@ pub struct MaintenanceStatus {
     /// Per-segment applied/persisted water marks. Empty for non-dense stores.
     #[serde(default)]
     pub segments: Vec<SegmentDurability>,
+    /// Per-space durability/health for named and kind collections. Empty for
+    /// dense stores (their state remains in `segments`). Added with a serde
+    /// default so older consumers that ignore the field keep working.
+    #[serde(default)]
+    pub by_space: BTreeMap<String, SpaceStatus>,
+}
+
+/// Operational state of one space in a named/kind collection.
+///
+/// All fields are defaulted so new spaces / older snapshots stay decodable.
+/// Water marks never exceed the generation lsn.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpaceStatus {
+    /// Space kind: `"dense"`, `"sparse"` or `"multi"`.
+    #[serde(default)]
+    pub kind: String,
+    /// Generation lsn whose effects are durable for this collection.
+    #[serde(default)]
+    pub persisted_lsn: u64,
+    /// Mapping for the sparse posting dictionary: `"disk"` when loaded from a
+    /// valid manifest, `"rebuilt"` when the manifest was missing/mismatched,
+    /// `"none"` for dense/multi spaces without postings.
+    #[serde(default = "default_postings_source")]
+    pub postings_source: String,
+    /// Whether a trained ANN graph is published for this space.
+    #[serde(default)]
+    pub ann_trained: bool,
+    /// Ratio of dead slots `(len - live) / len`, `0.0` for an empty store.
+    #[serde(default)]
+    pub garbage_ratio: f64,
+    /// Number of live points visible to this space.
+    #[serde(default)]
+    pub live_count: u64,
+}
+
+fn default_postings_source() -> String {
+    "none".to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

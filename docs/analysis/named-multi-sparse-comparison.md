@@ -2,7 +2,7 @@
 
 本文对比 simvec 原生存储与 Qdrant 在**命名向量（named vectors）、多向量（multivector / late interaction）、稀疏向量（sparse vectors）**三类空间上的存储布局与查询执行逻辑，并给出可执行的差距定性。完整问题清单见 `docs/analysis/named-multi-sparse-issue-list.md`，分阶段修改方案见 `docs/plan/named-multi-sparse-remediation.md`。
 
-> **实施进展（本文保留改动前基线，不回填历史结论）：** 阶段 0–2 已实现，其中“空间配置粒度”“物理布局”“Multi 存储”“部分 F/P/C-2 能力差距”已按方案落地——`index`/`quantization` 下沉到每空间、named 改为列式 `points.bin`、Multi kind 集合接入 `MultiArena`、DBSF 与 fused offset 修复。named collection 内的 Multi 空间也已接入 `MultiArena`（本次后续增强，含稳定的 per-space arena slot 与容量复用）。仍为基线的有：Dense named ANN 每次 checkpoint 全量重建、Sparse 查询规划器与 postings v2、过滤字段索引与后台压实、Multi ANN/量化（阶段 3–5）。逐项状态见 `docs/plan/named-multi-sparse-remediation.md` 的“实施状态”。
+> **实施进展（本文保留改动前基线，不回填历史结论）：** 逐项落地状态以代码为唯一事实源，不在本文写死完成/未完成断言。查询入口：`docs/plan/named-multi-sparse-status-audit.md`（落地核查）、`docs/plan/design/README.md`（细化设计与决策）、`docs/plan/remaining-work-plan.md`（当前执行方案与实时状态表）。本文对比分析本身仍是基线证据，供上述方案引用。
 
 > 基线：simvec `57fc0cf`，Qdrant `23065a0`（v1.20.2，depth=1）。执行前已按仓库 `AGENTS.md` 的项目规范确认命令边界、存储布局、WAL/生成代提交契约和 score 契约；本文结论以代码为准，不采信过期文档描述。
 >

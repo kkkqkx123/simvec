@@ -9,8 +9,10 @@
 pub(crate) mod hnsw;
 pub(crate) mod kmeans;
 pub(crate) mod persist;
+pub(crate) mod vector_access;
 
 pub(crate) use hnsw::HnswIndex;
+pub(crate) use vector_access::{MmapVectorAccess, VectorAccess};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

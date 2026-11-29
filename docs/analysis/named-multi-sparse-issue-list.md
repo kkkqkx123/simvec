@@ -2,7 +2,7 @@
 
 本文是 `docs/analysis/named-multi-sparse-comparison.md` 的执行输入。每条问题带证据、影响和可验收标准；分阶段落地顺序见 `docs/plan/named-multi-sparse-remediation.md`。
 
-> **实施进展（本文保留基线证据与行号，不回填）：** 阶段 0–2 已实现，覆盖 F-1、F-2、P-2、C-1、C-2、C-4 及 C-3 存储部分、P-6；F-3 仅做最小修复（过滤下扩宽未做深修）。C-3 的存储部分已进一步补齐：named collection 内的 Multi 空间也接入 `MultiArena`（容量复用 + 稳定 arena slot）。F-3 深修、P-1、P-3~P-5、P-7、O-1、C-5、C-3 的 ANN/量化部分、D-1~D-3 仍待阶段 3–6。逐项状态与回归测试见 `docs/plan/named-multi-sparse-remediation.md` 的“实施状态”。
+> **实施进展（本文保留基线证据与行号，不回填）：** 逐项落地状态以代码为唯一事实源，不在本文写死完成/未完成断言（尤其旧版本曾误记 F-3 已做最小修复，实际长期未兑现，现已按 `remaining-work-plan.md` 切片 A 真正实现）。查询入口：`docs/plan/named-multi-sparse-status-audit.md`、`docs/plan/design/README.md`、`docs/plan/remaining-work-plan.md`。本文问题清单本身仍是基线证据与验收标准，供上述方案引用。
 
 基线：simvec `57fc0cf` / Qdrant `23065a0`（v1.20.2）。证据 `src/…:行号` 为 simvec，`lib/…:行号` 为 Qdrant。
 

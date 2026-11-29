@@ -37,6 +37,7 @@ mod lifecycle;
 mod read;
 mod score;
 mod state;
+mod vector_access;
 mod write;
 
 pub(crate) use self::score::score_pair_with_norm;
@@ -212,6 +213,56 @@ impl NamedStore {
     pub fn is_poisoned(&self) -> bool {
         self.generation_poisoned
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Per-space durability/health snapshot for operational diagnostics.
+    /// Reads immutable handles plus a short lock of the in-memory state; no
+    /// disk I/O. Water marks are bounded by the generation lsn.
+    pub fn space_status(&self) -> std::collections::BTreeMap<String, crate::types::SpaceStatus> {
+        let mut out = std::collections::BTreeMap::new();
+        let lsn = self.generation.read().lsn();
+        let inner = self.inner.lock();
+        let len = inner.points.len() as u64;
+        let live = inner.live_count;
+        let garbage = if len == 0 {
+            0.0
+        } else {
+            (len.saturating_sub(live)) as f64 / len as f64
+        };
+        let ann = self.ann.load();
+        let postings = self.postings.load();
+        for (name, meta) in &self.spaces {
+            let ann_trained = ann
+                .get(name)
+                .map(|index| index.is_trained())
+                .unwrap_or(false);
+            let postings_source = match meta.kind {
+                crate::types::VectorKind::Sparse => postings
+                    .get(name)
+                    .map(|p| {
+                        if p.was_restored() {
+                            "disk"
+                        } else {
+                            "rebuilt"
+                        }
+                    })
+                    .unwrap_or("none")
+                    .to_string(),
+                _ => "none".to_string(),
+            };
+            out.insert(
+                name.clone(),
+                crate::types::SpaceStatus {
+                    kind: meta.kind.as_name().to_string(),
+                    persisted_lsn: lsn,
+                    postings_source,
+                    ann_trained,
+                    garbage_ratio: garbage,
+                    live_count: live,
+                },
+            );
+        }
+        out
     }
 
     fn ensure_not_poisoned(&self) -> Result<()> {

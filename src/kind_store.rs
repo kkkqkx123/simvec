@@ -54,6 +54,7 @@ mod state;
 mod write;
 
 pub(crate) use self::score::apply_idf_weights;
+pub(crate) use self::score::MultiQueryScorer;
 pub(crate) use self::score::prefer_posting_scan;
 #[allow(unused_imports)]
 pub(crate) use self::score::score_view;
@@ -151,6 +152,46 @@ impl KindStore {
     pub fn is_poisoned(&self) -> bool {
         self.generation_poisoned
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Single-space durability/health snapshot for operational diagnostics.
+    /// A kind collection holds exactly one implicit space, keyed by
+    /// its kind name. No disk I/O; water marks bounded by generation lsn.
+    pub fn space_status(&self) -> std::collections::BTreeMap<String, crate::types::SpaceStatus> {
+        let mut out = std::collections::BTreeMap::new();
+        let lsn = self.generation.read().lsn();
+        let inner = self.inner.lock();
+        let len = inner.points.len() as u64;
+        let live = inner.live_count;
+        let garbage = if len == 0 {
+            0.0
+        } else {
+            (len.saturating_sub(live)) as f64 / len as f64
+        };
+        let postings_source = match self.kind {
+            crate::types::VectorKind::Sparse => {
+                if self.postings.load().was_restored() {
+                    "disk"
+                } else {
+                    "rebuilt"
+                }
+            }
+            _ => "none",
+        }
+        .to_string();
+        out.insert(
+            self.kind.as_name().to_string(),
+            crate::types::SpaceStatus {
+                kind: self.kind.as_name().to_string(),
+                persisted_lsn: lsn,
+                postings_source,
+                // kind collections (sparse/multi) never publish an ANN graph.
+                ann_trained: false,
+                garbage_ratio: garbage,
+                live_count: live,
+            },
+        );
+        out
     }
 
     /// (bytes, offset records) of the multi arena, for diagnostics/tests.

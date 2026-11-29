@@ -144,6 +144,10 @@ pub struct Vectors {
 
 impl Vectors {
     /// Create the first physical segment of a new generation (default f32).
+    /// Kept as the convenience wrapper for callers that need plain f32; the
+    /// dense store uses `create_with_dtype` and named ANN no longer keeps a
+    /// vector copy.
+    #[allow(dead_code)]
     pub fn create(dir: &Path, dim: usize, segment_slots: u32) -> Result<Self> {
         Self::create_with_dtype(dir, dim, segment_slots, VectorDtypeMeta::default())
     }
