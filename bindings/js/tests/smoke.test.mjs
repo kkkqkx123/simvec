@@ -41,6 +41,16 @@ describe("simvec js binding smoke", () => {
     const queryHits = engine.search("docs", { vector: [1, 0, 0, 0], limit: 5 });
     assert.equal(queryHits.length, 2);
 
+    // Range via JSON and the extended vector-search symbol.
+    const ranged = engine.search("docs", {
+      vector: [1, 0, 0, 0],
+      limit: 5,
+      search_mode: { Range: { radius: 0, max_results: 1 } },
+    });
+    assert.equal(ranged.length, 1);
+    const ex = engine.searchVectorEx("docs", [1, 0, 0, 0], { limit: 5, maxResults: 1 });
+    assert.equal(ex.length, 1);
+
     const point = engine.get("docs", "1");
     assert.deepEqual(point.vector, [1, 0, 0, 0]);
 

@@ -77,6 +77,23 @@ func TestLifecycle(t *testing.T) {
 		t.Fatalf("unexpected top payload: %v", hits[0]["payload"])
 	}
 
+	// Range via JSON and the extended search symbol cap the result set.
+	ranged, err := engine.Search("docs", map[string]any{
+		"vector": []float32{1, 0, 0, 0},
+		"limit": 5,
+		"search_mode": map[string]any{"Range": map[string]any{"radius": 0, "max_results": 1}},
+	})
+	must(t, err)
+	if len(ranged) != 1 {
+		t.Fatalf("unexpected Range hit count: %d", len(ranged))
+	}
+	exHits, err := engine.SearchVectorEx("docs", []float32{1, 0, 0, 0},
+		&SearchOptions{Limit: 5, MaxResults: 1, WithPayload: true}, nil)
+	must(t, err)
+	if len(exHits) != 1 {
+		t.Fatalf("unexpected SearchVectorEx hit count: %d", len(exHits))
+	}
+
 	queryHits, err := engine.Search("docs", map[string]any{"vector": []float32{1, 0, 0, 0}, "limit": 5})
 	must(t, err)
 	if len(queryHits) != 2 {

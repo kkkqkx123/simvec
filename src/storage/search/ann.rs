@@ -41,7 +41,8 @@ impl CollectionStore {
             }
             let candidates = self.merge_pending(candidates, pending, query, snap);
             let results = self.finish_candidates(candidates, query, snap)?;
-            if query.filter.is_none() || results.len() >= query.limit || nprobe >= cap {
+            let wanted = query.effective_limit();
+            if query.filter.is_none() || results.len() >= wanted || nprobe >= cap {
                 return Ok(results);
             }
             self.metrics
@@ -186,8 +187,9 @@ impl CollectionStore {
         let candidates = self.merge_pending(candidates, pending, query, snap);
         let candidates = self.rescore_exact(candidates, do_rescore, query, snap);
         let results = self.finish_candidates(candidates, query, snap)?;
+        let wanted = query.effective_limit();
         if query.filter.is_none()
-            || results.len() >= query.limit
+            || results.len() >= wanted
             || ef >= snap.hnsw_segments[0].index.node_count()
         {
             self.metrics
@@ -202,7 +204,7 @@ impl CollectionStore {
         let candidates = self.merge_pending(candidates, pending, query, snap);
         let candidates = self.rescore_exact(candidates, do_rescore, query, snap);
         let results = self.finish_candidates(candidates, query, snap)?;
-        if results.len() >= query.limit || ef >= snap.hnsw_segments[0].index.node_count() {
+        if results.len() >= wanted || ef >= snap.hnsw_segments[0].index.node_count() {
             self.metrics
                 .record_search(SearchPath::Hnsw, true, started.elapsed());
             return Ok(results);

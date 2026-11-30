@@ -56,6 +56,7 @@ impl CollectionStore {
     /// path-independent.
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchResult>> {
         query.validate_nonempty()?;
+        query.validate_thresholds()?;
         let started = Instant::now();
         // Take the metadata and all per-file views inside one read-lock
         // acquisition so a concurrent background compaction (which swaps

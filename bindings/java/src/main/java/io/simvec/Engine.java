@@ -321,6 +321,29 @@ public final class Engine implements AutoCloseable {
                 withPayload, withVector);
     }
 
+    /**
+     * Extended vector search. {@code hasScoreThreshold} is authoritative: when
+     * false, {@code scoreThreshold} is ignored (so negative bounds are
+     * expressible). {@code maxResults > 0} enables a Range cap.
+     */
+    public synchronized List<Map<String, Object>> searchVectorEx(String collection, float[] vector,
+            long limit, long offset, boolean hasScoreThreshold, float scoreThreshold,
+            long maxResults, boolean withPayload, boolean withVector, Object filter) {
+        long h = requireOpen();
+        byte[][] out = new byte[1][];
+        check(NativeLib.nSearchVectorEx(h, utf8(collection), vector, limit, offset,
+                hasScoreThreshold, scoreThreshold, maxResults, withPayload, withVector,
+                json(filter), out), h);
+        return readMapList(out[0]);
+    }
+
+    public synchronized List<Map<String, Object>> searchVectorEx(String collection, double[] vector,
+            long limit, long offset, boolean hasScoreThreshold, float scoreThreshold,
+            long maxResults, boolean withPayload, boolean withVector, Object filter) {
+        return searchVectorEx(collection, toFloat32(vector), limit, offset, hasScoreThreshold,
+                scoreThreshold, maxResults, withPayload, withVector, filter);
+    }
+
     public synchronized Map<String, Object> get(String collection, String id) {
         long h = requireOpen();
         byte[][] out = new byte[1][];

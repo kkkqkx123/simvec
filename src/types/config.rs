@@ -174,6 +174,7 @@ impl CollectionConfig {
                     distance,
                     modifier: _,
                     datatype,
+                    ..
                 } => {
                     validate_sparse_distance(*distance).map_err(|e| {
                         VectorSearchError::InvalidConfig(format!("space {name:?}: {e}"))

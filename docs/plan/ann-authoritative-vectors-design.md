@@ -124,3 +124,77 @@ pub(crate) trait VectorAccess: Sync {
 | H2 SpaceAnn 去双份 | ☑ 已完成并验证 | `SpaceAnn` 无 `vectors` 字段；`rebuild_probe_and_reopen_without_vectors_file` 断言无 `ann/vectors.bin` |
 | H3 增量 insert/heal | ☑ 已完成并验证 | `named_store/write.rs` 接线 `sync_ann_incremental`；`incremental_insert_and_delete_affect_probe` + `named_dense_space_incremental_ann_without_checkpoint` |
 | H4 文档 + 全量验证 | ☑ 已完成并验证 | 本文件 + `AGENTS.md` + `remaining-work-plan.md` 回写；`cargo test --offline -p simvec`、`--features c_api`、CLI 测试全绿 |
+
+---
+
+## 9. K-3b：patch 保持槽位稳定（原地更新）—— 已实现
+
+> 对应 `named-multi-sparse-ijk-plan.md §5.3`。本文回答计划要求的三个问题并记录实际落地。
+> 状态：**已实现并验证**（与 K-3a 的 `update_slot`、ANN `replace_point`、K-1 的 mmap 同批交付）。
+> 本轮未做的计划子项在 §9.6 如实列出。
+
+### 9.1 背景与动机
+
+当前 `apply_patch`（`src/named_store/lifecycle.rs:1470`）走"新槽 + 墓碑旧槽"：每次 patch 分配
+`inner.points.len()` 新槽，把**每个**含 postings 的稀疏空间在新槽上重新倒排（`:1509-1523`）。
+因为 postings 按槽寻址，即使只改一个 payload 字段也要重倒排所有稀疏空间。K-3a 的
+`Postings::update_slot` 已把单次倒排降到 O(旧 nnz + 新 nnz)，但只要 patch 仍换槽，空间数
+这项就消不掉。K-3b 让 patch 保持槽号不变，从而"未 patch 的空间零工作"。
+
+### 9.2 三个问题的最终答案
+
+**问题 1：并发读的原子性。** 结论：**可接受**。原地改 `inner.points[slot].blobs` 在写锁
+（`gate`）下进行；读者持旧 `inner` 快照时仍导向旧 blob 引用，而 blob 是 append-only
+（`segmented_blobs.rs` / `point_blobs.rs` 只追加不原地改写），旧字节在快照存活期间不被回收。
+这与现有 payload 原地更新（`lifecycle.rs:1252-1264`）的既成事实完全同构。前提（blob 永不
+原地改写）当前成立，须在代码注释中固化，任何未来对 blob 的 in-place 写入都会破坏此 ADR。
+
+**问题 2：WAL 重放的确定性。** 结论：**确定**。patch 的槽位由 `reverse[id]` 决定，而 `reverse`
+由 upsert 序列确定，与"本次是否分配新槽"无关。原地路径不改 `reverse`、不改 `next_slot`，
+因此在线执行与 WAL 重放走到同一 `reverse[id]` 槽号，最终状态逐点相同。验收
+`patch_replay_is_deterministic` 正是锁这条。
+
+**问题 3：压实与 `next_slot` 的耦合。** 结论：**成立**。`slots_hash`（ANN 行集哈希）与
+`remap_topology`（A14）只看活槽集合，不看 `next_slot` 的增长方式。patch 不再推进
+`next_slot` 后，`next_slot` 仅由 upsert 推进；压实重排槽位仍按 `old_to_new` 迁移拓扑。
+垃圾比判据从"槽比"改为"字节比"：`blob_garbage_bytes` 已存在，正好替代
+`(len-live)/len`（原 D16 的槽比在原地路径下会因 `len` 不再增长而失真）。
+
+### 9.3 实际落地的符号清单
+
+| 文件:符号 | 改动 |
+|---|---|
+| `named_store/lifecycle.rs::apply_patch` | 返回 `Result<Option<u32>>`；不再分配新槽、不再 tombstone/不再 push。`store_space()` 追加新 blob 后原地改 `inner.points[slot].blobs` / `arena_slots`；`live_count`/`next_slot`/`reverse` 均不变。返回 `Some(slot)` 仅当有 dense 空间变更（供 ANN 重链） |
+| 同上，稀疏分支 | patch 前先从旧 blob 解出旧 term 集（`view_space`→`VectorView::Sparse`），仅对被 patch 的稀疏空间调 `Postings::update_slot(slot, old_terms, new_terms, values)`；未 patch 空间零工作、零倒排 |
+| `storage/postings.rs::update_slot` | 从原"仅改 pending"升级为完整差分：物化 mmap 字典 → 对旧 term 的已 flush 记录按 `(slot, old_terms)` 物理重写去掉陈旧 posting → 清 pending 旧值 → upsert 新值 → `refresh_doc_freq_flushed` 重算 df →（Mmap 模式）重发 dict.bin 并清空堆表。幂等、重放确定 |
+| `storage/postings.rs::rewrite_bucket_excluding` | 由 `rewrite_bucket` 改造，支持 `exclude: Option<(slot, terms)>`：只从列出的 term 去掉该 slot，共享 bucket 的其它 term 不动 |
+| `index/hnsw/build.rs::replace_point_with_access` + `connect_slot` | 把 insert 的连接阶段抽成 `connect_slot`；`replace_point_with_access` 先 `heal_deleted_with_access`（摘除旧邻接与入边）再用新向量按原 level 重连，`node_count` 不变、entry 不移动。写锁下完成 |
+| `storage/space_ann.rs::replace_point` | 暴露替换入口：重写量化码 + 调 `replace_point_with_access`；row-set 未变，故 `graph_hash` 不动 |
+| `named_store/vector_access.rs::sync_ann_incremental` | 新增 `replace: &[u32]` 参数；对 replace 槽调 `index.replace_point`（取新 blob 的权威向量） |
+| `named_store/write.rs::commit_records_locked` | `PatchNamedVectors` 分支改为收集 `ann_replace`（不再 insert+heal）；调用 `sync_ann_incremental(insert, heal, replace)` |
+
+### 9.4 验收（全部通过）
+
+| 测试 | 判据 | 结果 |
+|---|---|---|
+| `patch_keeps_slot_live_count_and_updates_postings` | `reverse[id]`/`live_count`/点数不变；旧 term 不命中、新 term 命中、未 patch 空间仍在 | ✅ |
+| `patch_does_not_reinvert_untouched_spaces` | 5 个稀疏空间只 patch 1 个：被 patch 空间旧 term df=0、新 term df=1；其余 4 个 df 不变 | ✅ |
+| `patch_relinks_ann_node_in_place` | HNSW patch 后 `node_count` 不变、新向量位置 ANN 命中 p0 | ✅ |
+| `patch_replay_is_deterministic` | 在线 patch 与 `apply_records(PatchNamedVectors)` 重放逐 term 结果相同 | ✅ |
+| `named_patch_reallocates_the_point_and_its_postings`（既有） | 陈旧 posting 不再产生幽灵命中 | ✅ |
+| 回归 | lib 506、`--features c_api` 516、CLI、`concurrency_test`/`recovery_test` 全绿 | ✅ |
+
+### 9.5 回退
+
+本轮与 I/J/K1/K2/K3a 合并为单个提交。语义回退点：把 `apply_patch` 恢复为"新槽 + 墓碑旧槽 +
+全量重倒排"即可，`update_slot` / `replace_point_with_access` 在无调用者时保留无害。
+
+### 9.6 本轮未做的计划子项（如实标注）
+
+- `engine/maintenance.rs::needs_compaction` 的垃圾比未从"槽比"改为"字节比"（`blob_garbage_bytes`）。
+  当前原地 patch 不再推进 `next_slot`，故旧槽比判据对纯 patch 负载可能偏保守（少触发压实），
+  但不影响正确性；阈值行为保持不变。
+- patch 时若目标 dense 空间量化/图未就绪的 `mark_needs_rebuild` 降级路径未单独实现：
+  `sync_ann_incremental` 对已训练图做 `replace_point`，未训练图本就跳过并在 checkpoint 重建，
+  语义等价，但没有一个显式的降级标记分支。
+- 上述两项均不属 §5.3 验收判据，可在后续独立提交补齐。

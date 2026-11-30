@@ -148,6 +148,8 @@ impl KindStore {
 impl KindStore {
     /// Exact-scan top-k search over the collection.
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchResult>> {
+        query.validate_nonempty()?;
+        query.validate_thresholds()?;
         let started = std::time::Instant::now();
         let (space, data) = query.single_target()?;
         if space != crate::types::DEFAULT_VECTOR_NAME {

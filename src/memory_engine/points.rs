@@ -83,6 +83,7 @@ impl MemoryEngine {
     /// Kernel dispatch degrades to the scalar baseline on wasm32.
     pub fn search(&self, collection: &str, query: &SearchQuery) -> Result<Vec<SearchResult>> {
         query.validate_nonempty()?;
+        query.validate_thresholds()?;
         if query.vectors.len() != 1
             || query.vectors[0].space != crate::types::DEFAULT_VECTOR_NAME
             || query.vectors[0].data.kind() != crate::types::VectorKind::Dense
@@ -112,7 +113,7 @@ impl MemoryEngine {
                 }
                 let dist = distance(c.config.distance, query.primary_vector(), point.vector());
                 let score = to_score(c.config.distance, dist);
-                if let Some(threshold) = query.score_threshold {
+                if let Some(threshold) = query.score_threshold() {
                     if score < threshold {
                         continue;
                     }

@@ -44,6 +44,19 @@ class Engine:
         with_payload: bool = ...,
         with_vector: bool = ...,
     ) -> list[dict[str, Any]]: ...
+    def search_vector_ex(
+        self,
+        collection: str,
+        vector: Sequence[float],
+        limit: int = ...,
+        offset: int = ...,
+        has_score_threshold: bool = ...,
+        score_threshold: float = ...,
+        max_results: int = ...,
+        with_payload: bool = ...,
+        with_vector: bool = ...,
+        query_filter: dict[str, Any] | None = ...,
+    ) -> list[dict[str, Any]]: ...
     def get(self, collection: str, point_id: str | int) -> dict[str, Any]: ...
     def count(self, collection: str) -> int: ...
     def count_by_filter(self, collection: str, query_filter: dict[str, Any]) -> int: ...

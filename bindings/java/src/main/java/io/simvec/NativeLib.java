@@ -141,6 +141,10 @@ final class NativeLib {
             byte[] filterJson, float scoreThreshold, boolean withPayload, boolean withVector,
             byte[][] out);
 
+    static native int nSearchVectorEx(long handle, byte[] collection, float[] vector, long limit,
+            long offset, boolean hasScoreThreshold, float scoreThreshold, long maxResults,
+            boolean withPayload, boolean withVector, byte[] filterJson, byte[][] out);
+
     static native int nGet(long handle, byte[] collection, byte[] id, byte[][] out);
 
     static native int nCount(long handle, byte[] collection, long[] out);

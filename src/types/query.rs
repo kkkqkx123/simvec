@@ -11,6 +11,9 @@ pub const DEFAULT_WITH_PAYLOAD: bool = true;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SearchMode {
+    /// Exactly `k` results, ignoring every score threshold. Equivalent to
+    /// `limit = k ∧ score_threshold = None`; on exact-scan (named/kind)
+    /// collections it is simply an alias of `KNN`.
     TopK(usize),
     /// HNSW-style kNN search; `ef_search` is the only recall knob remote
     /// (Qdrant) backends honor — `nprobe` is ignored there.
@@ -283,6 +286,36 @@ impl SearchQuery {
         Ok(())
     }
 
+    /// Reject non-finite score bounds at every store entry.
+    ///
+    /// JSON/protobuf inputs are structurally finite (no `NaN`/`Infinity`
+    /// literals in either format), but the C ABI and CLI pass raw `f32`
+    /// values, so a non-finite bound can reach the Rust boundary. Validating
+    /// here — once, at the store entry — gives JSON, C ABI and CLI callers the
+    /// same guard without trusting each transport to pre-check.
+    ///
+    /// `score_threshold()` is the effective bound: on `Range` it is `radius`,
+    /// otherwise the `score_threshold` field (and `None` for `TopK`, whose
+    /// contract is "ignore thresholds"). A `Range` radius is checked a second
+    /// time under its own message because existing tests pin that wording.
+    pub fn validate_thresholds(&self) -> Result<()> {
+        if let Some(SearchMode::Range { radius, .. }) = &self.search_mode {
+            if !radius.is_finite() {
+                return Err(VectorSearchError::InvalidConfig(
+                    "range radius must be finite".to_string(),
+                ));
+            }
+        }
+        if let Some(threshold) = self.score_threshold() {
+            if !threshold.is_finite() {
+                return Err(VectorSearchError::InvalidConfig(
+                    "score threshold must be finite".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The first query vector; dense paths always use this one.
     pub fn primary(&self) -> &VectorData {
         &self.vectors[0].data
@@ -400,6 +433,10 @@ impl SearchQuery {
     pub fn score_threshold(&self) -> Option<f32> {
         match &self.search_mode {
             Some(SearchMode::Range { radius, .. }) => Some(*radius),
+            // `TopK(n)` means "exactly n, ignore every threshold" — it must
+            // not inherit a stray `score_threshold` the caller happened to
+            // set, which would contradict its contract.
+            Some(SearchMode::TopK(_)) => None,
             _ => self.score_threshold,
         }
     }
@@ -493,16 +530,15 @@ impl SearchResult {
 /// So `Range` on an exact-scan collection is bit-for-bit the same contract as
 /// on a dense collection, which is what makes it safe to admit here.
 ///
-/// `SearchMode::TopK` stays rejected: its contract is "ignore every threshold
-/// and return exactly `n`", which the threshold+cap model this path implements
-/// cannot express. Admitting it would hide a semantic difference behind a
-/// whitelist entry. `nprobe` (IVF-only) and per-query `quantization` are also
-/// still dense-only.
+/// `SearchMode::TopK(n)` is admitted: it is just `KNN` with `limit = n` and
+/// every threshold ignored (see [`SearchQuery::score_threshold`]), so the
+/// threshold+cap model here expresses it exactly. `nprobe` (IVF-only) and
+/// per-query `quantization` remain dense-only.
 ///
 /// A non-finite `radius` is rejected for `Range`: `score < +inf` never holds,
 /// so `radius = +inf` would silently return an empty page, and `NaN` makes
-/// every comparison false. Both are caller bugs rather than "no bound" (use
-/// `None` / plain `KNN` for that).
+/// every comparison false. (`validate_thresholds` already rejects it at the
+/// store entry; this is a second line of defence for direct internal callers.)
 pub(crate) fn reject_exact_query_controls(query: &SearchQuery) -> crate::error::Result<()> {
     if let Some(SearchMode::Range { radius, .. }) = &query.search_mode {
         if !radius.is_finite() {
@@ -511,11 +547,9 @@ pub(crate) fn reject_exact_query_controls(query: &SearchQuery) -> crate::error::
             ));
         }
     }
-    let unsupported_mode = matches!(&query.search_mode, Some(SearchMode::TopK(_)));
-    if unsupported_mode || query.nprobe.is_some() || query.quantization.is_some() {
+    if query.nprobe.is_some() || query.quantization.is_some() {
         return Err(VectorSearchError::InvalidConfig(
-            "TopK search mode, nprobe and quantization controls only apply to dense collections"
-                .to_string(),
+            "nprobe and quantization controls only apply to dense collections".to_string(),
         ));
     }
     Ok(())

@@ -805,6 +805,73 @@ func (e *Engine) SearchVector(collection string, vector []float32, limit uint64,
 	return hits, nil
 }
 
+// SearchOptions carries the knobs for SearchVectorEx. HasScoreThreshold is
+// authoritative: when false, ScoreThreshold is ignored entirely (so a
+// negative bound in a Dot/Manhattan collection is expressible). MaxResults>0
+// enables a Range cap.
+type SearchOptions struct {
+	Limit             uint64
+	Offset            uint64
+	HasScoreThreshold bool
+	ScoreThreshold    float32
+	MaxResults        uint64
+	WithPayload       bool
+	WithVector        bool
+}
+
+// SearchVectorEx runs an extended vector query with explicit threshold,
+// offset and Range controls. A nil options pointer falls back to defaults.
+func (e *Engine) SearchVectorEx(collection string, vector []float32, opts *SearchOptions, filter any) ([]map[string]any, error) {
+	var raw []byte
+	var present bool
+	if filter != nil {
+		body, err := jsonBytes(filter)
+		if err != nil {
+			return nil, err
+		}
+		raw, present = body, true
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.handle == nil {
+		return nil, newError(CodeMisuse, "engine is closed")
+	}
+	cCollection := cString(collection)
+	defer C.free(unsafe.Pointer(cCollection))
+	cFilter := cJSONOrNull(raw, present)
+	if cFilter != nil {
+		defer C.free(unsafe.Pointer(cFilter))
+	}
+	data, size := vectorParts(vector)
+	var cOpts *C.simvec_search_options_t
+	if opts != nil {
+		cOpts = &C.simvec_search_options_t{
+			struct_size:          C.uint32_t(unsafe.Sizeof(C.simvec_search_options_t{})),
+			abi_version:          C.uint32_t(1),
+			limit:                C.uint64_t(opts.Limit),
+			offset:               C.uint64_t(opts.Offset),
+			has_score_threshold:  boolToInt(opts.HasScoreThreshold),
+			score_threshold:      C.float(opts.ScoreThreshold),
+			max_results:          C.uint64_t(opts.MaxResults),
+			with_payload:         boolToInt(opts.WithPayload),
+			with_vector:          boolToInt(opts.WithVector),
+		}
+	}
+	var out *C.char
+	code := C.simvec_search_vector_ex(e.handle, cCollection, data, size, cOpts, cFilter, &out)
+	if err := e.fail(code); err != nil {
+		return nil, err
+	}
+	var hits []map[string]any
+	if err := decodeText(out, &hits); err != nil {
+		return nil, err
+	}
+	if hits == nil {
+		hits = []map[string]any{}
+	}
+	return hits, nil
+}
+
 // Get fetches one point by id.
 func (e *Engine) Get(collection, id string) (map[string]any, error) {
 	e.mu.RLock()

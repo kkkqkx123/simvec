@@ -655,3 +655,131 @@ fn snapshot_c_abi_roundtrip() {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+/// `simvec_search_vector_ex` makes "has a threshold" explicit, so a negative
+/// bound in a Dot collection (public scores can be negative) is expressible,
+/// `offset`/`max_results` are honored, and a short `struct_size` stays safe.
+#[test]
+fn c_api_search_options_test() {
+    use super::types::simvec_search_options_t;
+
+    unsafe {
+        let handle = open_engine();
+        let name = cstr("opts");
+        // Dot with an all-ones query and small positive vectors gives scores
+        // that can be negative once a component is negative.
+        let config = cstr(r#"{"vector_size":2,"distance":"Dot","index":"Flat"}"#);
+        assert_eq!(
+            collections::simvec_create_collection(handle, name.as_ptr(), config.as_ptr()),
+            OK
+        );
+        for (id, v) in [("a", [1.0f32, 0.0]), ("b", [-0.25, 0.0]), ("c", [0.5, 0.0])] {
+            let id_c = cstr(id);
+            assert_eq!(
+                write::simvec_upsert(handle, name.as_ptr(), id_c.as_ptr(), v.as_ptr(), v.len(), ptr::null()),
+                OK
+            );
+        }
+
+        let query = [1.0f32, 0.0];
+        let run = |opts: &simvec_search_options_t| -> serde_json::Value {
+            let mut out: *mut c_char = ptr::null_mut();
+            let code = read::simvec_search_vector_ex(
+                handle,
+                name.as_ptr(),
+                query.as_ptr(),
+                query.len(),
+                opts,
+                ptr::null(),
+                &mut out,
+            );
+            assert_eq!(code, OK, "search_vector_ex must succeed");
+            serde_json::from_str(&take_string(out)).unwrap()
+        };
+
+        // No threshold even though score_threshold is negative: nothing is
+        // filtered, so all three points come back.
+        let no_threshold = simvec_search_options_t {
+            has_score_threshold: 0,
+            score_threshold: -1.0,
+            limit: 10,
+            ..Default::default()
+        };
+        let all = run(&no_threshold);
+        assert_eq!(all.as_array().map(Vec::len), Some(3), "has=0 disables the bound");
+
+        // A negative threshold that actually excludes the -0.25 point.
+        let with_threshold = simvec_search_options_t {
+            has_score_threshold: 1,
+            score_threshold: -0.1,
+            limit: 10,
+            ..Default::default()
+        };
+        let filtered = run(&with_threshold);
+        let filtered: Vec<&serde_json::Value> = filtered
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["score"].as_f64().unwrap() >= -0.1)
+            .collect();
+        assert_eq!(filtered.len(), 2, "negative bound keeps only a and c");
+
+        // offset skips the top hit.
+        let paged = simvec_search_options_t {
+            limit: 10,
+            offset: 1,
+            ..Default::default()
+        };
+        assert_eq!(run(&paged).as_array().map(Vec::len), Some(2));
+
+        // max_results caps the result set (Range path).
+        let capped = simvec_search_options_t {
+            limit: 10,
+            max_results: 1,
+            ..Default::default()
+        };
+        assert_eq!(run(&capped).as_array().map(Vec::len), Some(1));
+
+        // A short struct_size must not crash and must use defaults for the
+        // fields it does not cover (first two fields only).
+        let short = simvec_search_options_t {
+            struct_size: (std::mem::offset_of!(simvec_search_options_t, limit)) as u32,
+            ..Default::default()
+        };
+        let short_code = {
+            let mut out: *mut c_char = ptr::null_mut();
+            read::simvec_search_vector_ex(
+                handle,
+                name.as_ptr(),
+                query.as_ptr(),
+                query.len(),
+                &short,
+                ptr::null(),
+                &mut out,
+            )
+        };
+        assert_eq!(short_code, OK, "short struct_size must stay safe");
+
+        // The legacy symbol keeps its "negative = off" behaviour.
+        let mut out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            read::simvec_search_vector(
+                handle,
+                name.as_ptr(),
+                query.as_ptr(),
+                query.len(),
+                10,
+                ptr::null(),
+                -1.0,
+                0,
+                0,
+                &mut out,
+            ),
+            OK
+        );
+        let legacy: serde_json::Value = serde_json::from_str(&take_string(out)).unwrap();
+        assert_eq!(legacy.as_array().map(Vec::len), Some(3));
+
+        close_engine(handle);
+    }
+}

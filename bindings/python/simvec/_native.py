@@ -117,6 +117,35 @@ _lib.simvec_search_vector.argtypes = [
     _c_out_str,
 ]
 _lib.simvec_search_vector.restype = ctypes.c_int
+
+
+class SearchOptions(ctypes.Structure):
+    """Mirror of `simvec_search_options_t` (struct_size/abi_version first)."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("abi_version", ctypes.c_uint32),
+        ("limit", ctypes.c_uint64),
+        ("offset", ctypes.c_uint64),
+        ("has_score_threshold", ctypes.c_int),
+        ("score_threshold", ctypes.c_float),
+        ("max_results", ctypes.c_uint64),
+        ("with_payload", ctypes.c_int),
+        ("with_vector", ctypes.c_int),
+    ]
+
+
+_lib.simvec_search_vector_ex.argtypes = [
+    _engine_p,
+    _c_str,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_size_t,
+    ctypes.POINTER(SearchOptions),
+    _c_str,
+    _c_out_str,
+]
+_lib.simvec_search_vector_ex.restype = ctypes.c_int
+
 _lib.simvec_get.argtypes = [_engine_p, _c_str, _c_str, _c_out_str]
 _lib.simvec_get.restype = ctypes.c_int
 _lib.simvec_count.argtypes = [_engine_p, _c_str, ctypes.POINTER(ctypes.c_uint64)]

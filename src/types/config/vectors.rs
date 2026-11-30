@@ -58,6 +58,52 @@ impl SparseModifier {
     }
 }
 
+/// How a sparse space's term dictionary is held at serving time.
+///
+/// `MutableRam` (the default) keeps the whole `term -> chains` dictionary on
+/// the heap and preserves the historical behaviour. `Mmap` publishes the
+/// dictionary as a fixed-width header array in a memory-mapped file, so a
+/// cold open does not materialise every term. Both paths answer identical
+/// queries; selecting `Mmap` is a pure resource trade-off, never a semantic
+/// change. Derived data — switching back to `MutableRam` needs no migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SparseIndexType {
+    #[default]
+    MutableRam,
+    Mmap,
+}
+
+impl SparseIndexType {
+    pub fn as_name(self) -> &'static str {
+        match self {
+            Self::MutableRam => "mutable_ram",
+            Self::Mmap => "mmap",
+        }
+    }
+}
+
+/// Affine parameters for a sparse space that declares `datatype: uint8`:
+/// `value = (q - zero_point) * scale`, with `q` the stored byte.
+///
+/// Kept as its own serde-carrying type (rather than `distance::dtype::QuantParams`,
+/// which has no serde derives) so it round-trips through both the collection
+/// config JSON and `spaces.json`. Defaults to the identity map, i.e. a byte is
+/// its own value.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SparseDtypeParams {
+    pub scale: f32,
+    pub zero_point: f32,
+}
+
+impl Default for SparseDtypeParams {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            zero_point: 0.0,
+        }
+    }
+}
+
 /// Parameters of a multi-vector space. MaxSim is the only comparison rule,
 /// so there is no comparator knob to configure; reserved capacity is a
 /// resource guard rather than a scoring choice.
@@ -115,6 +161,13 @@ pub enum VectorSpaceConfig {
         /// decoded to f32 on read). Reserved for the compact posting format.
         #[serde(default)]
         datatype: VectorDataType,
+        /// Term-dictionary storage tier. Defaults to `MutableRam`.
+        #[serde(default)]
+        index_type: SparseIndexType,
+        /// Affine params used when `datatype` is `Uint8`. Defaults to identity
+        /// so a byte is its own value when no scale is declared.
+        #[serde(default)]
+        dtype_params: SparseDtypeParams,
     },
 }
 
@@ -158,6 +211,8 @@ impl VectorSpaceConfig {
             distance,
             modifier: SparseModifier::None,
             datatype: VectorDataType::F32,
+            index_type: SparseIndexType::MutableRam,
+            dtype_params: SparseDtypeParams::default(),
         }
     }
 
@@ -171,7 +226,25 @@ impl VectorSpaceConfig {
             distance,
             modifier,
             datatype,
+            index_type: SparseIndexType::MutableRam,
+            dtype_params: SparseDtypeParams::default(),
         }
+    }
+
+    /// Select the term-dictionary storage tier for a sparse space.
+    pub fn with_sparse_index_type(mut self, index_type: SparseIndexType) -> Self {
+        if let Self::Sparse { index_type: slot, .. } = &mut self {
+            *slot = index_type;
+        }
+        self
+    }
+
+    /// Set the affine params for a `Uint8` sparse space.
+    pub fn with_sparse_dtype_params(mut self, dtype_params: SparseDtypeParams) -> Self {
+        if let Self::Sparse { dtype_params: slot, .. } = &mut self {
+            *slot = dtype_params;
+        }
+        self
     }
 
     /// Payload kind derived from the variant. A dense space with multi params
@@ -205,6 +278,22 @@ impl VectorSpaceConfig {
     pub fn sparse_datatype(&self) -> Option<VectorDataType> {
         match self {
             Self::Sparse { datatype, .. } => Some(*datatype),
+            Self::Dense { .. } => None,
+        }
+    }
+
+    /// Sparse term-dictionary storage tier; dense spaces have none.
+    pub fn sparse_index_type(&self) -> Option<SparseIndexType> {
+        match self {
+            Self::Sparse { index_type, .. } => Some(*index_type),
+            Self::Dense { .. } => None,
+        }
+    }
+
+    /// Sparse `Uint8` affine params; dense spaces have none.
+    pub fn sparse_dtype_params(&self) -> Option<SparseDtypeParams> {
+        match self {
+            Self::Sparse { dtype_params, .. } => Some(*dtype_params),
             Self::Dense { .. } => None,
         }
     }
@@ -395,5 +484,32 @@ mod tests {
     fn sparse_modifier_as_name() {
         assert_eq!(SparseModifier::None.as_name(), "none");
         assert_eq!(SparseModifier::Idf.as_name(), "idf");
+    }
+
+    #[test]
+    fn sparse_index_type_round_trips_in_config() {
+        let cfg = VectorSpaceConfig::sparse(DistanceMetric::Dot)
+            .with_sparse_index_type(SparseIndexType::Mmap)
+            .with_sparse_dtype_params(SparseDtypeParams {
+                scale: 0.02,
+                zero_point: 64.0,
+            });
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("Mmap"), "index tier must serialize: {json}");
+        let back: VectorSpaceConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
+        assert_eq!(back.sparse_index_type(), Some(SparseIndexType::Mmap));
+        assert_eq!(
+            back.sparse_dtype_params(),
+            Some(SparseDtypeParams {
+                scale: 0.02,
+                zero_point: 64.0
+            })
+        );
+        // Old configs that omit the new fields default to MutableRam + identity.
+        let legacy: VectorSpaceConfig =
+            serde_json::from_str(r#"{"kind":"Sparse","distance":"Dot"}"#).unwrap();
+        assert_eq!(legacy.sparse_index_type(), Some(SparseIndexType::MutableRam));
+        assert_eq!(legacy.sparse_dtype_params(), Some(SparseDtypeParams::default()));
     }
 }

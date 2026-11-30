@@ -188,6 +188,8 @@ impl NamedStore {
     /// Exact-scan search. A query with multiple named targets fuses their
     /// per-space rankings with reciprocal rank fusion.
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchResult>> {
+        query.validate_nonempty()?;
+        query.validate_thresholds()?;
         if query.vectors.len() > 1 {
             return self.search_fused(query);
         }

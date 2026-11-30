@@ -62,7 +62,10 @@ impl CollectionStore {
             let qq = quant.encode_query(query.primary_vector(), metric)?;
             (bytes, snap, oversample, rescore, qq)
         };
-        let k = query.offset.unwrap_or(0).saturating_add(query.limit);
+        let k = query
+            .offset
+            .unwrap_or(0)
+            .saturating_add(query.effective_limit());
         let quant_k = (k * oversample).min(next_slot as usize).max(k);
 
         let heap: BinaryHeap<std::cmp::Reverse<ScoredSlot>> = (0..next_slot as u32)

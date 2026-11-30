@@ -36,14 +36,17 @@ impl NamedStore {
     /// Incrementally maintain every dense space's ANN graph for the slots
     /// touched by a committed write batch. `insert` slots are freshly
     /// written points; `heal` slots are newly tombstoned (overwritten or
-    /// deleted) points. Only trained graphs are updated; an untrained space
-    /// is rebuilt at the next checkpoint. All work happens under the caller's
-    /// `inner` lock so the authoritative vectors are stable.
+    /// deleted) points; `replace` slots are in-place patches whose vector
+    /// changed but whose slot stayed stable (K-3b). Only trained graphs are
+    /// updated; an untrained space is rebuilt at the next checkpoint. All
+    /// work happens under the caller's `inner` lock so the authoritative
+    /// vectors are stable.
     pub(super) fn sync_ann_incremental(
         &self,
         inner: &Inner,
         insert: &[u32],
         heal: &[u32],
+        replace: &[u32],
     ) {
         if self.ann.load().is_empty() {
             return;
@@ -67,6 +70,11 @@ impl NamedStore {
             }
             for &slot in heal {
                 index.delete_point(slot, &access);
+            }
+            for &slot in replace {
+                if let Some(vector) = access.get(slot as u64) {
+                    index.replace_point(slot, &vector, &access);
+                }
             }
         }
     }

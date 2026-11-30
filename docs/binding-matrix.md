@@ -1,8 +1,9 @@
 # 绑定功能矩阵：C API / Python / JavaScript / Go / Java / R / WASM
 
-统计口径：C 侧以 `include/simvec.h` 与 `src/c_api` 对照为准，两者一致，共 58 个导出函数
-（`grep -oE "simvec_[a-z_]+" include/simvec.h | sort -u` 得到 60 个标识符，其中 `simvec_engine_t`
-与 `simvec_error_code_t` 是类型名，不计入函数数）。
+统计口径：C 侧以 `include/simvec.h` 与 `src/c_api` 对照为准，两者一致，共 59 个导出函数
+（`grep -oE "simvec_[a-z_]+" include/simvec.h | sort -u` 得到 62 个标识符，其中 `simvec_engine_t`、
+`simvec_error_code_t` 与 `simvec_search_options_t` 是类型名，不计入函数数）。新增的
+`simvec_search_vector_ex` 与旧 `simvec_search_vector` 并存（后者委托前者，行为不变）。
 Python 侧看 `bindings/python/simvec/engine.py` 的 `Engine` 方法与 `_native.py` 的签名声明。
 JavaScript 侧看 `bindings/js/src/engine.js` 的 `Engine` 方法与 `native.js` 的签名声明。
 Go 侧看 `bindings/go/engine.go` 的 `Engine` 方法。
@@ -81,7 +82,9 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 | 能力 | C API | Python Engine | JS Engine | Go Engine | Java Engine | R |
 |---|---|---|---|---|---|---|
 | 通用查询 | `simvec_search` | `search`，查询字典透传为 JSON | `search`，查询对象透传为 JSON | `Search`，查询映射透传为 JSON | `search`，查询映射透传为 JSON | `simvec_search`，查询列表透传为 JSON |
+| Range 检索（经 JSON 查询） | `simvec_search`，`search_mode.Range` | `search`，传入 `search_mode` | 同左 | 同左 | 同左 | 同左；五端均可传，无需新符号 |
 | 向量快捷查询 | `simvec_search_vector` | `search_vector`，含过滤器、分数阈值、载荷与向量开关 | `searchVector`，参数语义相同 | `SearchVector`，参数语义相同 | `searchVector`，参数语义相同 | `simvec_search_vector`，参数语义相同 |
+| 扩展向量查询 | `simvec_search_vector_ex` | `search_vector_ex`，显式 `has_score_threshold`、负阈值、`offset`、`max_results` | `searchVectorEx`，语义相同 | `SearchVectorEx`，语义相同 | `searchVectorEx`，语义相同 | `simvec_search_vector_ex`，语义相同 |
 | 单点读取 | `simvec_get` | `get` | `get` | `Get` | `get` | `simvec_get` |
 | 计数 | `simvec_count` | `count` | `count` | `Count` | `count` | `simvec_count`，以双精度返回 |
 | 过滤计数 | `simvec_count_by_filter` | `count_by_filter`，返回匹配数 | `countByFilter`，返回匹配数 | `CountByFilter`，返回匹配数 | `countByFilter`，返回匹配数 | `simvec_count_by_filter`，以双精度返回匹配数 |
@@ -301,7 +304,7 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 
 ## Go 绑定对照
 
-Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 58 个导出函数，逐一映射，
+Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 59 个导出函数，逐一映射，
 方法命名按 Go 首字母大写驼峰改写，语义与 Python 和 JavaScript 两绑定一致：
 存在性查询返回布尔值，删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
 过滤删除与压缩返回计数，查询与读取返回解析后的通用结构，默认配置未设置时返回空。
@@ -321,7 +324,7 @@ Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 58 个导出函数，�
 
 ## Java 绑定对照
 
-Java 绑定（`bindings/java`，JNI 薄封装）覆盖 58 个导出函数中的 57 个，唯一缺口是
+Java 绑定（`bindings/java`，JNI 薄封装）覆盖 59 个导出函数中的 58 个，唯一缺口是
 `simvec_update_named_vectors`（JNI 层尚未提供 `nUpdateNamedVectors`），
 方法命名按 Java 首字母小写驼峰改写，语义与 Python、JavaScript、Go 绑定一致：
 存在性查询返回布尔值，删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
@@ -345,7 +348,7 @@ Java 绑定（`bindings/java`，JNI 薄封装）覆盖 58 个导出函数中的 
 
 ## R 绑定对照
 
-R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖 58 个导出函数中的 57 个，
+R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖 59 个导出函数中的 58 个，
 缺口同为 `simvec_update_named_vectors`，其余函数命名按 R 小写下划线风格改写为 `simvec_*`，
 语义与 Python、JavaScript、Go、Java 绑定一致：存在性查询返回逻辑值，
 删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，

@@ -122,8 +122,12 @@ pub struct KindStore {
     dtype_params: crate::storage::spaces_meta::DtypeParams,
     /// Sparse query-weight modifier (None/Idf); `None` for Multi.
     modifier: crate::types::SparseModifier,
-    /// Sparse posting-weight datatype (F32/F16); F32 for Dense/Multi.
+    /// Sparse posting-weight datatype (F32/F16/Uint8); F32 for Dense/Multi.
     sparse_datatype: crate::types::VectorDataType,
+    /// Sparse term-dictionary tier; `MutableRam` for Dense/Multi.
+    sparse_index_type: crate::types::SparseIndexType,
+    /// Affine params for `Uint8` sparse posting weights.
+    sparse_dtype_params: crate::types::SparseDtypeParams,
     inner: Mutex<Inner>,
     wal: Wal,
     /// Engine-level storage tuning this collection was opened with.

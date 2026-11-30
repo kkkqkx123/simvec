@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VectorSearchError};
 use crate::types::{
-    DistanceMetric, IndexConfig, MultiConfig, QuantizationConfig, SparseModifier, VectorDataType,
-    VectorKind,
+    DistanceMetric, IndexConfig, MultiConfig, QuantizationConfig, SparseDtypeParams,
+    SparseIndexType, SparseModifier, VectorDataType, VectorKind,
 };
 
 /// Affine parameters for an `Uint8` element dtype: `value = (q - zero_point) * scale`.
@@ -41,7 +41,12 @@ use super::snapshot;
 pub(crate) const SPACES_META_FILE: &str = "spaces.json";
 /// v2 adds per-space index/quantization (v1 wrote them but fixed the index to
 /// the collection tier) and the persisted `name -> u16` space index map.
-const SPACES_FORMAT_VERSION: u32 = 2;
+/// v3 adds the sparse term-dictionary tier (`sparse_index_type`) and the
+/// sparse `Uint8` affine params (`sparse_dtype_params`). Both default, so a
+/// v3 manifest written for an all-default collection is behaviour-identical
+/// to v2; the version bump keeps derived postings honest about how they were
+/// encoded (no legacy read path — see AGENTS.md).
+const SPACES_FORMAT_VERSION: u32 = 3;
 
 /// Slots covered by one physical segment of a space.
 ///
@@ -77,10 +82,16 @@ pub(crate) struct SpaceMeta {
     /// Defaults to `None` so manifests written before this field stay readable.
     #[serde(default)]
     pub modifier: SparseModifier,
-    /// Sparse posting-weight datatype (`F32`/`F16`); ignored for dense.
+    /// Sparse posting-weight datatype (`F32`/`F16`/`Uint8`); ignored for dense.
     /// Defaults to `F32`, the historical posting encoding.
     #[serde(default)]
     pub sparse_datatype: VectorDataType,
+    /// Sparse term-dictionary tier; defaults to `MutableRam`.
+    #[serde(default)]
+    pub sparse_index_type: SparseIndexType,
+    /// Affine params for `Uint8` sparse posting weights; identity by default.
+    #[serde(default)]
+    pub sparse_dtype_params: SparseDtypeParams,
     /// Slots per physical segment.
     pub segment_slots: u32,
 }

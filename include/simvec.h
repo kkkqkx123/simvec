@@ -77,6 +77,59 @@ typedef struct simvec_engine_t {
   uint8_t _dummy;
 } simvec_engine_t;
 
+/**
+ * Options for [`crate::c_api::read::simvec_search_vector_ex`].
+ *
+ * `struct_size` / `abi_version` provide forward compatibility: a caller
+ * compiled against an older header fills only the bytes it knows, and the
+ * implementation reads `min(struct_size, sizeof(*options))` fields. This is
+ * why new fields can be appended later without breaking binary callers.
+ *
+ * `has_score_threshold` is the only way to distinguish "no bound" from a
+ * bound that happens to be `0.0` or negative — essential for Dot/Manhattan
+ * collections whose public scores can be negative (the legacy
+ * `simvec_search_vector` encodes "off" as a negative value and therefore
+ * cannot express `score >= -0.5`).
+ */
+typedef struct simvec_search_options_t {
+  /**
+   * Set to `sizeof(simvec_search_options_t)` by the caller.
+   */
+  uint32_t struct_size;
+  /**
+   * ABI version of this structure; currently `1`.
+   */
+  uint32_t abi_version;
+  /**
+   * Page size (number of results to return).
+   */
+  uint64_t limit;
+  /**
+   * Number of leading results to skip.
+   */
+  uint64_t offset;
+  /**
+   * `0` = no score threshold; non-zero = use `score_threshold`.
+   */
+  int has_score_threshold;
+  /**
+   * Lower bound on the (higher-is-better) public score, inclusive.
+   */
+  float score_threshold;
+  /**
+   * `Range` cap (`0` = fall back to `limit`).
+   */
+  uint64_t max_results;
+  /**
+   * Non-zero = echo stored payloads.
+   */
+  int with_payload;
+  /**
+   * Non-zero = echo stored vectors.
+   */
+  int with_vector;
+} simvec_search_options_t;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -409,6 +462,18 @@ int simvec_maintenance_status(struct simvec_engine_t *engine, const char *collec
 /**
  * Run a JSON `SearchQuery`; results come back as a JSON `SearchResult` array.
  *
+ * `query_json` may set `search_mode` to any of three shapes:
+ * - `{"KNN":{"k":10,"ef_search":null}}` — nearest neighbours (the default
+ *   when `search_mode` is absent);
+ * - `{"Range":{"radius":0.5,"max_results":20}}` — keep `score >= radius`,
+ *   returning at most `max_results` (omit `max_results` to fall back to
+ *   `limit`); the bound is inclusive and may be negative for Dot/Manhattan;
+ * - `{"TopK":5}` — exactly 5 results, ignoring every threshold (equivalent
+ *   to `limit = 5` with no threshold).
+ * For example:
+ * `{"vector":[0.1,0.2],"limit":10,"search_mode":{"Range":{"radius":0.5,"max_results":3}}}`.
+ * All three are accepted on dense, named and kind collections alike.
+ *
  * # Safety
  * - `engine` must be a valid handle.
  * - `collection` and `query_json` must be valid null-terminated UTF-8 strings.
@@ -420,11 +485,16 @@ int simvec_search(struct simvec_engine_t *engine,
                   char **out);
 
 /**
- * Convenience search without building query JSON.
+ * Convenience search without building query JSON (legacy signature).
  *
  * A null `filter_json` disables filtering; a negative `score_threshold`
  * disables the similarity cutoff. Non-zero `with_payload`/`with_vector`
  * echo the stored payload/vector back in each hit.
+ *
+ * This entry point keeps its historical behaviour by delegating to
+ * [`simvec_search_vector_ex`] with `has_score_threshold = score_threshold >=
+ * 0.0` — callers that need a negative bound (Dot/Manhattan), an `offset` or a
+ * `max_results` cap must use the `_ex` form.
  *
  * # Safety
  * - `engine` must be a valid handle.
@@ -443,6 +513,33 @@ int simvec_search_vector(struct simvec_engine_t *engine,
                          int with_payload,
                          int with_vector,
                          char **out);
+
+/**
+ * Extended vector search with explicit threshold / offset / Range controls.
+ *
+ * `options` carries all knobs; `has_score_threshold` is the authoritative
+ * "is there a bound" flag (Qdrant's `Option<ScoreType>` equivalent), so a
+ * negative threshold is expressible. `max_results > 0` maps to a
+ * `SearchMode::Range` with that cap; otherwise a plain KNN query is used.
+ * Fields beyond `options.struct_size` take their [`Default`] values, letting
+ * callers compiled against an older header stay binary-compatible.
+ *
+ * # Safety
+ * - `engine` must be a valid handle.
+ * - `collection` must be a valid null-terminated UTF-8 string.
+ * - `vector` must point to `vector_len` readable floats.
+ * - `options` must be null or point to a readable `simvec_search_options_t`
+ *   whose `struct_size` does not exceed the actual allocation.
+ * - `filter_json` must be null or a valid JSON `VectorFilter` string.
+ * - `out` must be a valid out pointer freed with `simvec_free_string`.
+ */
+int simvec_search_vector_ex(struct simvec_engine_t *engine,
+                            const char *collection,
+                            const float *vector,
+                            uintptr_t vector_len,
+                            const struct simvec_search_options_t *options,
+                            const char *filter_json,
+                            char **out);
 
 /**
  * Fetch one point as JSON; a missing id reports not-found.

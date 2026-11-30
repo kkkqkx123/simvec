@@ -61,6 +61,14 @@ impl KindStore {
             .default_space()
             .and_then(|space| space.sparse_datatype())
             .unwrap_or_default();
+        let sparse_index_type = config
+            .default_space()
+            .and_then(|space| space.sparse_index_type())
+            .unwrap_or_default();
+        let sparse_dtype_params = config
+            .default_space()
+            .and_then(|space| space.sparse_dtype_params())
+            .unwrap_or_default();
         let dtype_params = DtypeParams::default();
         let meta = KindMeta {
             collection: name.to_string(),
@@ -92,6 +100,8 @@ impl KindStore {
                 dtype_params,
                 modifier,
                 sparse_datatype,
+                sparse_index_type,
+                sparse_dtype_params,
                 segment_slots: DEFAULT_SEGMENT_SLOTS,
             },
         );
@@ -110,10 +120,12 @@ impl KindStore {
         } else {
             None
         };
-        let postings = Postings::open_with_datatype(
+        let postings = Postings::open_with_index_type(
             &data_dir.join("spaces").join(KIND_SPACE).join(POSTINGS_DIR),
             None,
             sparse_datatype,
+            sparse_dtype_params.into(),
+            sparse_index_type,
         )?;
         Ok(Arc::new(Self {
             dir: dir.to_path_buf(),
@@ -128,6 +140,8 @@ impl KindStore {
             dtype_params,
             modifier,
             sparse_datatype,
+            sparse_index_type,
+            sparse_dtype_params,
             max_points: meta.max_points,
             inner: Mutex::new(Inner::default()),
             wal,
@@ -203,10 +217,12 @@ impl KindStore {
                 .as_ref()
                 .map_or(0, |snapshot| snapshot.payloads_len),
         )?;
-        let postings = Postings::open_with_datatype(
+        let postings = Postings::open_with_index_type(
             &data_dir.join("spaces").join(KIND_SPACE).join(POSTINGS_DIR),
             snapshot_lsn,
             space.sparse_datatype,
+            space.sparse_dtype_params.into(),
+            space.sparse_index_type,
         )?;
         let multi = if space.kind == crate::types::VectorKind::Multi {
             Some(Arc::new(MultiArena::open(
@@ -234,6 +250,8 @@ impl KindStore {
             dtype_params: space.dtype_params,
             modifier: space.modifier,
             sparse_datatype: space.sparse_datatype,
+            sparse_index_type: space.sparse_index_type,
+            sparse_dtype_params: space.sparse_dtype_params,
             max_points: manifest.max_points,
             inner: Mutex::new(Inner::default()),
             wal,
@@ -464,6 +482,8 @@ impl KindStore {
                 dtype_params: self.dtype_params,
                 modifier: self.modifier,
                 sparse_datatype: self.sparse_datatype,
+                sparse_index_type: self.sparse_index_type,
+                sparse_dtype_params: self.sparse_dtype_params,
                 segment_slots: DEFAULT_SEGMENT_SLOTS,
             },
         );
@@ -516,10 +536,12 @@ impl KindStore {
         let payloads = SegmentedBlobs::open(
             &staged_seg_root, PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES, staged_state.payloads_len,
         )?;
-        let postings = Postings::open_with_datatype(
+        let postings = Postings::open_with_index_type(
             &staged.path().join("spaces").join(KIND_SPACE).join(POSTINGS_DIR),
             Some(lsn),
             self.sparse_datatype,
+            self.sparse_dtype_params.into(),
+            self.sparse_index_type,
         )?;
         let staged_arena = if self.multi().is_some() {
             Some(MultiArena::open(
@@ -555,10 +577,12 @@ impl KindStore {
         self.payloads.store(Arc::new(SegmentedBlobs::open(
             &seg_root, PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES, staged_state.payloads_len,
         )?));
-        self.postings.store(Arc::new(Postings::open_with_datatype(
+        self.postings.store(Arc::new(Postings::open_with_index_type(
             &data_dir.join("spaces").join(KIND_SPACE).join(POSTINGS_DIR),
             Some(lsn),
             self.sparse_datatype,
+            self.sparse_dtype_params.into(),
+            self.sparse_index_type,
         )?));
         let next_generation_id = next_generation.id();
         *self.generation.write() = next_generation;
@@ -597,10 +621,12 @@ impl KindStore {
         } else {
             None
         };
-        let postings = Postings::open_with_datatype(
+        let postings = Postings::open_with_index_type(
             &dir.join("spaces").join(KIND_SPACE).join(POSTINGS_DIR),
             None,
             self.sparse_datatype,
+            self.sparse_dtype_params.into(),
+            self.sparse_index_type,
         )?;
         let mut points = Vec::with_capacity(inner.live_count as usize);
         let mut reverse = IdMap::with_capacity(inner.live_count as usize);
@@ -698,6 +724,8 @@ impl KindStore {
                 dtype_params: self.dtype_params,
                 modifier: self.modifier,
                 sparse_datatype: self.sparse_datatype,
+                sparse_index_type: self.sparse_index_type,
+                sparse_dtype_params: self.sparse_dtype_params,
                 segment_slots: DEFAULT_SEGMENT_SLOTS,
             },
         );

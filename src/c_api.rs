@@ -16,7 +16,7 @@ pub mod types;
 pub mod write;
 
 pub use error::simvec_error_code_t;
-pub use types::simvec_engine_t;
+pub use types::{simvec_engine_t, simvec_search_options_t};
 
 #[cfg(test)]
 mod tests;

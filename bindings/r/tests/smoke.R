@@ -52,6 +52,13 @@ expect_equal(hits[[1]]$payload$title, "hello", "top hit payload")
 query_hits <- simvec_search(engine, "docs", list(vector = c(1, 0, 0, 0), limit = 5))
 expect_equal(length(query_hits), 2, "query hit count")
 
+# Range via JSON and the extended search symbol cap the result set.
+ranged <- simvec_search(engine, "docs", list(vector = c(1, 0, 0, 0), limit = 5,
+  search_mode = list(Range = list(radius = 0, max_results = 1))))
+expect_equal(length(ranged), 1, "Range hit count")
+ex_hits <- simvec_search_vector_ex(engine, "docs", c(1, 0, 0, 0), limit = 5, max_results = 1)
+expect_equal(length(ex_hits), 1, "search_vector_ex hit count")
+
 point <- simvec_get(engine, "docs", "1")
 expect_equal(length(point$vector), 4, "point vector length")
 

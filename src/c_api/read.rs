@@ -85,9 +85,21 @@ impl QueryDto {
 use super::error::{
     emit_json, guard, input_floats, input_str, opt_input_str, parse_input_json, simvec_error_code_t,
 };
-use super::types::simvec_engine_t;
+use super::types::{simvec_engine_t, simvec_search_options_t};
 
 /// Run a JSON `SearchQuery`; results come back as a JSON `SearchResult` array.
+///
+/// `query_json` may set `search_mode` to any of three shapes:
+/// - `{"KNN":{"k":10,"ef_search":null}}` — nearest neighbours (the default
+///   when `search_mode` is absent);
+/// - `{"Range":{"radius":0.5,"max_results":20}}` — keep `score >= radius`,
+///   returning at most `max_results` (omit `max_results` to fall back to
+///   `limit`); the bound is inclusive and may be negative for Dot/Manhattan;
+/// - `{"TopK":5}` — exactly 5 results, ignoring every threshold (equivalent
+///   to `limit = 5` with no threshold).
+/// For example:
+/// `{"vector":[0.1,0.2],"limit":10,"search_mode":{"Range":{"radius":0.5,"max_results":3}}}`.
+/// All three are accepted on dense, named and kind collections alike.
 ///
 /// # Safety
 /// - `engine` must be a valid handle.
@@ -136,11 +148,16 @@ pub unsafe extern "C" fn simvec_search(
     })
 }
 
-/// Convenience search without building query JSON.
+/// Convenience search without building query JSON (legacy signature).
 ///
 /// A null `filter_json` disables filtering; a negative `score_threshold`
 /// disables the similarity cutoff. Non-zero `with_payload`/`with_vector`
 /// echo the stored payload/vector back in each hit.
+///
+/// This entry point keeps its historical behaviour by delegating to
+/// [`simvec_search_vector_ex`] with `has_score_threshold = score_threshold >=
+/// 0.0` — callers that need a negative bound (Dot/Manhattan), an `offset` or a
+/// `max_results` cap must use the `_ex` form.
 ///
 /// # Safety
 /// - `engine` must be a valid handle.
@@ -161,7 +178,80 @@ pub unsafe extern "C" fn simvec_search_vector(
     with_vector: c_int,
     out: *mut *mut c_char,
 ) -> c_int {
+    let options = simvec_search_options_t {
+        limit,
+        has_score_threshold: if score_threshold >= 0.0 { 1 } else { 0 },
+        score_threshold,
+        with_payload,
+        with_vector,
+        ..Default::default()
+    };
+    simvec_search_vector_ex(
+        engine,
+        collection,
+        vector,
+        vector_len,
+        &options,
+        filter_json,
+        out,
+    )
+}
+
+/// Extended vector search with explicit threshold / offset / Range controls.
+///
+/// `options` carries all knobs; `has_score_threshold` is the authoritative
+/// "is there a bound" flag (Qdrant's `Option<ScoreType>` equivalent), so a
+/// negative threshold is expressible. `max_results > 0` maps to a
+/// `SearchMode::Range` with that cap; otherwise a plain KNN query is used.
+/// Fields beyond `options.struct_size` take their [`Default`] values, letting
+/// callers compiled against an older header stay binary-compatible.
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `collection` must be a valid null-terminated UTF-8 string.
+/// - `vector` must point to `vector_len` readable floats.
+/// - `options` must be null or point to a readable `simvec_search_options_t`
+///   whose `struct_size` does not exceed the actual allocation.
+/// - `filter_json` must be null or a valid JSON `VectorFilter` string.
+/// - `out` must be a valid out pointer freed with `simvec_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_search_vector_ex(
+    engine: *mut simvec_engine_t,
+    collection: *const c_char,
+    vector: *const f32,
+    vector_len: usize,
+    options: *const simvec_search_options_t,
+    filter_json: *const c_char,
+    out: *mut *mut c_char,
+) -> c_int {
     guard(engine, |handle| {
+        // Merge caller options with defaults, field by field, respecting the
+        // caller-declared `struct_size` (forward compatibility).
+        let mut opts = simvec_search_options_t::default();
+        if !options.is_null() {
+            let declared = (*options).struct_size as usize;
+            let full = std::mem::size_of::<simvec_search_options_t>();
+            let visible = declared.min(full);
+            macro_rules! take {
+                ($field:ident) => {
+                    if visible >= std::mem::offset_of!(simvec_search_options_t, $field)
+                        + std::mem::size_of_val(&opts.$field)
+                    {
+                        opts.$field = (*options).$field;
+                    }
+                };
+            }
+            take!(struct_size);
+            take!(abi_version);
+            take!(limit);
+            take!(offset);
+            take!(has_score_threshold);
+            take!(score_threshold);
+            take!(max_results);
+            take!(with_payload);
+            take!(with_vector);
+        }
+
         let collection = match input_str(collection) {
             Ok(collection) => collection,
             Err(code) => return handle.fail_code(code, "invalid collection name".to_string()),
@@ -181,13 +271,34 @@ pub unsafe extern "C" fn simvec_search_vector(
                 Err(code) => return handle.fail_code(code, "invalid filter JSON".to_string()),
             },
         };
-        let mut query = SearchQuery::new(vector, limit as usize);
+
+        let mut query = SearchQuery::new(vector, opts.limit as usize);
         query.filter = filter;
-        if score_threshold >= 0.0 {
-            query.score_threshold = Some(score_threshold);
+        query.offset = Some(opts.offset as usize);
+        if opts.has_score_threshold != 0 {
+            query.score_threshold = Some(opts.score_threshold);
         }
-        query.with_payload = Some(with_payload != 0);
-        query.with_vector = Some(with_vector != 0);
+        query.with_payload = Some(opts.with_payload != 0);
+        query.with_vector = Some(opts.with_vector != 0);
+        if opts.max_results > 0 {
+            let radius = if opts.has_score_threshold != 0 {
+                opts.score_threshold
+            } else {
+                f32::NEG_INFINITY
+            };
+            // A Range with no threshold still needs a finite radius (the
+            // store rejects non-finite bounds). Use the smallest finite score
+            // so the cap behaves like plain TopK when no bound was supplied.
+            let radius = if radius.is_finite() {
+                radius
+            } else {
+                f32::MIN
+            };
+            query.search_mode = Some(SearchMode::Range {
+                radius,
+                max_results: Some(opts.max_results as usize),
+            });
+        }
         match handle.engine.search(collection, &query) {
             Ok(results) => match serde_json::to_string(&results) {
                 Ok(body) => {

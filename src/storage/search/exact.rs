@@ -28,7 +28,10 @@ impl CollectionStore {
         filtered: bool,
         started: Instant,
     ) -> Result<Vec<SearchResult>> {
-        let k = query.offset.unwrap_or(0).saturating_add(query.limit);
+        let k = query
+            .offset
+            .unwrap_or(0)
+            .saturating_add(query.effective_limit());
         let heap: BinaryHeap<std::cmp::Reverse<ScoredSlot>> = (0..next_slot as u32)
             .into_par_iter()
             .filter(|s| !snap.tombstones.bit(*s as usize))

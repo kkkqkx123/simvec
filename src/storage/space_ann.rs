@@ -419,6 +419,35 @@ impl SpaceAnn {
         }
     }
 
+    /// Replace an existing node's vector in place (K-3b): the slot is kept,
+    /// its neighbours are rewired to the new vector, and the quantized code
+    /// is rewritten. The row set is unchanged, so the graph hash is left
+    /// untouched — a checkpoint can still publish this topology as current.
+    pub(crate) fn replace_point(
+        &self,
+        slot: u32,
+        vector: &[f32],
+        access: &dyn VectorAccess,
+    ) {
+        if let Some(quant) = self.quant.as_ref() {
+            if quant.is_ready() {
+                if let Err(error) = quant.write_vector(slot, vector) {
+                    tracing::warn!(
+                        space = %self.space,
+                        slot,
+                        error = %error,
+                        "quantized code write failed during replace; recall may drop until the next checkpoint"
+                    );
+                }
+            }
+        }
+        let guard = self.index.load_full();
+        let Some(index) = guard.as_ref() else {
+            return;
+        };
+        index.replace_point_with_access(slot, vector, access, 0);
+    }
+
     /// Incrementally repair the graph after `slot` becomes non-live.
     pub(crate) fn delete_point(&self, slot: u32, access: &dyn VectorAccess) {
         let guard = self.index.load_full();

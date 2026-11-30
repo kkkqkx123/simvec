@@ -33,6 +33,31 @@ class BindingSmokeTest(unittest.TestCase):
                 )
                 self.assertEqual(len(hits), 2)
 
+                # Range via JSON (no new symbol) caps the result set.
+                ranged = engine.search(
+                    "docs",
+                    {
+                        "vector": [1.0, 0.0, 0.0, 0.0],
+                        "limit": 5,
+                        "search_mode": {"Range": {"radius": 0.0, "max_results": 1}},
+                    },
+                )
+                self.assertEqual(len(ranged), 1)
+
+                # Extended search: explicit threshold flag and max_results.
+                ex = engine.search_vector_ex(
+                    "docs", [1.0, 0.0, 0.0, 0.0], limit=5, max_results=1
+                )
+                self.assertEqual(len(ex), 1)
+                ex_off = engine.search_vector_ex(
+                    "docs",
+                    [1.0, 0.0, 0.0, 0.0],
+                    limit=5,
+                    has_score_threshold=True,
+                    score_threshold=0.0,
+                )
+                self.assertEqual(len(ex_off), 2)
+
                 point = engine.get("docs", "1")
                 self.assertEqual(point["vector"], [1.0, 0.0, 0.0, 0.0])
 

@@ -91,6 +91,18 @@ const DEFINITIONS = {
     ],
     return: "int32",
   },
+  simvec_search_vector_ex: {
+    arguments: [
+      "pointer",
+      "string",
+      "pointer",
+      "uint64",
+      "pointer",
+      "string",
+      "pointer",
+    ],
+    return: "int32",
+  },
   simvec_get: { arguments: ["pointer", "string", "string", "pointer"], return: "int32" },
   simvec_count: { arguments: ["pointer", "string", "pointer"], return: "int32" },
   simvec_count_by_filter: {

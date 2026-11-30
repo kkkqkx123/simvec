@@ -16,7 +16,9 @@ use crate::storage::spaces_meta::{
     self, DtypeParams, SpaceMeta, SpacesManifest, DEFAULT_SEGMENT_SLOTS,
 };
 use crate::storage::{snapshot, CollectionLock, Generation, IdMap, Wal, WalRecord, WalTxn};
-use crate::types::{CollectionConfig, Payload, PointId, VectorData, VectorKind, VectorSpaceConfig};
+use crate::types::{
+    CollectionConfig, Payload, PointId, VectorData, VectorKind, VectorSpaceConfig, VectorView,
+};
 
 use super::{
     Inner, NamedMeta, NamedPoint, NamedSnapshot, NamedSnapshotPoint, NamedSpaceMeta, NamedStore,
@@ -194,6 +196,8 @@ impl NamedStore {
                             quantization: config.quantization().cloned(),
                             modifier: config.modifier().unwrap_or_default(),
                             sparse_datatype: config.sparse_datatype().unwrap_or_default(),
+                            sparse_index_type: config.sparse_index_type().unwrap_or_default(),
+                            sparse_dtype_params: config.sparse_dtype_params().unwrap_or_default(),
                         },
                     )
                 })
@@ -275,6 +279,8 @@ impl NamedStore {
                         quantization: space.quantization.clone(),
                         modifier: space.modifier,
                         sparse_datatype: space.sparse_datatype,
+                        sparse_index_type: space.sparse_index_type,
+                        sparse_dtype_params: space.sparse_dtype_params,
                     },
                 )
             })
@@ -608,6 +614,8 @@ impl NamedStore {
                             .map_or(DtypeParams::default(), |(_, params)| *params),
                         modifier: space.modifier,
                         sparse_datatype: space.sparse_datatype,
+                        sparse_index_type: space.sparse_index_type,
+                        sparse_dtype_params: space.sparse_dtype_params,
                         segment_slots: DEFAULT_SEGMENT_SLOTS,
                     },
                 )
@@ -1467,23 +1475,59 @@ impl NamedStore {
 
     /// Apply an already-validated named-space patch. Only the targeted
     /// columns are re-encoded; untouched columns are reused by reference.
+    ///
+    /// K-3b: the point keeps its slot. New blobs are appended to their columns
+    /// and `inner.points[slot]` is updated in place, exactly as a payload
+    /// update does. Untouched sparse spaces do zero work; patched sparse
+    /// spaces get a differential `update_slot` (old terms removed, new terms
+    /// upserted) instead of a full re-inversion. Returns the patched slot when
+    /// a dense space changed its vector (so the caller can rewire its ANN
+    /// node), or `None` for a sparse/Multi-only patch.
     pub(super) fn apply_patch(
         &self,
         inner: &mut Inner,
         id: String,
         vectors: BTreeMap<String, VectorData>,
-    ) -> Result<()> {
-        let Some(old_slot) = inner.reverse.get_str(&id) else {
-            return Ok(());
+    ) -> Result<Option<u32>> {
+        let Some(slot) = inner.reverse.get_str(&id) else {
+            return Ok(None);
         };
-        let Some(existing) = inner.points[old_slot as usize].clone() else {
+        let Some(existing) = inner.points[slot as usize].clone() else {
             return Err(VectorSearchError::CorruptData(format!(
                 "point {id} has no slot"
             )));
         };
-        let slot = inner.points.len() as u32;
         let mut stored = existing.blobs.clone();
         let mut arena_slots = existing.arena_slots.clone();
+        let mut dense_changed = false;
+
+        // Decode each patched sparse space's OLD term set from its current
+        // blob before we overwrite the handle, so the posting update can be
+        // a symmetric-difference rather than a full re-inversion.
+        let mut sparse_old: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
+        for (space, data) in &vectors {
+            let index = self.order_of(space).ok_or_else(|| {
+                VectorSearchError::CorruptData(format!("patch targets unknown space {space}"))
+            })?;
+            if matches!(data, VectorData::Sparse { .. }) {
+                if let Some(old_blob) = existing.blobs.get(&index) {
+                    let column = self.space_blobs(space);
+                    let reader = column.reader();
+                    if let Some(bytes) = reader.bytes(*old_blob) {
+                        let mut scratch = Vec::new();
+                        if let Some(VectorView::Sparse { indices, .. }) =
+                            self.view_space(space, bytes, &mut scratch)
+                        {
+                            sparse_old.insert(index, indices.to_vec());
+                        }
+                    }
+                }
+            }
+            if matches!(data, VectorData::Dense(_) | VectorData::Multi(_)) {
+                dense_changed = true;
+            }
+        }
+
         for (space, data) in &vectors {
             let index = self.order_of(space).ok_or_else(|| {
                 VectorSearchError::CorruptData(format!("patch targets unknown space {space}"))
@@ -1492,48 +1536,40 @@ impl NamedStore {
             let (blob, arena_slot) = self.store_space(space, data, hint)?;
             stored.insert(index, blob);
             match arena_slot {
-                Some(slot) => {
-                    arena_slots.insert(index, slot);
+                Some(arena_slot) => {
+                    arena_slots.insert(index, arena_slot);
                 }
                 None => {
-                    // A non-Multi space overwrote a formerly Multi slot is not
-                    // possible (kind is validated), but drop a stale entry
-                    // defensively so the snapshot never references a dead arena.
                     arena_slots.remove(&index);
                 }
             }
+            // Differential posting update for the patched sparse space only.
+            // Untouched spaces are never re-inverted. `update_slot` is called
+            // with old_slot == new_slot (in-place), which is the K-3b case.
+            if let VectorData::Sparse { indices, values } = data {
+                if let Some(postings) = self.postings_of(space) {
+                    let old = sparse_old.get(&index).map(Vec::as_slice).unwrap_or(&[]);
+                    postings.update_slot(slot, old, indices, values)?;
+                    let norm = values.iter().map(|v| v * v).sum::<f32>().sqrt();
+                    inner
+                        .norms
+                        .entry(space.clone())
+                        .or_default()
+                        .insert(slot, norm);
+                }
+            }
         }
-        // Every sparse space is re-inverted on the new slot: postings are
-        // keyed by slot, including spaces the patch did not touch. Multi
-        // spaces have no postings; they keep their arena blob and slot.
-        for (index, blob) in &stored {
-            let Some(space) = self.space_at(*index) else { continue };
-            let Some(postings) = self.postings_of(space) else { continue };
-            let column = self.space_blobs(space);
-            let reader = column.reader();
-            let Some(bytes) = reader.bytes(*blob) else {
-                // A Multi blob does not live in the column; skip its postings.
-                continue;
-            };
-            let mut scratch = Vec::new();
-            let Some(view) = self.view_space(space, bytes, &mut scratch) else {
-                continue;
-            };
-            inner.index_view(&postings, space, slot, view)?;
-        }
-        inner.tombstone_slot(old_slot);
-        self.unregister_slot_index(inner, old_slot);
-        inner.reverse.insert_str(&id, slot);
-        inner.points.push(Some(NamedPoint {
-            id: existing.id,
-            blobs: stored,
-            arena_slots,
-            payload_blob: existing.payload_blob,
-            payload: existing.payload,
-        }));
-        inner.live_count += 1;
+
+        // In-place point update: no tombstone, no push, no live_count change,
+        // no reverse remap. The slot is stable across the patch.
+        let point = inner.points[slot as usize]
+            .as_mut()
+            .ok_or_else(|| VectorSearchError::CorruptData(format!("point {id} has no slot")))?;
+        point.blobs = stored;
+        point.arena_slots = arena_slots;
+        // Payload and id are unchanged by a vector patch.
         self.sync_slot_index(inner, slot);
-        Ok(())
+        Ok(if dense_changed { Some(slot) } else { None })
     }
 
     /// Validate a patch against the declared spaces before it reaches the WAL.
@@ -1795,6 +1831,8 @@ fn build_space_meta(
                     dtype_params: DtypeParams::default(),
                     modifier: config.modifier().unwrap_or_default(),
                     sparse_datatype: config.sparse_datatype().unwrap_or_default(),
+                    sparse_index_type: config.sparse_index_type().unwrap_or_default(),
+                    sparse_dtype_params: config.sparse_dtype_params().unwrap_or_default(),
                     segment_slots: DEFAULT_SEGMENT_SLOTS,
                 },
             )
@@ -1886,10 +1924,12 @@ fn open_postings(
         let space_dir = dir.join("spaces").join(name).join(POSTINGS_DIR);
         postings.insert(
             name.clone(),
-            Arc::new(Postings::open_with_datatype(
+            Arc::new(Postings::open_with_index_type(
                 &space_dir,
                 snapshot_lsn,
                 meta.sparse_datatype,
+                meta.sparse_dtype_params.into(),
+                meta.sparse_index_type,
             )?),
         );
     }

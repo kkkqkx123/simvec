@@ -375,6 +375,52 @@ export class Engine {
     return takeJson(readPointer(out));
   }
 
+  searchVectorEx(
+    collection,
+    vector,
+    options = {},
+  ) {
+    const handle = this._requireOpen();
+    const data = toFloat32(vector);
+    const {
+      limit = 10,
+      offset = 0,
+      hasScoreThreshold = false,
+      scoreThreshold = 0,
+      maxResults = 0,
+      withPayload = true,
+      withVector = false,
+      filter = null,
+    } = options;
+
+    // Layout of simvec_search_options_t (repr(C), 48 bytes, 8-byte aligned).
+    const buf = Buffer.alloc(48);
+    buf.writeUInt32LE(buf.length, 0); // struct_size
+    buf.writeUInt32LE(1, 4); // abi_version
+    buf.writeBigUInt64LE(BigInt(limit), 8);
+    buf.writeBigUInt64LE(BigInt(offset), 16);
+    buf.writeInt32LE(hasScoreThreshold ? 1 : 0, 24);
+    buf.writeFloatLE(Number(scoreThreshold), 28);
+    buf.writeBigUInt64LE(BigInt(maxResults), 32);
+    buf.writeInt32LE(withPayload ? 1 : 0, 40);
+    buf.writeInt32LE(withVector ? 1 : 0, 44);
+
+    const out = outPointer();
+    check(
+      functions.simvec_search_vector_ex(
+        handle,
+        String(collection),
+        data,
+        BigInt(data.length),
+        buf,
+        encodeJson(filter),
+        out,
+      ),
+      handle,
+    );
+    return takeJson(readPointer(out));
+  }
+
   get(collection, id) {
     const handle = this._requireOpen();
     const out = outPointer();

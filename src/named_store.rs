@@ -118,9 +118,15 @@ struct NamedSpaceMeta {
     /// Sparse query-weight modifier (None/Idf); ignored for dense spaces.
     #[serde(default)]
     modifier: crate::types::SparseModifier,
-    /// Sparse posting-weight datatype (F32/F16); ignored for dense spaces.
+    /// Sparse posting-weight datatype (F32/F16/Uint8); ignored for dense.
     #[serde(default)]
     sparse_datatype: crate::types::VectorDataType,
+    /// Sparse term-dictionary tier; defaults to `MutableRam`.
+    #[serde(default)]
+    sparse_index_type: crate::types::SparseIndexType,
+    /// Affine params for `Uint8` sparse posting weights.
+    #[serde(default)]
+    sparse_dtype_params: crate::types::SparseDtypeParams,
 }
 
 /// One checkpointed point. The vector map is referenced through `blob`: the

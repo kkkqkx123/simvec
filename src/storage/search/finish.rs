@@ -109,13 +109,21 @@ impl CollectionStore {
         } = snap;
         let _ = tombstones;
         let mut candidates = candidates;
-        // 3. Score threshold (lower bound on the output score).
-        if let Some(threshold) = query.score_threshold {
+        // 3. Score threshold (lower bound on the output score). Read the
+        // method, not the field: on `Range` the bound lives in `radius`.
+        if let Some(threshold) = query.score_threshold() {
             candidates.retain(|(score, _)| *score >= threshold);
         }
 
-        // 4. Top-K by score (K = offset + limit), then sort descending.
-        let k = query.offset.unwrap_or(0).saturating_add(query.limit);
+        // 4. Top-K by score, then sort descending. The heap width uses the
+        // *effective* limit so a `Range` with `max_results > limit` still
+        // keeps enough candidates for the page; the final `take` below stays
+        // `query.limit` (the page size), because `max_results` is a hard cap
+        // while `limit` is what the caller asked to receive.
+        let k = query
+            .offset
+            .unwrap_or(0)
+            .saturating_add(query.effective_limit());
         let top: Vec<(f32, u32)> = if candidates.len() <= k {
             candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             candidates

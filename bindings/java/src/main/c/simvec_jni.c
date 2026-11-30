@@ -438,6 +438,36 @@ JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nSearchVector(JNIEnv *env, jclas
     return rc;
 }
 
+JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nSearchVectorEx(
+        JNIEnv *env, jclass cls, jlong handle, jbyteArray collection, jfloatArray vector,
+        jlong limit, jlong offset, jboolean has_score_threshold, jfloat score_threshold,
+        jlong max_results, jboolean with_payload, jboolean with_vector, jbyteArray filter,
+        jobjectArray out) {
+    (void)cls;
+    ACQUIRE(c_collection, collection);
+    ACQUIRE(c_filter, filter);
+    ACQUIRE_FLOATS(c_vector, vector);
+    simvec_search_options_t options = {
+        .struct_size = sizeof(simvec_search_options_t),
+        .abi_version = 1,
+        .limit = (uint64_t)limit,
+        .offset = (uint64_t)offset,
+        .has_score_threshold = has_score_threshold ? 1 : 0,
+        .score_threshold = (float)score_threshold,
+        .max_results = (uint64_t)max_results,
+        .with_payload = with_payload ? 1 : 0,
+        .with_vector = with_vector ? 1 : 0,
+    };
+    char *s = NULL;
+    int rc = simvec_search_vector_ex(to_engine(handle), c_collection, c_vector,
+                                     (size_t)c_vector_len, &options, c_filter, &s);
+    RELEASE(c_collection);
+    RELEASE(c_filter);
+    RELEASE_FLOATS(c_vector);
+    emit_bytes(env, out, s);
+    return rc;
+}
+
 JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nGet(JNIEnv *env, jclass cls,
                                                      jlong handle, jbyteArray collection,
                                                      jbyteArray id, jobjectArray out) {

@@ -158,11 +158,14 @@ impl NamedStore {
         })?;
         inner.next_lsn += 1;
         // Collect slots whose ANN neighborhood must be maintained. Each
-        // upsert/patch allocates a fresh slot (append-only) and tombstones the
-        // old one; each delete tombstones its slot. The graph is updated once
-        // below, after every record is applied and vectors are readable.
+        // upsert allocates a fresh slot (append-only) and tombstones the old
+        // one; each delete tombstones its slot; each in-place patch (K-3b)
+        // keeps its slot but changes its vector, so it needs a replace. The
+        // graph is updated once below, after every record is applied and the
+        // vectors are readable.
         let mut ann_insert: Vec<u32> = Vec::new();
         let mut ann_heal: Vec<u32> = Vec::new();
+        let mut ann_replace: Vec<u32> = Vec::new();
         for record in records {
             match record {
                 WalRecord::UpsertVectors {
@@ -179,12 +182,11 @@ impl NamedStore {
                     }
                 }
                 WalRecord::PatchNamedVectors { id, vectors } => {
-                    let old = inner.reverse.get_str(&id);
-                    self.apply_patch(inner, id, vectors)?;
-                    let new_slot = (inner.points.len() - 1) as u32;
-                    ann_insert.push(new_slot);
-                    if let Some(old) = old {
-                        ann_heal.push(old);
+                    // K-3b: the patch keeps its slot. Only dense spaces that
+                    // actually changed a vector need an ANN rewiring; the
+                    // in-place patch returns the slot so we can flag it.
+                    if let Some(slot) = self.apply_patch(inner, id, vectors)? {
+                        ann_replace.push(slot);
                     }
                 }
                 WalRecord::Delete { point_id } => {
@@ -255,8 +257,8 @@ impl NamedStore {
         }
         // Apply incremental ANN maintenance while `inner` is still held
         // and every newly written vector is readable through its column.
-        if !ann_insert.is_empty() || !ann_heal.is_empty() {
-            self.sync_ann_incremental(inner, &ann_insert, &ann_heal);
+        if !ann_insert.is_empty() || !ann_heal.is_empty() || !ann_replace.is_empty() {
+            self.sync_ann_incremental(inner, &ann_insert, &ann_heal, &ann_replace);
         }
         self.metrics()
             .record_apply_txn(upserts, deletes, started.elapsed());

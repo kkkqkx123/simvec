@@ -519,6 +519,41 @@ SEXP C_simvec_search_vector(SEXP r_handle, SEXP r_collection, SEXP r_vector,
     RETURN3(0, json_payload(text), NULL);
 }
 
+SEXP C_simvec_search_vector_ex(SEXP r_handle, SEXP r_collection, SEXP r_vector,
+                               SEXP r_limit, SEXP r_offset, SEXP r_has_threshold,
+                               SEXP r_threshold, SEXP r_max_results,
+                               SEXP r_with_payload, SEXP r_with_vector, SEXP r_filter) {
+    engine_t *handle = engine_ptr(r_handle);
+    if (!handle) {
+        RETURN3(20, R_NilValue, "engine is closed");
+    }
+    NEED_STR(collection, r_collection);
+    NEED_STR(filter, r_filter);
+    NEED_VECTOR(vector, r_vector);
+    simvec_search_options_t options = {
+        .struct_size = sizeof(simvec_search_options_t),
+        .abi_version = 1,
+        .limit = (uint64_t)asReal(r_limit),
+        .offset = (uint64_t)asReal(r_offset),
+        .has_score_threshold = asLogical(r_has_threshold) ? 1 : 0,
+        .score_threshold = (float)asReal(r_threshold),
+        .max_results = (uint64_t)asReal(r_max_results),
+        .with_payload = asLogical(r_with_payload) ? 1 : 0,
+        .with_vector = asLogical(r_with_vector) ? 1 : 0,
+    };
+    int rc;
+    char *text = NULL;
+    rc = simvec_search_vector_ex(handle, collection, vector, vector_len, &options, filter, &text);
+    free(vector);
+    if (rc) {
+        if (text) {
+            simvec_free_string(text);
+        }
+        FAIL_WITH_MESSAGE(handle, rc);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
 SEXP C_simvec_get(SEXP r_handle, SEXP r_collection, SEXP r_id) {
     engine_t *handle = engine_ptr(r_handle);
     if (!handle) {

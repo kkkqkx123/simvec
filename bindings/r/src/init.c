@@ -32,6 +32,10 @@ SEXP C_simvec_search(SEXP r_handle, SEXP r_collection, SEXP r_query);
 SEXP C_simvec_search_vector(SEXP r_handle, SEXP r_collection, SEXP r_vector,
                             SEXP r_limit, SEXP r_filter, SEXP r_threshold,
                             SEXP r_with_payload, SEXP r_with_vector);
+SEXP C_simvec_search_vector_ex(SEXP r_handle, SEXP r_collection, SEXP r_vector,
+                               SEXP r_limit, SEXP r_offset, SEXP r_has_threshold,
+                               SEXP r_threshold, SEXP r_max_results,
+                               SEXP r_with_payload, SEXP r_with_vector, SEXP r_filter);
 SEXP C_simvec_get(SEXP r_handle, SEXP r_collection, SEXP r_id);
 SEXP C_simvec_count(SEXP r_handle, SEXP r_collection);
 SEXP C_simvec_count_by_filter(SEXP r_handle, SEXP r_collection, SEXP r_filter);
@@ -90,6 +94,7 @@ static const R_CallMethodDef call_defs[] = {
     {"C_simvec_list_payload_indexes", (DL_FUNC)&C_simvec_list_payload_indexes, 2},
     {"C_simvec_search", (DL_FUNC)&C_simvec_search, 3},
     {"C_simvec_search_vector", (DL_FUNC)&C_simvec_search_vector, 8},
+    {"C_simvec_search_vector_ex", (DL_FUNC)&C_simvec_search_vector_ex, 11},
     {"C_simvec_get", (DL_FUNC)&C_simvec_get, 3},
     {"C_simvec_count", (DL_FUNC)&C_simvec_count, 2},
     {"C_simvec_count_by_filter", (DL_FUNC)&C_simvec_count_by_filter, 3},

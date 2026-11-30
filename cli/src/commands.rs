@@ -27,6 +27,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("index_drop <collection> <field>", "drop a payload field index"),
     ("indexes <collection>", "list payload field indexes"),
     ("search <collection> <query_json>", "run a vector query"),
+    (
+        "search_vector <collection> <vector_json> [--limit N] [--offset N] [--radius R] [--max-results N] [--threshold T] [--no-threshold] [with_payload] [with_vector]",
+        "one-shot dense vector query; --radius maps to Range, --threshold to a score bound (mutually exclusive); negative-score spaces (Dot/Manhattan) MUST use --threshold and NOT --no-threshold",
+    ),
     ("get <collection> <id>", "fetch one point"),
     ("count <collection>", "count live points"),
     ("count_filter <collection> <filter_json>", "count points matching a filter"),
@@ -233,6 +237,91 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
         "search" => {
             require(args, 2, 2, "search <collection> <query_json>")?;
             let query = dto::query(command, &args[1])?;
+            output.print_json(&engine.search(&args[0], &query)?)
+        }
+        "search_vector" => {
+            require(args, 2, usize::MAX, "search_vector <collection> <vector_json> [--limit N] [--offset N] [--radius R] [--max-results N] [--threshold T] [--no-threshold] [with_payload] [with_vector]")?;
+            let vector: Vec<f32> = serde_json::from_str(&args[1])
+                .map_err(|err| CliError::new(format!("{command}: invalid vector JSON: {err}")))?;
+            let mut limit: usize = 10;
+            let mut offset: usize = 0;
+            let mut radius: Option<f32> = None;
+            let mut max_results: Option<usize> = None;
+            let mut threshold: Option<f32> = None;
+            let mut no_threshold = false;
+            let mut with_payload = true;
+            let mut with_vector = false;
+            let mut positional = 0usize;
+            let mut iter = args[2..].iter();
+            while let Some(token) = iter.next() {
+                match token.as_str() {
+                    "--limit" => {
+                        limit = number_arg(
+                            iter.next()
+                                .ok_or_else(|| CliError::new(format!("{command}: --limit needs a value")))?,
+                            command,
+                        )? as usize;
+                    }
+                    "--offset" => {
+                        offset = number_arg(
+                            iter.next()
+                                .ok_or_else(|| CliError::new(format!("{command}: --offset needs a value")))?,
+                            command,
+                        )? as usize;
+                    }
+                    "--radius" => {
+                        let raw = iter.next()
+                            .ok_or_else(|| CliError::new(format!("{command}: --radius needs a value")))?;
+                        radius = Some(raw.parse::<f32>()
+                            .map_err(|err| CliError::new(format!("{command}: invalid --radius {raw:?}: {err}")))?);
+                    }
+                    "--max-results" => {
+                        max_results = Some(number_arg(
+                            iter.next()
+                                .ok_or_else(|| CliError::new(format!("{command}: --max-results needs a value")))?,
+                            command,
+                        )? as usize);
+                    }
+                    "--threshold" => {
+                        let raw = iter.next()
+                            .ok_or_else(|| CliError::new(format!("{command}: --threshold needs a value")))?;
+                        threshold = Some(raw.parse::<f32>()
+                            .map_err(|err| CliError::new(format!("{command}: invalid --threshold {raw:?}: {err}")))?);
+                    }
+                    "--no-threshold" => no_threshold = true,
+                    other if other.starts_with("--") => {
+                        return Err(CliError::new(format!("{command}: unknown option {other:?}")));
+                    }
+                    other => {
+                        let flag = flag_arg(other, command)?;
+                        match positional {
+                            0 => with_payload = flag,
+                            1 => with_vector = flag,
+                            _ => return Err(CliError::new(format!("{command}: too many positional flags"))),
+                        }
+                        positional += 1;
+                    }
+                }
+            }
+            if radius.is_some() && threshold.is_some() {
+                return Err(CliError::new(
+                    format!("{command}: --radius and --threshold are mutually exclusive"),
+                ));
+            }
+            let mut query = simvec::SearchQuery::new(vector, limit)
+                .with_offset(offset)
+                .with_payload(with_payload)
+                .with_vector(with_vector);
+            if let Some(radius) = radius {
+                query.search_mode = Some(simvec::SearchMode::Range {
+                    radius,
+                    max_results,
+                });
+            } else if let Some(threshold) = threshold {
+                if !no_threshold {
+                    query.score_threshold = Some(threshold);
+                }
+            }
             output.print_json(&engine.search(&args[0], &query)?)
         }
         "get" => {

@@ -198,9 +198,37 @@ impl HnswIndex {
             drop(claim);
         }
 
-        // Snapshot the entry once. It may move upward while this insert is
-        // running; descending from the stale (still valid) snapshot only
-        // risks missing newer shortcuts, never correctness.
+        self.connect_slot(slot, level, &node, vector, access, segment_slots, slot_base);
+
+        if level > self.entry.read().map_or(0, |e| e.level) {
+            // Publish the new higher entry under the promotion lock,
+            // re-reading the latest state: another builder may have promoted
+            // an even-higher entry in the meantime, and clobbering it would
+            // strand its upper layers.
+            let _publish = self.promote_lock.lock();
+            if self.entry.read().as_ref().is_none_or(|e| level > e.level) {
+                *self.entry.write() = Some(EntryPoint { slot, level });
+            }
+        }
+    }
+
+    /// Connect an already-materialised node at `slot` (with the given `level`)
+    /// to the graph using `vector`. Shared by fresh inserts and in-place
+    /// replacements: the entry-point claim is deliberately left to the caller
+    /// so a replacement, which keeps its level, never moves the entry.
+    fn connect_slot(
+        &self,
+        slot: u32,
+        level: u8,
+        node: &Arc<Node>,
+        vector: &[f32],
+        access: &dyn VectorAccess,
+        segment_slots: u32,
+        slot_base: u32,
+    ) {
+        // Snapshot the entry once. It may move upward while this connects;
+        // descending from the stale (still valid) snapshot only risks missing
+        // newer shortcuts, never correctness.
         let Some(entry) = *self.entry.read() else {
             return;
         };
@@ -271,17 +299,35 @@ impl HnswIndex {
             }
             ep = result.live;
         }
+    }
 
-        if level > entry.level {
-            // Publish the new higher entry under the promotion lock,
-            // re-reading the latest state: another builder may have promoted
-            // an even-higher entry in the meantime, and clobbering it would
-            // strand its upper layers.
-            let _publish = self.promote_lock.lock();
-            if self.entry.read().as_ref().is_none_or(|e| level > e.level) {
-                *self.entry.write() = Some(EntryPoint { slot, level });
-            }
-        }
+    /// Replace the vector at an existing slot in place (K-3b): the slot and
+    /// its level are unchanged, only the authoritative vector moved. Every
+    /// edge into and out of the node is torn down first (the same local repair
+    /// a delete performs), then the node is reconnected with the new vector.
+    ///
+    /// The node is never removed from `nodes`, so concurrent readers keep
+    /// seeing a complete node set; between the two phases a traversal may
+    /// observe a partially rewired neighbourhood, which is safe (no dangling
+    /// edges — `link_neighbor` only ever adds live peers) and self-heals once
+    /// the connect pass finishes. Callers hold the store write lock.
+    pub(crate) fn replace_point_with_access(
+        &self,
+        slot: u32,
+        vector: &[f32],
+        access: &dyn VectorAccess,
+        slot_base: u32,
+    ) {
+        let Some(node) = self.node(slot) else {
+            return;
+        };
+        // Tear down: drop this node's edges and every peer's edge into it.
+        // `deleted` is empty here — the node stays live, we only rewiring it.
+        // Reuse the heal pass with a predicate that marks nobody deleted; it
+        // still clears `slot`'s adjacency and reverse lists at the end.
+        self.heal_deleted_with_access(slot, access, slot_base, |_| false);
+        // Reconnect with the new vector, preserving the node's level.
+        self.connect_slot(slot, node.level, &node, vector, access, u32::MAX, slot_base);
     }
 
     /// Paper Algorithm 4 (SELECT-NEIGHBORS-HEURISTIC) with pgvector's

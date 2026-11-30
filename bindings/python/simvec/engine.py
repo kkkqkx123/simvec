@@ -336,6 +336,39 @@ class Engine:
         )
         return _take_json(out)
 
+    def search_vector_ex(self, collection, vector, limit=10, offset=0,
+                         has_score_threshold=False, score_threshold=0.0,
+                         max_results=0, with_payload=True, with_vector=False,
+                         query_filter=None):
+        """Extended vector search with explicit threshold/offset/Range knobs.
+
+        ``has_score_threshold`` is authoritative: when false, ``score_threshold``
+        is ignored entirely (so negative bounds in Dot/Manhattan are expressible).
+        ``max_results > 0`` enables a Range cap.
+        """
+        data, size = _vector_array(vector)
+        opts = _native.SearchOptions(
+            ctypes.sizeof(_native.SearchOptions),  # struct_size
+            1,                                     # abi_version
+            int(limit), int(offset),
+            int(bool(has_score_threshold)), float(score_threshold),
+            int(max_results), int(bool(with_payload)), int(bool(with_vector)),
+        )
+        out = ctypes.c_void_p()
+        _check(
+            _lib.simvec_search_vector_ex(
+                self._handle,
+                _encode_str(collection),
+                data,
+                size,
+                ctypes.byref(opts),
+                _encode_json(query_filter),
+                ctypes.byref(out),
+            ),
+            self._handle,
+        )
+        return _take_json(out)
+
     def get(self, collection, point_id):
         out = ctypes.c_void_p()
         _check(

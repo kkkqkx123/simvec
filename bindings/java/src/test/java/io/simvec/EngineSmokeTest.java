@@ -60,6 +60,15 @@ class EngineSmokeTest {
                     Map.of("vector", toList(new float[]{1, 0, 0, 0}), "limit", 5));
             assertEquals(2, queryHits.size());
 
+            // Range via JSON and the extended search symbol cap the result set.
+            List<Map<String, Object>> ranged = engine.search("docs", Map.of(
+                    "vector", toList(new float[]{1, 0, 0, 0}), "limit", 5,
+                    "search_mode", Map.of("Range", Map.of("radius", 0, "max_results", 1))));
+            assertEquals(1, ranged.size());
+            List<Map<String, Object>> ex = engine.searchVectorEx("docs",
+                    new float[]{1, 0, 0, 0}, 5, 0, false, 0, 1, true, false, null);
+            assertEquals(1, ex.size());
+
             Map<String, Object> fetched = engine.get("docs", "1");
             assertNotNull(fetched.get("vector"));
 

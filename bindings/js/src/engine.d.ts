@@ -56,6 +56,20 @@ export declare class Engine {
     withPayload?: boolean,
     withVector?: boolean,
   ): JsonObject[];
+  searchVectorEx(
+    collection: string,
+    vector: number[] | Float32Array,
+    options?: {
+      limit?: number;
+      offset?: number;
+      hasScoreThreshold?: boolean;
+      scoreThreshold?: number;
+      maxResults?: number;
+      withPayload?: boolean;
+      withVector?: boolean;
+      filter?: JsonObject | null;
+    },
+  ): JsonObject[];
   get(collection: string, id: string | number): JsonObject;
   count(collection: string): number;
   countByFilter(collection: string, filter: JsonObject): number;

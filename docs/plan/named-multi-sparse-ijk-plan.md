@@ -2,7 +2,24 @@
 
 > 输入：A–H 全部落地后的工作区（`e54a71b`），对照 Qdrant `23065a0`（v1.20.2）。
 > 上游文档：`docs/plan/named-multi-sparse-task-list.md`（A–H 任务与验收）、`docs/plan/named-multi-sparse-fgh-execution.md`（上一轮执行记录）、`docs/analysis/named-multi-sparse-issue-list.md`（问题 ID 与残余项）。
-> 本文只写**尚未做**的事，逐项给出「Qdrant 怎么做（文件:行）」→「simvec 现状」→「改哪个符号」→「怎么验收」→「怎么回退」。
+> 本文原文只写**尚未做**的事，逐项给出「Qdrant 怎么做（文件:行）」→「simvec 现状」→「改哪个符号」→「怎么验收」→「怎么回退」。
+>
+> **执行状态（本轮更新，2026）：** 下方方案是当时的待办规划，现为历史记录；实际落地情况如下，以各 ADR 的「已实现」版本为准。
+>
+> | 切片 | 状态 | 交付记录 |
+> |---|---|---|
+> | I 查询语义统一 | ✅ 已实现 | `SearchQuery::score_threshold()`/`effective_limit()`/`validate_thresholds()`；见 `AGENTS.md` Score contract |
+> | J ABI 表达力 | ✅ 已实现 | `simvec_search_vector_ex` + `simvec_search_options_t`；旧符号保留 |
+> | K-1 稀疏字典 mmap | ✅ 已实现 | `sparse-index-type-design.md`（`SparseIndexType`/`dict.bin`/v3） |
+> | K-2 `Uint8` 权重 | ✅ 已实现 | `SparseDtypeParams` 仿射参数经 `spaces.json` v3；见 `sparse-index-type-design.md` |
+> | K-3a `update_slot` | ✅ 已实现 | 差分倒排原语；见 `ann-authoritative-vectors-design.md §9` |
+> | K-3b patch 原地稳定 | ✅ 已实现 | `ann-authoritative-vectors-design.md §9`（`apply_patch`/`replace_point`） |
+> | L Multi 量化 | ⛔ 未实现（计划要求，且本轮明确排除） | 门槛 bench 未做，无成本证据达标；见 `multi-quantization-gate.md` |
+>
+> 本轮 I/J/K-1/K-2/K-3a/K-3b 合并为**单个提交**（用户要求不拆分）。K-1/K-3b 的少量计划子项
+> `on_disk` 别名、`SparseMemoryHint`/`madvise`、字节比垃圾判据、`mark_needs_rebuild` 降级未实现，
+> 均不属 §5 验收判据，已在对应 ADR 的「未做子项」小节如实列出。L 是唯一未落地的切片，且这是
+> 计划本身「门槛未达不做」的状态，不是遗漏。
 
 ---
 

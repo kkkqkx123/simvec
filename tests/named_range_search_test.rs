@@ -5,8 +5,8 @@
 //! already implemented on the exact-scan read paths
 //! (`SearchQuery::score_threshold` / `SearchQuery::effective_limit`), but a
 //! whitelist — `reject_exact_query_controls` — rejected `Range` together with
-//! `TopK`, so named/kind collections could not use it. The whitelist now
-//! admits `Range` and keeps rejecting `TopK`.
+//! `TopK`. The whitelist now admits both (`TopK` is an alias of `KNN`), while
+//! dense-only `nprobe`/`quantization` controls stay rejected.
 //!
 //! The oracle used here is "the engine's own unlimited exact scan": a plain
 //! `KNN` query with `limit >= live rows` visits every point and scores it
@@ -364,23 +364,37 @@ fn range_rejects_non_finite_radius() {
 }
 
 #[test]
-fn topk_search_mode_is_still_rejected() {
+fn topk_search_mode_matches_limit_without_threshold() {
     let dir = tempfile::tempdir().unwrap();
     let engine = LocalVectorEngine::open(dir.path()).unwrap();
     seed_named(&engine, "c");
 
-    let mut query = SearchQuery::with_named("dense", VectorData::dense(dense(1)), 5);
-    query.search_mode = Some(SearchMode::TopK(5));
-    let err = engine.search("c", &query).unwrap_err();
-    assert!(
-        matches!(err, VectorSearchError::InvalidConfig(ref msg) if msg.contains("TopK")),
-        "TopK must stay dense-only, got {err:?}"
+    // TopK(n) is accepted on named and ignores a caller-supplied threshold:
+    // it is exactly `limit = n ∧ score_threshold = None`.
+    let mut topk = SearchQuery::with_named("dense", VectorData::dense(dense(1)), 5);
+    topk.search_mode = Some(SearchMode::TopK(5));
+    topk.score_threshold = Some(0.99);
+    let got = engine.search("c", &topk).unwrap();
+    assert_eq!(got.len(), 5, "TopK(5) returns exactly five rows");
+
+    let plain = SearchQuery::with_named("dense", VectorData::dense(dense(1)), 5);
+    assert_eq!(
+        ids(&got),
+        ids(&engine.search("c", &plain).unwrap()),
+        "TopK(5) is bit-for-bit the plain limit=5, no-threshold query"
     );
-    // The guard was not opened for the other dense-only knobs either.
+
+    // The guard still bites on the genuinely dense-only knobs.
     let mut nprobe = SearchQuery::with_named("dense", VectorData::dense(dense(1)), 5);
     nprobe.nprobe = Some(4);
     assert!(matches!(
         engine.search("c", &nprobe).unwrap_err(),
+        VectorSearchError::InvalidConfig(_)
+    ));
+    let mut quant = SearchQuery::with_named("dense", VectorData::dense(dense(1)), 5);
+    quant.quantization = Some(Default::default());
+    assert!(matches!(
+        engine.search("c", &quant).unwrap_err(),
         VectorSearchError::InvalidConfig(_)
     ));
 }
@@ -441,11 +455,8 @@ fn range_is_allowed_on_kind_collections() {
         .unwrap();
     assert_eq!(ids(&got), expected, "multi kind collection honors Range");
 
-    // And the guard still bites on kind collections where it must.
+    // TopK is admitted on kind collections too, as a KNN alias.
     let mut topk = SearchQuery::with_data(VectorData::multi(multi(1)), 5);
     topk.search_mode = Some(SearchMode::TopK(5));
-    assert!(matches!(
-        engine.search("m", &topk).unwrap_err(),
-        VectorSearchError::InvalidConfig(_)
-    ));
+    assert_eq!(engine.search("m", &topk).unwrap().len(), 5);
 }

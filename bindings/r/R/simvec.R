@@ -276,6 +276,24 @@ simvec_search_vector <- function(engine, collection, vector, limit, filter = NUL
 }
 
 #' @export
+simvec_search_vector_ex <- function(engine, collection, vector, limit = 10, offset = 0,
+                                    has_score_threshold = FALSE, score_threshold = 0,
+                                    max_results = 0, with_payload = TRUE,
+                                    with_vector = FALSE, filter = NULL) {
+  check_engine(engine)
+  res <- .Call(C_simvec_search_vector_ex, engine$ptr,
+    tostring(collection, "collection"), as.numeric(vector),
+    as.numeric(limit), as.numeric(offset), isTRUE(has_score_threshold),
+    as.numeric(score_threshold), as.numeric(max_results),
+    isTRUE(with_payload), isTRUE(with_vector), to_json_or_null(filter))
+  out <- from_json(payload_or_raise(res))
+  if (is.null(out)) {
+    return(list())
+  }
+  out
+}
+
+#' @export
 simvec_get <- function(engine, collection, id) {
   check_engine(engine)
   res <- .Call(C_simvec_get, engine$ptr,
