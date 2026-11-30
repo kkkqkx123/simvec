@@ -316,6 +316,7 @@ impl QuantStore {
         segment_slots: u32,
         slot_base: u32,
         count: u32,
+        dtype: crate::storage::vectors::VectorDtypeMeta,
     ) -> Result<bool> {
         if !self.is_ready() {
             return Ok(false);
@@ -330,15 +331,19 @@ impl QuantStore {
         file.set_len(total)?;
         for local in 0..count {
             let global = slot_base + local;
-            let Some(vector) = crate::storage::vectors::Vectors::read_slot(
+            let Some(vector) = crate::storage::vectors::Vectors::read_slot_cow(
                 vectors,
                 global as u64,
                 segment_slots,
                 self.dim,
-            ) else {
+                dtype,
+            )
+            .ok()
+            .flatten()
+            else {
                 continue;
             };
-            let code = self.encode(vector)?;
+            let code = self.encode(&vector)?;
             if code.len() != self.bytes_per_vector {
                 return Err(VectorSearchError::Internal(format!(
                     "quant code length {} != expected {}",

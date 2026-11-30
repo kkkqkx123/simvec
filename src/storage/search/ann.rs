@@ -31,6 +31,7 @@ impl CollectionStore {
                     segment_slots: snap.segment_slots,
                     slot_base: segment.start,
                     filter_mask: snap.filter_mask,
+                    dtype_meta: snap.dtype_meta,
                 };
                 candidates.extend(segment.index.probe_candidates(
                     query.primary_vector(),
@@ -73,7 +74,12 @@ impl CollectionStore {
                 }),
                 _ => None,
             };
-            let access = MmapVectorAccess::new(snap.vsnap, snap.segment_slots, snap.dim);
+            let access = MmapVectorAccess::new_with_dtype(
+                snap.vsnap,
+                snap.segment_slots,
+                snap.dim,
+                snap.dtype_meta,
+            );
             let ctx = HnswSearchContext {
                 tombstones: Some(snap.tombstones),
                 vectors: &access,
@@ -114,7 +120,12 @@ impl CollectionStore {
                 }),
                 _ => None,
             };
-            let access = MmapVectorAccess::new(snap.vsnap, snap.segment_slots, snap.dim);
+            let access = MmapVectorAccess::new_with_dtype(
+                snap.vsnap,
+                snap.segment_slots,
+                snap.dim,
+                snap.dtype_meta,
+            );
             let ctx = HnswSearchContext {
                 tombstones: Some(snap.tombstones),
                 vectors: &access,
@@ -236,8 +247,16 @@ impl CollectionStore {
         candidates
             .into_iter()
             .filter_map(|(_, slot)| {
-                let v = Vectors::read_slot(snap.vsnap, slot as u64, snap.segment_slots, snap.dim)?;
-                let dist = crate::distance::distance(metric, query.primary_vector(), v);
+                let v = Vectors::read_slot_cow(
+                    snap.vsnap,
+                    slot as u64,
+                    snap.segment_slots,
+                    snap.dim,
+                    snap.dtype_meta,
+                )
+                .ok()
+                .flatten()?;
+                let dist = crate::distance::distance(metric, query.primary_vector(), &v);
                 Some((crate::distance::to_score(metric, dist), slot))
             })
             .collect()

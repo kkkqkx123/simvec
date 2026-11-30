@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use memmap2::Mmap;
 
-use crate::storage::vectors::Vectors;
+use crate::storage::vectors::{VectorDtypeMeta, Vectors};
 
 /// Read-only, slot-addressed access to the f32 vectors an ANN graph traverses.
 ///
@@ -91,21 +91,101 @@ pub(crate) struct MmapVectorAccess<'a> {
     pub segments: &'a [Arc<Mmap>],
     pub segment_slots: u32,
     pub dim: usize,
+    dtype: VectorDtypeMeta,
+}
+
+thread_local! {
+    /// Two reusable decode buffers: one for query-to-row distances, both for
+    /// node-to-node distances during graph construction and repair.
+    static MMAP_SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
 impl<'a> MmapVectorAccess<'a> {
+    #[cfg(test)]
     pub(crate) fn new(segments: &'a [Arc<Mmap>], segment_slots: u32, dim: usize) -> Self {
+        Self::new_with_dtype(segments, segment_slots, dim, VectorDtypeMeta::default())
+    }
+
+    pub(crate) fn new_with_dtype(
+        segments: &'a [Arc<Mmap>],
+        segment_slots: u32,
+        dim: usize,
+        dtype: VectorDtypeMeta,
+    ) -> Self {
         Self {
             segments,
             segment_slots,
             dim,
+            dtype,
         }
+    }
+
+    fn decode_into(&self, global_slot: u64, out: &mut Vec<f32>) -> Option<()> {
+        let bytes = Vectors::read_slot_bytes(
+            self.segments,
+            global_slot,
+            self.segment_slots,
+            self.dim,
+            self.dtype,
+        )?;
+        crate::distance::dtype::decode_typed_into(
+            self.dtype.dtype,
+            self.dim,
+            bytes,
+            self.dtype.params(),
+            out,
+        )
+        .ok()
     }
 }
 
 impl VectorAccess for MmapVectorAccess<'_> {
     fn get(&self, global_slot: u64) -> Option<Cow<'_, [f32]>> {
-        Vectors::read_slot(self.segments, global_slot, self.segment_slots, self.dim)
-            .map(Cow::Borrowed)
+        Vectors::read_slot_cow(
+            self.segments,
+            global_slot,
+            self.segment_slots,
+            self.dim,
+            self.dtype,
+        )
+        .ok()
+        .flatten()
+    }
+
+    fn distance_to(
+        &self,
+        global_slot: u64,
+        query: &[f32],
+        metric: crate::types::DistanceMetric,
+    ) -> Option<f32> {
+        if self.dtype.dtype == crate::types::VectorDataType::F32 {
+            let v = Vectors::read_slot(self.segments, global_slot, self.segment_slots, self.dim)?;
+            return Some(crate::distance::distance(metric, query, v));
+        }
+        MMAP_SCRATCH.with(|cell| {
+            let mut pair = cell.borrow_mut();
+            self.decode_into(global_slot, &mut pair.0)?;
+            Some(crate::distance::distance(metric, query, &pair.0))
+        })
+    }
+
+    fn distance_between(
+        &self,
+        a: u64,
+        b: u64,
+        metric: crate::types::DistanceMetric,
+    ) -> Option<f32> {
+        if self.dtype.dtype == crate::types::VectorDataType::F32 {
+            let va = Vectors::read_slot(self.segments, a, self.segment_slots, self.dim)?;
+            let vb = Vectors::read_slot(self.segments, b, self.segment_slots, self.dim)?;
+            return Some(crate::distance::distance(metric, va, vb));
+        }
+        MMAP_SCRATCH.with(|cell| {
+            let mut pair = cell.borrow_mut();
+            self.decode_into(a, &mut pair.0)?;
+            self.decode_into(b, &mut pair.1)?;
+            Some(crate::distance::distance(metric, &pair.0, &pair.1))
+        })
     }
 }

@@ -121,6 +121,7 @@ impl CollectionStore {
                 &SearchSnapshot {
                     dim: snap.dim,
                     segment_slots: snap.segment_slots,
+                    dtype_meta: snap.dtype_meta,
                     tombstones: snap.tombstones,
                     vsnap: snap.vsnap,
                     keysnap: snap.keysnap,
@@ -145,12 +146,19 @@ impl CollectionStore {
             // visible top-k.
             let mut reranked: Vec<(f32, u32)> = Vec::with_capacity(quant_candidates.len());
             for (_, slot) in quant_candidates {
-                let Some(v) =
-                    Vectors::read_slot(snap.vsnap, slot as u64, snap.segment_slots, snap.dim)
+                let Some(v) = Vectors::read_slot_cow(
+                    snap.vsnap,
+                    slot as u64,
+                    snap.segment_slots,
+                    snap.dim,
+                    snap.dtype_meta,
+                )
+                .ok()
+                .flatten()
                 else {
                     continue;
                 };
-                let dist = crate::distance::distance(metric, query.primary_vector(), v);
+                let dist = crate::distance::distance(metric, query.primary_vector(), &v);
                 let score = crate::distance::to_score(metric, dist);
                 reranked.push((score, slot));
             }
@@ -169,6 +177,7 @@ impl CollectionStore {
             &SearchSnapshot {
                 dim: snap.dim,
                 segment_slots: snap.segment_slots,
+                dtype_meta: snap.dtype_meta,
                 tombstones: snap.tombstones,
                 vsnap: snap.vsnap,
                 keysnap: snap.keysnap,

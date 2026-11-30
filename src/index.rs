@@ -56,6 +56,8 @@ pub(crate) struct IndexBuildParams<'a> {
     pub slot_base: u32,
     /// Optional per-slot progress sink, incremented once per processed slot.
     pub progress: Option<&'a AtomicU64>,
+    /// Element layout of the authoritative vector rows.
+    pub dtype_meta: crate::storage::vectors::VectorDtypeMeta,
 }
 
 impl<'a> IndexBuildParams<'a> {
@@ -77,7 +79,17 @@ impl<'a> IndexBuildParams<'a> {
             segment_slots,
             slot_base: 0,
             progress: None,
+            dtype_meta: crate::storage::vectors::VectorDtypeMeta::default(),
         }
+    }
+
+    /// Read typed rows through the same encoding the writer used.
+    pub(crate) fn with_dtype(
+        mut self,
+        dtype_meta: crate::storage::vectors::VectorDtypeMeta,
+    ) -> Self {
+        self.dtype_meta = dtype_meta;
+        self
     }
 
     /// Read vectors from `base + slot` instead of slot 0.
@@ -123,6 +135,7 @@ pub(crate) struct IvfSearchContext<'a> {
     /// Global slot base for segment-local assignments.
     pub slot_base: u32,
     pub filter_mask: Option<&'a BitVec>,
+    pub dtype_meta: crate::storage::vectors::VectorDtypeMeta,
 }
 
 /// In-memory IVFFlat index for one collection.
@@ -183,17 +196,19 @@ impl IvfIndex {
             }
             reservoir
         };
-        let sample: Vec<&[f32]> = sample_slots
-            .iter()
-            .filter_map(|&s| {
-                Vectors::read_slot(
-                    params.vectors,
-                    (s + params.slot_base) as u64,
-                    params.segment_slots,
-                    params.dim,
-                )
-            })
-            .collect();
+        let mut decoded: Vec<Vec<f32>> = Vec::with_capacity(sample_slots.len());
+        for &s in &sample_slots {
+            if let Some(v) = Vectors::read_slot_cow(
+                params.vectors,
+                (s + params.slot_base) as u64,
+                params.segment_slots,
+                params.dim,
+                params.dtype_meta,
+            )? {
+                decoded.push(v.into_owned());
+            }
+        }
+        let sample: Vec<&[f32]> = decoded.iter().map(|v| v.as_slice()).collect();
 
         let mut seed = collection.len() as u64;
         for b in collection.as_bytes() {
@@ -221,13 +236,14 @@ impl IvfIndex {
         let total = slots.len() as u64;
         let milestone = (total / 10).max(10_000);
         for &slot in slots.iter() {
-            if let Some(v) = Vectors::read_slot(
+            if let Some(v) = Vectors::read_slot_cow(
                 params.vectors,
                 (slot + params.slot_base) as u64,
                 params.segment_slots,
                 params.dim,
-            ) {
-                index.assign_slot(slot, v);
+                params.dtype_meta,
+            )? {
+                index.assign_slot(slot, &v);
             }
             if let Some(progress) = params.progress {
                 let done = progress.fetch_add(1, Ordering::Relaxed) + 1;
@@ -435,9 +451,16 @@ impl IvfIndex {
             })
             .filter_map(|s| {
                 let global = s + ctx.slot_base;
-                let v =
-                    Vectors::read_slot(ctx.vectors, global as u64, ctx.segment_slots, self.dim)?;
-                let dist = crate::distance::distance(self.metric, query, v);
+                let v = Vectors::read_slot_cow(
+                    ctx.vectors,
+                    global as u64,
+                    ctx.segment_slots,
+                    self.dim,
+                    ctx.dtype_meta,
+                )
+                .ok()
+                .flatten()?;
+                let dist = crate::distance::distance(self.metric, query, &v);
                 Some((crate::distance::to_score(self.metric, dist), global))
             })
             .collect();
@@ -456,6 +479,7 @@ impl IvfIndex {
         vectors: &[Arc<Mmap>],
         segment_slots: u32,
         slot_base: u32,
+        dtype_meta: crate::storage::vectors::VectorDtypeMeta,
     ) -> f64 {
         let is_spherical = matches!(self.metric, DistanceMetric::Cosine | DistanceMetric::Dot);
         let slot_map = self.slot_list.read();
@@ -472,7 +496,15 @@ impl IvfIndex {
             if list == UNASSIGNED || list as usize >= self.centroids.len() {
                 continue;
             }
-            let Some(v) = Vectors::read_slot(vectors, global as u64, segment_slots, self.dim)
+            let Some(v) = Vectors::read_slot_cow(
+                vectors,
+                global as u64,
+                segment_slots,
+                self.dim,
+                dtype_meta,
+            )
+            .ok()
+            .flatten()
             else {
                 continue;
             };

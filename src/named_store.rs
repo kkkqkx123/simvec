@@ -17,7 +17,7 @@ mod tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -183,6 +183,10 @@ pub struct NamedStore {
     max_points: Option<u64>,
     /// Serializes WAL append, in-memory apply and checkpoint/truncate.
     gate: Mutex<()>,
+    /// Time spent waiting for the checkpoint gate, in microseconds.
+    checkpoint_gate_wait_us: AtomicU64,
+    /// Last maintenance failure reported by a background job.
+    maintenance_error: Mutex<Option<String>>,
     /// Operational counters for the exact-scan path.
     metrics: Metrics,
     /// Published data generation. Its lsn bounds WAL replay.

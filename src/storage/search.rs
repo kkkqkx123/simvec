@@ -36,6 +36,7 @@ mod quantized;
 struct SearchSnapshot<'a> {
     dim: usize,
     segment_slots: u32,
+    dtype_meta: crate::storage::vectors::VectorDtypeMeta,
     tombstones: &'a TombstoneBits,
     vsnap: &'a [Arc<memmap2::Mmap>],
     keysnap: &'a KeysView,
@@ -78,6 +79,7 @@ impl CollectionStore {
             dim,
             metric,
             segment_slots,
+            dtype_meta,
             next_slot,
             tombstones,
             vsnap,
@@ -109,6 +111,7 @@ impl CollectionStore {
                 inner.meta.vector_size,
                 inner.meta.distance,
                 inner.meta.segment_slots,
+                data.vectors.dtype_meta(),
                 inner.meta.next_slot,
                 data.tombstones.load(),
                 data.vectors.snapshot(),
@@ -126,6 +129,7 @@ impl CollectionStore {
         let snap = SearchSnapshot {
             dim,
             segment_slots,
+            dtype_meta,
             tombstones: &tombstones,
             vsnap: &vsnap,
             keysnap: &keysnap,

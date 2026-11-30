@@ -56,6 +56,7 @@ const COMMIT_ATTEMPTS: usize = 4;
 struct CompactionPlan {
     /// Metadata snapshot the staged generation is built from.
     meta: Meta,
+    meta_dtype: crate::storage::vectors::VectorDtypeMeta,
     dim: usize,
     segment_slots: u32,
     /// Slot high-water mark the plan covers.
@@ -74,6 +75,7 @@ struct CompactionPlan {
 /// Compute the plan from a metadata snapshot and the current tombstone bits.
 fn build_plan(
     meta: &Meta,
+    dtype: crate::storage::vectors::VectorDtypeMeta,
     tombstones: &TombstoneBits,
     inner: &super::StoreInner,
 ) -> CompactionPlan {
@@ -82,6 +84,7 @@ fn build_plan(
     let live_count = map.iter().filter(|s| **s != u32::MAX).count() as u64;
     CompactionPlan {
         meta: meta.clone(),
+        meta_dtype: dtype,
         dim: meta.vector_size,
         segment_slots: meta.segment_slots,
         next_slot: meta.next_slot,
@@ -192,8 +195,10 @@ pub(crate) fn write_vectors_file(
     new_capacity: u64,
     old_vectors: &[Arc<Mmap>],
     map: &[u32],
+    dtype: crate::storage::vectors::VectorDtypeMeta,
 ) -> Result<()> {
-    let total = new_capacity as usize * dim * 4;
+    let stride = dtype.bytes_per_vector(dim);
+    let total = new_capacity as usize * stride;
     let mut file = File::create(path)?;
     file.set_len(total as u64)?;
     file.sync_all()?;
@@ -207,15 +212,15 @@ pub(crate) fn write_vectors_file(
         let seg = old_vectors.get(seg_idx).ok_or_else(|| {
             VectorSearchError::CorruptData(format!("slot {old_slot} out of vectors.bin range"))
         })?;
-        let offset = in_seg * dim * 4;
-        let end = offset + dim * 4;
+        let offset = in_seg * stride;
+        let end = offset + stride;
         if end > seg.len() {
             return Err(VectorSearchError::CorruptData(format!(
                 "slot {old_slot} out of vectors.bin range"
             )));
         }
         let bytes = &seg[offset..end];
-        let dst = *new_slot as usize * dim * 4;
+        let dst = *new_slot as usize * stride;
         if dst + bytes.len() > total {
             return Err(VectorSearchError::Internal(
                 "compaction vector write out of bounds".to_string(),
@@ -233,16 +238,18 @@ fn stage_hnsw_segments(
     dir: &Path,
     meta: &Meta,
     config: &HnswConfig,
+    dtype: crate::storage::vectors::VectorDtypeMeta,
 ) -> Result<Vec<SegmentHnsw>> {
     let boundary = segments::immutable_end(meta.next_slot, meta.segment_slots);
     if boundary == 0 {
         return Ok(Vec::new());
     }
-    let vectors = Vectors::open(
+    let vectors = Vectors::open_with_dtype(
         dir,
         meta.vector_size,
         meta.segment_slots,
         meta.slot_capacity,
+        dtype,
     )?;
     let snapshot = vectors.snapshot();
     let step = meta.segment_slots.max(1);
@@ -260,6 +267,7 @@ fn stage_hnsw_segments(
                 &snapshot,
                 meta.segment_slots,
             )
+            .with_dtype(dtype)
             .with_slot_base(start),
             config,
         )?;
@@ -274,6 +282,7 @@ fn stage_hnsw_segments(
                     meta.segment_slots,
                     start,
                     end - start,
+                    dtype,
                 )?,
                 _ => false,
             }
@@ -395,7 +404,7 @@ impl CollectionStore {
                     return Ok(inner.meta.live_count);
                 }
                 let tombstones = self.data_arc().tombstones.load();
-                build_plan(&inner.meta, &tombstones, &inner)
+                build_plan(&inner.meta, self.data_arc().vectors.dtype_meta(), &tombstones, &inner)
             };
             let version = self.mutations.load(AtomicOrdering::Relaxed);
             let staged = self.generation.read().stage()?;
@@ -442,7 +451,7 @@ impl CollectionStore {
                 return Ok(inner.meta.live_count);
             }
             let tombstones = self.data_arc().tombstones.load();
-            build_plan(&inner.meta, &tombstones, &inner)
+            build_plan(&inner.meta, self.data_arc().vectors.dtype_meta(), &tombstones, &inner)
         };
         let staged = self.generation.read().stage()?;
         let remapped = match self.stage_generation(&plan, &staged) {
@@ -536,6 +545,7 @@ impl CollectionStore {
                 end - start,
                 &old_vectors,
                 &map,
+                plan.meta_dtype,
             )?;
             // Carry the element dtype header into the staged generation:
             // compacted vector bytes keep their quantized precision, so the
@@ -553,6 +563,7 @@ impl CollectionStore {
                 plan.new_capacity,
                 &files.vectors.snapshot(),
                 &plan.map,
+                plan.meta_dtype,
             )?;
             q.write_compacted_meta(dir, plan.new_capacity)?;
         }
@@ -678,11 +689,15 @@ impl CollectionStore {
         meta.save(dir)?;
 
         let hnsw = match &meta.index {
-            IndexConfig::Hnsw(config) => stage_hnsw_segments(self, dir, &meta, config)?,
+            IndexConfig::Hnsw(config) => {
+                stage_hnsw_segments(self, dir, &meta, config, plan.meta_dtype)?
+            }
             _ => Vec::new(),
         };
         let ivf = match &meta.index {
-            IndexConfig::Ivf(Some(config)) => self.stage_ivf_segments(dir, &meta, config)?,
+            IndexConfig::Ivf(Some(config)) => {
+                self.stage_ivf_segments(dir, &meta, config, plan.meta_dtype)?
+            }
             _ => Vec::new(),
         };
         Ok(StagedIndex { ivf, hnsw })
@@ -835,6 +850,7 @@ impl CollectionStore {
         dir: &Path,
         meta: &Meta,
         config: &IvfConfig,
+        dtype: crate::storage::vectors::VectorDtypeMeta,
     ) -> Result<Vec<SegmentIvf>> {
         let boundary = segments::immutable_end(meta.next_slot, meta.segment_slots);
         if boundary == 0 {
@@ -861,6 +877,7 @@ impl CollectionStore {
                     &snapshot,
                     meta.segment_slots,
                 )
+                .with_dtype(dtype)
                 .with_slot_base(start),
                 config,
             )?;

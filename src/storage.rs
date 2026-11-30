@@ -877,7 +877,7 @@ fn copy_snapshot_file(
     // A WAL segment directly under `wal/` is named by its first lsn. Bind its
     // manifest version to that lsn instead of the generation id so unchanged
     // segments stay reusable across generation advances. Other wal files
-    // (`acked-lsn`, `blobs.bin`) stay bound to the generation.
+    // (`acked-lsn`, blob shards) stay bound to the generation.
     let segment = wal
         .filter(|wal| src.parent() == Some(wal.root))
         .and_then(|_| {

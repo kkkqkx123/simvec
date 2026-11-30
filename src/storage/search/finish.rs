@@ -34,8 +34,16 @@ impl CollectionStore {
                     .is_none_or(|m| (s as usize) < m.len() && m[s as usize])
             })
             .filter_map(|s| {
-                let v = Vectors::read_slot(snap.vsnap, s as u64, snap.segment_slots, snap.dim)?;
-                let dist = crate::distance::distance(metric, query.primary_vector(), v);
+                let v = Vectors::read_slot_cow(
+                    snap.vsnap,
+                    s as u64,
+                    snap.segment_slots,
+                    snap.dim,
+                    snap.dtype_meta,
+                )
+                .ok()
+                .flatten()?;
+                let dist = crate::distance::distance(metric, query.primary_vector(), &v);
                 Some((crate::distance::to_score(metric, dist), s))
             })
             .collect();
@@ -176,14 +184,18 @@ impl CollectionStore {
                 }
             }
             if with_vector {
-                let v = Vectors::read_slot(vsnap, slot as u64, *segment_slots, *dim).ok_or_else(
-                    || {
-                        VectorSearchError::CorruptData(format!(
-                            "slot {slot} out of vectors.bin range"
-                        ))
-                    },
-                )?;
-                result = result.with_vector(v.to_vec());
+                let v = Vectors::read_slot_cow(
+                    vsnap,
+                    slot as u64,
+                    *segment_slots,
+                    *dim,
+                    snap.dtype_meta,
+                )
+                .map_err(|e| VectorSearchError::CorruptData(e.to_string()))?
+                .ok_or_else(|| {
+                    VectorSearchError::CorruptData(format!("slot {slot} out of vectors.bin range"))
+                })?;
+                result = result.with_vector(v.into_owned());
             }
             results.push(result);
         }

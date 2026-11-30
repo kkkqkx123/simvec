@@ -393,9 +393,21 @@ fn wal_segments_roll_over_and_a_checkpoint_unlinks_them() {
         store.wal().appended_bytes() > storage.wal_segment_bytes,
         "several segments must be on disk before the checkpoint"
     );
+    let blob_shards = || -> usize {
+        std::fs::read_dir(&wal_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+            .filter(|name| {
+                let name = name.to_string_lossy();
+                name.starts_with("blobs-") && name.ends_with(".bin")
+            })
+            .count()
+    };
+    let shards_before = blob_shards();
+    assert!(shards_before > 0, "upserts must write blob shards");
     let files_before = std::fs::read_dir(&wal_dir).unwrap().count();
-    // Segments plus the prebuilt spare and the reference-form blob file.
-    assert_eq!(files_before, segments.len() + 2);
+    // Segments plus the prebuilt spare and one blob shard per used segment.
+    assert_eq!(files_before, segments.len() + 1 + shards_before);
 
     store.checkpoint().unwrap();
 
@@ -416,9 +428,11 @@ fn wal_segments_roll_over_and_a_checkpoint_unlinks_them() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     remaining.sort();
-    // Tail marker segment, durable ack, prebuilt spare and the append-only
-    // blob file (partial truncation keeps blobs for surviving references).
+    // Tail marker segment, durable ack, prebuilt spare and the shard for the
+    // retained tail (its upsert records still reference it). Shards of fully
+    // unlinked segments are removed with those segments.
     assert_eq!(remaining.len(), 4, "unexpected files: {remaining:?}");
+    assert_eq!(blob_shards(), 1, "only the retained tail's shard may remain");
 
     // Appending after the checkpoint reuses the marker tail segment and
     // replays cleanly.

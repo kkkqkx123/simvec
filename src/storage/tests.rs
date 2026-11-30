@@ -2068,13 +2068,14 @@ fn test_lz4_payload_size_checks_encoded_length() {
 /// WAL append, even when every individual field value would fit.
 #[test]
 fn test_batch_payload_merge_size_is_validated() {
-    use crate::types::{Payload, StorageConfig};
+    use crate::types::{Payload, PayloadCompression, StorageConfig};
 
     let tmp = tempfile::tempdir().unwrap();
     let store_dir = tmp.path().join("col_batch_payload_limit");
     let storage = StorageConfig {
         payload_block_size: 32,
         payload_page_size: 256,
+        payload_compression: PayloadCompression::None,
         ..StorageConfig::default()
     };
     let store = CollectionStore::create_with_storage(

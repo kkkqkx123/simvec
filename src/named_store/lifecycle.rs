@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -243,6 +243,8 @@ impl NamedStore {
             wal,
             storage: storage.clone(),
             gate: Mutex::new(()),
+            checkpoint_gate_wait_us: AtomicU64::new(0),
+            maintenance_error: Mutex::new(None),
             metrics: Metrics::default(),
             generation: parking_lot::RwLock::new(generation),
             blobs: arc_swap::ArcSwap::from(Arc::new(blobs)),
@@ -360,6 +362,8 @@ impl NamedStore {
             wal,
             storage: storage.clone(),
             gate: Mutex::new(()),
+            checkpoint_gate_wait_us: AtomicU64::new(0),
+            maintenance_error: Mutex::new(None),
             metrics: Metrics::default(),
             generation: parking_lot::RwLock::new(generation),
             blobs: arc_swap::ArcSwap::from(Arc::new(blobs)),
@@ -547,9 +551,43 @@ impl NamedStore {
     /// manifests, then the snapshot that references them, then the log.
     pub fn checkpoint(&self) -> Result<()> {
         self.ensure_not_poisoned()?;
+        let started = std::time::Instant::now();
         let _gate = self.gate.lock();
+        self.checkpoint_gate_wait_us
+            .store(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         let mut inner = self.inner.lock();
         self.checkpoint_from_locked(&mut inner)
+    }
+
+    /// Whether the WAL has grown past the checkpoint threshold.
+    pub fn needs_checkpoint(&self) -> bool {
+        self.wal.appended_bytes() >= self.storage.wal_checkpoint_bytes
+    }
+
+    /// Bytes still held by the WAL's blob shards.
+    pub fn wal_blob_bytes(&self) -> u64 {
+        self.wal.blob_bytes()
+    }
+
+    /// Microseconds the last checkpoint waited for the write gate.
+    pub fn gate_wait_us(&self) -> u64 {
+        self.checkpoint_gate_wait_us
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record a maintenance failure for operational status.
+    pub(crate) fn record_maintenance_error(&self, message: &str) {
+        *self.maintenance_error.lock() = Some(message.to_string());
+    }
+
+    /// Clear the recorded maintenance failure after a successful job.
+    pub(crate) fn clear_maintenance_error(&self) {
+        *self.maintenance_error.lock() = None;
+    }
+
+    /// Recorded maintenance failure, if any.
+    pub(crate) fn maintenance_error(&self) -> Option<String> {
+        self.maintenance_error.lock().clone()
     }
 
     /// Rebuild each dense space's ANN from the authoritative columnar blob

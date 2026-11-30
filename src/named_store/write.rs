@@ -262,11 +262,9 @@ impl NamedStore {
         }
         self.metrics()
             .record_apply_txn(upserts, deletes, started.elapsed());
-        if self.wal.appended_bytes() >= self.storage.wal_checkpoint_bytes {
-            if let Err(error) = self.checkpoint_from_locked(inner) {
-                tracing::warn!(error = %error, "named store checkpoint failed");
-            }
-        }
+        // Checkpoint scheduling belongs to the maintenance worker: doing the
+        // fsync here would put it inside the writer's lock hold and on its
+        // critical path.
         Ok(())
     }
 

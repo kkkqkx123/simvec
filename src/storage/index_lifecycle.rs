@@ -76,6 +76,7 @@ impl CollectionStore {
         }
         let built = HnswIndex::build(
             &IndexBuildParams::new(name, dim, metric, &local, &vsnap, segment_slots)
+                .with_dtype(files.vectors.dtype_meta())
                 .with_slot_base(start),
             config,
         )?;
@@ -94,6 +95,7 @@ impl CollectionStore {
                     segment_slots,
                     start,
                     end - start,
+                    files.vectors.dtype_meta(),
                 )?,
                 _ => false,
             }
@@ -262,6 +264,7 @@ impl CollectionStore {
         }
         let mut index = IvfIndex::build(
             &IndexBuildParams::new(name, dim, metric, &local, &vsnap, segment_slots)
+                .with_dtype(files.vectors.dtype_meta())
                 .with_slot_base(start),
             config,
         )?;
@@ -407,12 +410,13 @@ impl CollectionStore {
                 // counted so staleness-based rebuilding can see them.
                 let vsnap = files.vectors.snapshot();
                 if let Some(target) = segmented.iter().find(|s| slot >= s.start && slot < s.end) {
-                    target.index.insert(
+                    target.index.insert_with_dtype(
                         slot - target.start,
                         vector,
                         &vsnap,
                         segment_slots,
                         target.start,
+                        files.vectors.dtype_meta(),
                     );
                 }
                 return;
@@ -427,12 +431,13 @@ impl CollectionStore {
                     let vsnap = files.vectors.snapshot();
                     let mut graphs = (**segmented).clone();
                     if let Some(target) = graphs.iter_mut().find(|s| s.start == 0) {
-                        target.index.insert(
+                        target.index.insert_with_dtype(
                             slot - target.start,
                             vector,
                             &vsnap,
                             segment_slots,
                             target.start,
+                            files.vectors.dtype_meta(),
                         );
                         target.end = slot + 1;
                         files.hnsw_segments.store(Arc::new(graphs));
@@ -741,15 +746,23 @@ impl CollectionStore {
                 // The first segment is still growing: incremental adjacency
                 // edits keep the graph live under concurrent reads.
                 if let Some(target) = graphs.iter_mut().find(|s| s.start == 0) {
-                    if let Some(vector) =
-                        Vectors::read_slot(&vsnap, slot as u64, segment_slots, dim)
+                    if let Some(vector) = Vectors::read_slot_cow(
+                        &vsnap,
+                        slot as u64,
+                        segment_slots,
+                        dim,
+                        files.vectors.dtype_meta(),
+                    )
+                    .ok()
+                    .flatten()
                     {
-                        target.index.insert(
+                        target.index.insert_with_dtype(
                             slot - target.start,
-                            vector,
+                            &vector,
                             &vsnap,
                             segment_slots,
                             target.start,
+                            files.vectors.dtype_meta(),
                         );
                     }
                     target.end = target.end.max(slot + 1);
@@ -838,13 +851,17 @@ impl CollectionStore {
             let local_segment = slot / step * step;
             if local_segment == 0 && slot < step {
                 if let Some(target) = segments.iter_mut().find(|s| s.start == 0) {
-                    if let Some(v) = Vectors::read_slot(
+                    if let Some(v) = Vectors::read_slot_cow(
                         &files.vectors.snapshot(),
                         slot as u64,
                         segment_slots,
                         dim,
-                    ) {
-                        target.index.assign_slot(slot - target.start, v);
+                        files.vectors.dtype_meta(),
+                    )
+                    .ok()
+                    .flatten()
+                    {
+                        target.index.assign_slot(slot - target.start, &v);
                         target.index.note_upsert();
                     }
                     target.end = target.end.max(slot + 1);
@@ -938,7 +955,14 @@ impl CollectionStore {
         }
         let tombstones = files.tombstones.load();
         let vsnap = files.vectors.snapshot();
-        index.drift_ratio(&samples, &tombstones, &vsnap, segment_slots, 0)
+        index.drift_ratio(
+            &samples,
+            &tombstones,
+            &vsnap,
+            segment_slots,
+            0,
+            files.vectors.dtype_meta(),
+        )
     }
 
     /// Published IVF index plus its configuration, for the maintenance

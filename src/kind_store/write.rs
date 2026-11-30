@@ -220,11 +220,8 @@ impl KindStore {
         }
         self.metrics()
             .record_apply_txn(upserts, deletes, started.elapsed());
-        if self.wal.appended_bytes() >= self.storage.wal_checkpoint_bytes {
-            if let Err(error) = self.checkpoint_from_locked(inner) {
-                tracing::warn!(error = %error, "kind store checkpoint failed");
-            }
-        }
+        // The maintenance worker owns checkpoint scheduling so fsync does not
+        // run on the writer's critical path.
         Ok(())
     }
 

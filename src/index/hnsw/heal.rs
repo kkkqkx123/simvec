@@ -21,6 +21,7 @@ impl HnswIndex {
     /// table used by `deleted`. Called under the store write lock, while
     /// searches may still traverse the graph under short per-layer locks.
     /// Backwards-compatible mmap entry point for dense callers.
+    #[cfg(test)]
     pub(crate) fn heal_deleted(
         &self,
         slot: u32,
@@ -29,7 +30,27 @@ impl HnswIndex {
         slot_base: u32,
         deleted: impl Fn(u32) -> bool,
     ) {
-        let access = crate::index::MmapVectorAccess::new(vectors, segment_slots, self.dim);
+        self.heal_deleted_with_dtype(
+            slot,
+            vectors,
+            segment_slots,
+            slot_base,
+            deleted,
+            crate::storage::vectors::VectorDtypeMeta::default(),
+        );
+    }
+
+    pub(crate) fn heal_deleted_with_dtype(
+        &self,
+        slot: u32,
+        vectors: &[Arc<memmap2::Mmap>],
+        segment_slots: u32,
+        slot_base: u32,
+        deleted: impl Fn(u32) -> bool,
+        dtype: crate::storage::vectors::VectorDtypeMeta,
+    ) {
+        let access =
+            crate::index::MmapVectorAccess::new_with_dtype(vectors, segment_slots, self.dim, dtype);
         self.heal_deleted_with_access(slot, &access, slot_base, deleted);
     }
 

@@ -77,6 +77,7 @@ pub(crate) const POINTS: &[&str] = &[
     "wal_after_append",
     "apply_before_ack",
     "wal_before_truncate",
+    "wal_after_ack_before_blob_gc",
     "checkpoint_after_flush",
     "checkpoint_after_tracker_publish",
     "compaction_after_publish",

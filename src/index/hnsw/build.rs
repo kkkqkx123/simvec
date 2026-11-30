@@ -24,7 +24,12 @@ impl HnswIndex {
     /// `IndexBuildParams::progress`, when attached, is incremented once per
     /// processed slot and emits milestone debug logs.
     pub(crate) fn build(params: &IndexBuildParams<'_>, config: &HnswConfig) -> Result<Self> {
-        let access = MmapVectorAccess::new(params.vectors, params.segment_slots, params.dim);
+        let access = MmapVectorAccess::new_with_dtype(
+            params.vectors,
+            params.segment_slots,
+            params.dim,
+            params.dtype_meta,
+        );
         let index = Self::build_from_access(
             params.collection,
             params.dim,
@@ -149,6 +154,7 @@ impl HnswIndex {
     /// can neither orphan a first node nor clobber an already-higher entry.
     /// Backwards-compatible mmap entry point. Dense callers keep their
     /// existing signature; the vector source is wrapped for the trait path.
+    #[cfg(test)]
     pub(crate) fn insert(
         &self,
         slot: u32,
@@ -157,7 +163,26 @@ impl HnswIndex {
         segment_slots: u32,
         slot_base: u32,
     ) {
-        let access = MmapVectorAccess::new(vectors, segment_slots, self.dim);
+        self.insert_with_dtype(
+            slot,
+            vector,
+            vectors,
+            segment_slots,
+            slot_base,
+            crate::storage::vectors::VectorDtypeMeta::default(),
+        );
+    }
+
+    pub(crate) fn insert_with_dtype(
+        &self,
+        slot: u32,
+        vector: &[f32],
+        vectors: &[Arc<memmap2::Mmap>],
+        segment_slots: u32,
+        slot_base: u32,
+        dtype: crate::storage::vectors::VectorDtypeMeta,
+    ) {
+        let access = MmapVectorAccess::new_with_dtype(vectors, segment_slots, self.dim, dtype);
         self.insert_with_access(slot, vector, &access, segment_slots, slot_base);
     }
 

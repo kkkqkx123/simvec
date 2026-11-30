@@ -87,9 +87,9 @@ impl LocalVectorEngine {
             return Ok(crate::types::MaintenanceStatus {
                 healthy: !named.is_poisoned(),
                 persisted_lsn: lsn,
-                wal_blob_bytes: 0,
-                gate_wait_ms: 0,
-                error: None,
+                wal_blob_bytes: named.wal_blob_bytes(),
+                gate_wait_ms: (named.gate_wait_us() / 1000) as u64,
+                error: named.maintenance_error(),
                 segments: Vec::new(),
                 by_space,
             });
@@ -104,9 +104,9 @@ impl LocalVectorEngine {
             return Ok(crate::types::MaintenanceStatus {
                 healthy: !kind.is_poisoned(),
                 persisted_lsn: lsn,
-                wal_blob_bytes: 0,
-                gate_wait_ms: 0,
-                error: None,
+                wal_blob_bytes: kind.wal_blob_bytes(),
+                gate_wait_ms: (kind.gate_wait_us() / 1000) as u64,
+                error: kind.maintenance_error(),
                 segments: Vec::new(),
                 by_space,
             });
@@ -268,6 +268,54 @@ impl LocalVectorEngine {
         if needs {
             Self::schedule_compaction(collection, jobs, &self.in_flight);
         }
+        let needs_checkpoint = {
+            let handles = self.stores.read();
+            match handles.get(collection) {
+                Some(SpaceHandle::Named(store)) => store.needs_checkpoint(),
+                Some(SpaceHandle::Kind(store)) => store.needs_checkpoint(),
+                _ => false,
+            }
+        };
+        if needs_checkpoint {
+            Self::schedule_checkpoint(collection, jobs, &self.in_flight);
+        }
+    }
+
+    /// Enqueue a named/kind checkpoint unless one is already scheduled.
+    pub(super) fn schedule_checkpoint(
+        name: &str,
+        jobs: &Sender<MaintenanceJob>,
+        in_flight: &Mutex<HashSet<String>>,
+    ) {
+        let key = format!("checkpoint:{name}");
+        let mut guard = in_flight.lock();
+        if guard.contains(&key) {
+            return;
+        }
+        guard.insert(key.clone());
+        if jobs.send(MaintenanceJob::Checkpoint(name.to_string())).is_err() {
+            guard.remove(&key);
+        }
+    }
+
+    pub(super) fn record_space_maintenance_error(
+        stores: &StoreRegistry,
+        name: &str,
+        message: &str,
+    ) {
+        match stores.read().get(name) {
+            Some(SpaceHandle::Named(store)) => store.record_maintenance_error(message),
+            Some(SpaceHandle::Kind(store)) => store.record_maintenance_error(message),
+            _ => {}
+        }
+    }
+
+    pub(super) fn clear_space_maintenance_error(stores: &StoreRegistry, name: &str) {
+        match stores.read().get(name) {
+            Some(SpaceHandle::Named(store)) => store.clear_maintenance_error(),
+            Some(SpaceHandle::Kind(store)) => store.clear_maintenance_error(),
+            _ => {}
+        }
     }
 
     /// Enqueue a compaction unless one is already scheduled/running. The
@@ -329,33 +377,36 @@ pub(super) fn maintenance_loop(
                     }
                 };
                 match result {
-                    Ok(live) => tracing::debug!(
-                        collection = %name,
-                        live,
-                        "maintenance compaction done"
-                    ),
-                    Err(e) => tracing::warn!(
-                        collection = %name,
-                        error = %e,
-                        "maintenance compaction failed"
-                    ),
+                    Ok(live) => {
+                        LocalVectorEngine::clear_space_maintenance_error(&stores, &name);
+                        tracing::debug!(collection = %name, live, "maintenance compaction done")
+                    }
+                    Err(e) => {
+                        LocalVectorEngine::record_space_maintenance_error(&stores, &name, &e.to_string());
+                        tracing::warn!(collection = %name, error = %e, "maintenance compaction failed")
+                    }
                 }
                 in_flight.lock().remove(&format!("compact:{name}"));
             }
             Ok(MaintenanceJob::Checkpoint(name)) => {
-                let store = stores.read().get(&name).and_then(|h| h.as_dense().cloned());
-                if let Some(store) = store {
-                    match store.checkpoint() {
-                        Ok(live) => tracing::debug!(
-                            collection = %name,
-                            live,
-                            "maintenance wal checkpoint done"
-                        ),
-                        Err(e) => tracing::warn!(
-                            collection = %name,
-                            error = %e,
-                            "maintenance wal checkpoint failed"
-                        ),
+                let handle = stores.read().get(&name).cloned();
+                let outcome = match handle {
+                    Some(SpaceHandle::Dense(store)) => store.checkpoint().map(|live| live.to_string()),
+                    Some(SpaceHandle::Named(store)) => store.checkpoint().map(|_| String::new()),
+                    Some(SpaceHandle::Kind(store)) => store.checkpoint().map(|_| String::new()),
+                    None => {
+                        in_flight.lock().remove(&format!("checkpoint:{name}"));
+                        continue;
+                    }
+                };
+                match outcome {
+                    Ok(live) => {
+                        LocalVectorEngine::clear_space_maintenance_error(&stores, &name);
+                        tracing::debug!(collection = %name, live, "maintenance wal checkpoint done")
+                    }
+                    Err(e) => {
+                        LocalVectorEngine::record_space_maintenance_error(&stores, &name, &e.to_string());
+                        tracing::warn!(collection = %name, error = %e, "maintenance wal checkpoint failed")
                     }
                 }
                 in_flight.lock().remove(&format!("checkpoint:{name}"));
@@ -411,12 +462,18 @@ pub(super) fn maintenance_sweep(
                     tracing::info!(collection = %name, "named garbage ratio warrants compaction");
                     LocalVectorEngine::schedule_compaction(name, jobs, in_flight);
                 }
+                if store.needs_checkpoint() {
+                    LocalVectorEngine::schedule_checkpoint(name, jobs, in_flight);
+                }
                 continue;
             }
             SpaceHandle::Kind(store) => {
                 if store.needs_compaction() {
                     tracing::info!(collection = %name, "kind garbage ratio warrants compaction");
                     LocalVectorEngine::schedule_compaction(name, jobs, in_flight);
+                }
+                if store.needs_checkpoint() {
+                    LocalVectorEngine::schedule_checkpoint(name, jobs, in_flight);
                 }
                 continue;
             }

@@ -60,6 +60,7 @@ impl QuantStore {
         live_slots: &[u32],
         dim: usize,
         stopped: &AtomicBool,
+        dtype: crate::storage::vectors::VectorDtypeMeta,
     ) -> Result<()> {
         match &self.config.quant_type {
             QuantizationType::Scalar { quantile, .. } => {
@@ -69,13 +70,16 @@ impl QuantStore {
                 let sample_slots = stride_sample(live_slots, SCALAR_SAMPLE_VALUES / dim.max(1));
                 let mut values: Vec<f32> = Vec::with_capacity(sample_slots.len() * dim);
                 for &slot in &sample_slots {
-                    if let Some(v) = crate::storage::vectors::Vectors::read_slot(
+                    if let Some(v) = crate::storage::vectors::Vectors::read_slot_cow(
                         vectors,
                         slot as u64,
                         segment_slots,
                         dim,
-                    ) {
-                        values.extend_from_slice(v);
+                        dtype,
+                    )
+                    .ok()
+                    .flatten() {
+                        values.extend_from_slice(&v);
                     }
                 }
                 let (min, max) = if values.is_empty() {
@@ -116,13 +120,16 @@ impl QuantStore {
                     if stopped.load(Ordering::Relaxed) {
                         return Err(stopped_err());
                     }
-                    if let Some(v) = crate::storage::vectors::Vectors::read_slot(
+                    if let Some(v) = crate::storage::vectors::Vectors::read_slot_cow(
                         vectors,
                         slot as u64,
                         segment_slots,
                         dim,
-                    ) {
-                        self.write_slot(slot as u64, v)?;
+                        dtype,
+                    )
+                    .ok()
+                    .flatten() {
+                        self.write_slot(slot as u64, &v)?;
                     }
                 }
                 // For non-live slots up to capacity, zero fill is already present.
@@ -140,13 +147,16 @@ impl QuantStore {
                     if stopped.load(Ordering::Relaxed) {
                         return Err(stopped_err());
                     }
-                    if let Some(v) = crate::storage::vectors::Vectors::read_slot(
+                    if let Some(v) = crate::storage::vectors::Vectors::read_slot_cow(
                         vectors,
                         slot as u64,
                         segment_slots,
                         dim,
-                    ) {
-                        self.write_slot(slot as u64, v)?;
+                        dtype,
+                    )
+                    .ok()
+                    .flatten() {
+                        self.write_slot(slot as u64, &v)?;
                     }
                 }
                 self.file.lock().sync_all()?;
@@ -165,18 +175,23 @@ impl QuantStore {
                     }
                     let start = s * subdim;
                     let end = start + subdim;
-                    let sample: Vec<&[f32]> = train_slots
+                    let sample_owned: Vec<Vec<f32>> = train_slots
                         .iter()
                         .filter_map(|&slot| {
-                            crate::storage::vectors::Vectors::read_slot(
+                            crate::storage::vectors::Vectors::read_slot_cow(
                                 vectors,
                                 slot as u64,
                                 segment_slots,
                                 dim,
+                                dtype,
                             )
-                            .map(|v| &v[start..end])
+                            .ok()
+                            .flatten()
+                            .map(|v| v[start..end].to_vec())
                         })
                         .collect();
+                    let sample: Vec<&[f32]> =
+                        sample_owned.iter().map(|v| v.as_slice()).collect();
                     if sample.is_empty() {
                         // No data: fill with zeros
                         codebook.resize(codebook.len() + PQ_KMEANS_K * subdim, 0.0);
@@ -232,13 +247,16 @@ impl QuantStore {
                     if stopped.load(Ordering::Relaxed) {
                         return Err(stopped_err());
                     }
-                    if let Some(v) = crate::storage::vectors::Vectors::read_slot(
+                    if let Some(v) = crate::storage::vectors::Vectors::read_slot_cow(
                         vectors,
                         slot as u64,
                         segment_slots,
                         dim,
-                    ) {
-                        self.write_slot(slot as u64, v)?;
+                        dtype,
+                    )
+                    .ok()
+                    .flatten() {
+                        self.write_slot(slot as u64, &v)?;
                     }
                 }
                 self.file.lock().sync_all()?;
@@ -254,6 +272,7 @@ impl QuantStore {
         new_capacity: u64,
         old_vectors: &[Arc<Mmap>],
         map: &[u32],
+        dtype: crate::storage::vectors::VectorDtypeMeta,
     ) -> Result<()> {
         let total = new_capacity as usize * self.bytes_per_vector;
         #[allow(unused_mut)]
@@ -290,15 +309,19 @@ impl QuantStore {
             }
             // Fallback: encode from vector if available and ready after potential rebuild of meta?
             // For product not ready, skip (remains zero).
-            if let Some(v) = crate::storage::vectors::Vectors::read_slot(
+            if let Some(v) = crate::storage::vectors::Vectors::read_slot_cow(
                 old_vectors,
                 old_slot as u64,
                 self.segment_slots,
                 self.dim,
-            ) {
+                dtype,
+            )
+            .ok()
+            .flatten()
+            {
                 // Only encode if ready or scalar/binary (always ready)
                 if self.is_ready() {
-                    if let Ok(code) = self.encode(v) {
+                    if let Ok(code) = self.encode(&v) {
                         let dst = new_slot as usize * self.bytes_per_vector;
                         write_at(&file, &code, dst as u64)?;
                     }

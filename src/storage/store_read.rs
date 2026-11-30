@@ -111,11 +111,18 @@ impl CollectionStore {
         }
         let dim = inner.meta.vector_size;
         let vsnap = data.vectors.snapshot();
-        let vector = Vectors::read_slot(&vsnap, slot, inner.meta.segment_slots, dim)
-            .ok_or_else(|| {
-                VectorSearchError::CorruptData(format!("slot {slot} out of vectors.bin range"))
-            })?
-            .to_vec();
+        let vector = Vectors::read_slot_cow(
+            &vsnap,
+            slot,
+            inner.meta.segment_slots,
+            dim,
+            data.vectors.dtype_meta(),
+        )
+        .map_err(|e| VectorSearchError::CorruptData(e.to_string()))?
+        .ok_or_else(|| {
+            VectorSearchError::CorruptData(format!("slot {slot} out of vectors.bin range"))
+        })?
+        .into_owned();
         let payload = self.read_payload_at(slot as u32)?;
         Ok(Some(VectorPoint {
             id: id.clone(),
@@ -191,13 +198,20 @@ impl CollectionStore {
             };
             let vector = if include_vector {
                 Some(
-                    Vectors::read_slot(&vsnap, slot as u64, inner.meta.segment_slots, dim)
-                        .ok_or_else(|| {
-                            VectorSearchError::CorruptData(format!(
-                                "slot {slot} out of vectors.bin range"
-                            ))
-                        })?
-                        .to_vec(),
+                    Vectors::read_slot_cow(
+                        &vsnap,
+                        slot as u64,
+                        inner.meta.segment_slots,
+                        dim,
+                        data.vectors.dtype_meta(),
+                    )
+                    .map_err(|e| VectorSearchError::CorruptData(e.to_string()))?
+                    .ok_or_else(|| {
+                        VectorSearchError::CorruptData(format!(
+                            "slot {slot} out of vectors.bin range"
+                        ))
+                    })?
+                    .into_owned(),
                 )
             } else {
                 None
@@ -266,13 +280,20 @@ impl CollectionStore {
             let payload = if include_payload { payload } else { None };
             let vector = if include_vector {
                 Some(
-                    Vectors::read_slot(&vsnap, slot as u64, inner.meta.segment_slots, dim)
-                        .ok_or_else(|| {
-                            VectorSearchError::CorruptData(format!(
-                                "slot {slot} out of vectors.bin range"
-                            ))
-                        })?
-                        .to_vec(),
+                    Vectors::read_slot_cow(
+                        &vsnap,
+                        slot as u64,
+                        inner.meta.segment_slots,
+                        dim,
+                        data.vectors.dtype_meta(),
+                    )
+                    .map_err(|e| VectorSearchError::CorruptData(e.to_string()))?
+                    .ok_or_else(|| {
+                        VectorSearchError::CorruptData(format!(
+                            "slot {slot} out of vectors.bin range"
+                        ))
+                    })?
+                    .into_owned(),
                 )
             } else {
                 None

@@ -46,7 +46,8 @@
 //! Segments exist so that discarding logged history is `unlink`, not
 //! `set_len(0)` on a file that then keeps growing: [`Wal::truncate_through`]
 //! removes every segment whose whole lsn range is at or below a durable water
-//! mark (the checkpoint's `last_applied_txn`), and [`Wal::truncate`] wipes the
+//! mark (the checkpoint's `last_applied_txn`), together with the blob shard
+//! named after that segment, and [`Wal::truncate`] wipes the
 //! directory for the paths that rewrite every derived file anyway. Both paths
 //! publish the water mark in `wal/acked-lsn` *before* unlinking, bound to the
 //! generation whose files it describes. A store binds its generation at open
@@ -66,6 +67,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, VectorSearchError};
 use crate::types::VectorPoint;
 
+use super::fault;
 use super::wal_blobs::{BlobInput, BlobRefSpec, WalBlobs};
 
 /// Maximum accepted single-record size (guards against corrupt length fields).
@@ -276,12 +278,16 @@ struct WalTxnOnDisk {
 
 /// Placeholder reference installed while staging records, replaced by the
 /// real offset once the batch's blobs have been appended.
-const PLACEHOLDER_REF: BlobRefSpec = BlobRefSpec {
-    offset: 0,
-    length: 0,
-    crc32c: 0,
-    version: 0,
-    kind: 0,
+/// Maximum varint width for a reference. Sizing uses this so a rollover is
+/// decided conservatively before the real offsets are known; the final
+/// encoding is measured again and is always no longer than the estimate.
+const MAX_REF: BlobRefSpec = BlobRefSpec {
+    shard: u64::MAX,
+    offset: u64::MAX,
+    length: u32::MAX,
+    crc32c: u32::MAX,
+    version: u64::MAX,
+    kind: u8::MAX,
 };
 
 /// Open handle of the segment currently being appended to.
@@ -527,7 +533,7 @@ impl Wal {
                         version: *txn_id,
                         payload,
                     });
-                    Ok(PLACEHOLDER_REF)
+                    Ok(MAX_REF)
                 };
                 let disk = match op {
                     WalRecord::Upsert { point } => WalRecordOnDisk::UpsertRef {
@@ -590,21 +596,10 @@ impl Wal {
             }
             staged.push(disk_ops);
         }
-        // One fsync for all blobs in the batch, before any WAL byte is written.
-        let refs = self.blobs.append_many(&pending_blobs)?;
-        // Fill each placeholder ref from the blob target mapping.
-        for (blob_ref, (txn_idx, op_idx)) in refs.into_iter().zip(blob_targets) {
-            let disk_op = &mut staged[txn_idx][op_idx];
-            let slot = match disk_op {
-                WalRecordOnDisk::UpsertRef { blob, .. }
-                | WalRecordOnDisk::SetPayloadRef { blob, .. }
-                | WalRecordOnDisk::UpsertVectorsRef { blob, .. }
-                | WalRecordOnDisk::PatchNamedVectorsRef { blob, .. } => blob,
-                _ => unreachable!("blob target points to a non-reference record"),
-            };
-            *slot = blob_ref;
-        }
-
+        // Encode once with worst-case (max-varint) refs to size the batch
+        // before taking the WAL lock. The real encoding can only be shorter,
+        // so the rollover decision stays valid without holding the lock during
+        // blob fsync; the exact total is recomputed after refs are filled.
         let mut encoded: Vec<(u64, Vec<u8>)> = Vec::with_capacity(batch.len());
         let mut first_txn = u64::MAX;
         let mut last_txn = 0u64;
@@ -614,12 +609,6 @@ impl Wal {
                 txn_id: *txn_id,
                 ops: ops.clone(),
             })?;
-            if bytes.len() > MAX_RECORD_LEN as usize {
-                return Err(VectorSearchError::Internal(format!(
-                    "wal record too large: {} bytes",
-                    bytes.len()
-                )));
-            }
             first_txn = first_txn.min(*txn_id);
             last_txn = last_txn.max(*txn_id);
             total += record_total_len(bytes.len());
@@ -662,6 +651,37 @@ impl Wal {
             write_segment_header(&segment_path(&self.dir, tail_name), seed, tail_name)?;
             state.active_valid_len = Some(SEG_HEADER_LEN);
             state.active_crc = Some(seed);
+        }
+        // Blobs belong to the segment whose records reference them, so the
+        // shard follows the segment name chosen by the rollover above.
+        let refs = self.blobs.append_many(tail_name, &pending_blobs)?;
+        for (blob_ref, (txn_idx, op_idx)) in refs.into_iter().zip(blob_targets) {
+            let disk_op = &mut staged[txn_idx][op_idx];
+            let slot = match disk_op {
+                WalRecordOnDisk::UpsertRef { blob, .. }
+                | WalRecordOnDisk::SetPayloadRef { blob, .. }
+                | WalRecordOnDisk::UpsertVectorsRef { blob, .. }
+                | WalRecordOnDisk::PatchNamedVectorsRef { blob, .. } => blob,
+                _ => unreachable!("blob target points to a non-reference record"),
+            };
+            *slot = blob_ref;
+        }
+        for (((txn_id, _), (_, bytes)), ops) in batch.iter().zip(encoded.iter_mut()).zip(staged.iter()) {
+            let final_bytes = postcard::to_stdvec(&WalTxnOnDisk {
+                txn_id: *txn_id,
+                ops: ops.clone(),
+            })?;
+            *bytes = final_bytes;
+        }
+        total = 0;
+        for (_, bytes) in &encoded {
+            if bytes.len() > MAX_RECORD_LEN as usize {
+                return Err(VectorSearchError::Internal(format!(
+                    "wal record too large: {} bytes",
+                    bytes.len()
+                )));
+            }
+            total += record_total_len(bytes.len());
         }
         let append_start = state.active_valid_len.unwrap_or(SEG_HEADER_LEN);
         let mut crc = state.active_crc.expect("crc established above");
@@ -853,9 +873,8 @@ impl Wal {
     ///
     /// Test teardown only. Production paths — checkpoint and compaction —
     /// truncate through a water mark ([`Wal::truncate_through`]) so a live
-    /// snapshot pin keeps the segments it still needs; neither of them wipes
-    /// the log, which is why `blobs.reset()` below never runs in production
-    /// and blob space is not reclaimed outside a full wipe.
+    /// snapshot pin keeps the segments it still needs; blob shards are
+    /// reclaimed there together with their segments.
     pub fn truncate(&self) -> Result<()> {
         let mut state = self.state.lock();
         // Every segment is being dropped because the data files already
@@ -920,6 +939,10 @@ impl Wal {
         self.ack_generation
             .store(generation, AtomicOrdering::Release);
         self.acked_lsn.store(new_ack, AtomicOrdering::Release);
+        // The ACK is durable, so any covered log segment may now disappear.
+        // A crash here leaves the old shards behind: they are unreferenced
+        // garbage, never replayed again.
+        fault::fault_point("wal_after_ack_before_blob_gc");
         let segments = state.segments.clone();
         let sealed = state.sealed_valid.clone();
         let tail_open = state.active.is_some();
@@ -949,6 +972,9 @@ impl Wal {
                     Ok(()) => {
                         removed_bytes += valid;
                         removed_tail |= index + 1 == segments.len();
+                        // The shard is named after the segment it serves, so
+                        // their lifetimes are identical.
+                        self.blobs.remove_shard(*name)?;
                     }
                     // The registry must stay a subset of what is on disk, so a
                     // segment that would not unlink stays listed and keeps
@@ -1002,7 +1028,7 @@ impl Wal {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Bytes held by the append-only blob file (`wal/blobs.bin`).
+    /// Bytes held by live blob shards under `wal/`.
     ///
     /// Kept separate from [`Wal::appended_bytes`] on purpose: truncating WAL
     /// segments does not reclaim blobs, so folding this into the checkpoint
@@ -2241,7 +2267,7 @@ mod tests {
     }
 
     /// A WAL record carries only a blob reference, not the inline vector. The
-    /// blob file is durable and replay restores the full point from it.
+    /// blob shard is durable and replay restores the full point from it.
     #[test]
     fn test_reference_form_wal_restores_inline_point() {
         let dir = tempfile::tempdir().unwrap();
@@ -2249,8 +2275,8 @@ mod tests {
         let wal = Wal::open_or_create(&path, DEFAULT_SEGMENT_BYTES).unwrap();
         // `txn` upserts point 7 with vector [1.0, 2.0, 3.0].
         wal.append(&txn(1, 7)).unwrap();
-        // The blob file exists and holds the vector bytes.
-        assert!(path.join("blobs.bin").exists());
+        // The owning segment's blob shard exists and holds the vector bytes.
+        assert!(test_blob_shards(&path).len() == 1);
 
         let mut restored = Vec::new();
         wal.replay(|t| {
@@ -2265,6 +2291,20 @@ mod tests {
         assert_eq!(restored, vec![vec![1.0, 2.0, 3.0]]);
     }
 
+    fn test_blob_shards(dir: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("blobs-") && n.ends_with(".bin"))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
     /// Corrupting the blob a WAL record references must be CorruptData:
     /// replay never silently substitutes an empty or stale vector.
     #[test]
@@ -2275,7 +2315,10 @@ mod tests {
         wal.append(&txn(1, 7)).unwrap();
         drop(wal);
 
-        let blob_path = path.join("blobs.bin");
+        let blob_path = test_blob_shards(&path)
+            .into_iter()
+            .next()
+            .expect("one blob shard");
         let mut bytes = std::fs::read(&blob_path).unwrap();
         // Flip a byte in the payload area (past the 17-byte header).
         let target = 17.min(bytes.len() - 1);

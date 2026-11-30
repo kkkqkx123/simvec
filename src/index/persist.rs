@@ -143,23 +143,143 @@ impl PersistedHnsw {
     }
 }
 
-/// Write one segment graph to its own atomic file.
+/// Compact node metadata. Adjacency is stored separately as delta-varint
+/// links so a persisted graph does not pay four bytes per edge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HnswNodeMeta {
+    slot: u32,
+    level: u8,
+    version: u8,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedHnswDisk {
+    dim: usize,
+    distance: DistanceMetric,
+    m: usize,
+    ef_construct: usize,
+    ef_search: usize,
+    entry: Option<(u32, i32)>,
+    built_at_live_count: u64,
+    nodes: Vec<HnswNodeMeta>,
+    /// Per node and layer: a varint count followed by ascending delta-varint
+    /// neighbor ids. Forward-link order is not semantically meaningful.
+    links: Vec<u8>,
+}
+
+fn put_varint(out: &mut Vec<u8>, mut value: u32) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn take_varint(bytes: &[u8], cursor: &mut usize) -> Result<u32> {
+    let mut value = 0u32;
+    for shift in (0..35).step_by(7) {
+        let byte = *bytes
+            .get(*cursor)
+            .ok_or_else(|| VectorSearchError::CorruptData("truncated hnsw links".to_string()))?;
+        *cursor += 1;
+        value |= u32::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err(VectorSearchError::CorruptData(
+        "overlong hnsw link varint".to_string(),
+    ))
+}
+
+/// Write one segment graph to its own atomic file in compressed link form.
 pub(crate) fn save_hnsw_at(path: &Path, data: &PersistedHnsw) -> Result<()> {
+    let mut links = Vec::new();
+    let mut nodes = Vec::with_capacity(data.nodes.len());
+    for node in &data.nodes {
+        nodes.push(HnswNodeMeta {
+            slot: node.slot,
+            level: node.level,
+            version: node.version,
+        });
+        for list in &node.neighbors {
+            let mut sorted = list.clone();
+            sorted.sort_unstable();
+            put_varint(&mut links, sorted.len() as u32);
+            let mut previous = 0u32;
+            for slot in sorted {
+                put_varint(&mut links, slot.wrapping_sub(previous));
+                previous = slot;
+            }
+        }
+    }
+    let disk = PersistedHnswDisk {
+        dim: data.dim,
+        distance: data.distance.clone(),
+        m: data.m,
+        ef_construct: data.ef_construct,
+        ef_search: data.ef_search,
+        entry: data.entry,
+        built_at_live_count: data.built_at_live_count,
+        nodes,
+        links,
+    };
     let tmp = path.with_extension("tmp");
-    write_tagged(&tmp, &HNSW_MAGIC, HNSW_VERSION, data)?;
+    write_tagged(&tmp, &HNSW_MAGIC, HNSW_VERSION, &disk)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
-/// Load one segment graph. Damage is reported as absent so that only the
-/// affected segment falls back to exact scan.
+/// Load one segment graph through a read-only mapping. Damage is reported as
+/// absent so only the affected segment falls back to exact scan.
 pub(crate) fn load_hnsw_at(path: &Path) -> Result<Option<PersistedHnsw>> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    match read_tagged::<PersistedHnsw>(&bytes, &HNSW_MAGIC, HNSW_VERSION) {
+    let mapping = unsafe { memmap2::MmapOptions::new().map(&file)? };
+    let restored = (|| -> Result<PersistedHnsw> {
+        let disk = read_tagged::<PersistedHnswDisk>(&mapping, &HNSW_MAGIC, HNSW_VERSION)?;
+        let mut cursor = 0usize;
+        let mut nodes = Vec::with_capacity(disk.nodes.len());
+        for meta in disk.nodes {
+            let mut neighbors = Vec::with_capacity(meta.level as usize + 1);
+            for _ in 0..=meta.level {
+                let count = take_varint(&disk.links, &mut cursor)? as usize;
+                let mut list = Vec::with_capacity(count);
+                let mut previous = 0u32;
+                for _ in 0..count {
+                    let delta = take_varint(&disk.links, &mut cursor)?;
+                    previous = previous.wrapping_add(delta);
+                    list.push(previous);
+                }
+                neighbors.push(list);
+            }
+            nodes.push(PersistedNodeRecord {
+                slot: meta.slot,
+                level: meta.level,
+                version: meta.version,
+                neighbors,
+            });
+        }
+        if cursor != disk.links.len() {
+            return Err(VectorSearchError::CorruptData(
+                "trailing bytes in hnsw links".to_string(),
+            ));
+        }
+        Ok(PersistedHnsw {
+            dim: disk.dim,
+            distance: disk.distance,
+            m: disk.m,
+            ef_construct: disk.ef_construct,
+            ef_search: disk.ef_search,
+            entry: disk.entry,
+            built_at_live_count: disk.built_at_live_count,
+            nodes,
+        })
+    })();
+    match restored {
         Ok(data) if data.structurally_valid() => Ok(Some(data)),
         _ => {
             discard(path);

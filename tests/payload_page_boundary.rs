@@ -9,7 +9,8 @@
 
 use simvec::storage::{CollectionStore, WalPoint, WalRecord};
 use simvec::types::{
-    CollectionConfig, DistanceMetric, Payload, PointId, StorageConfig, VectorPoint,
+    CollectionConfig, DistanceMetric, Payload, PayloadCompression, PointId, StorageConfig,
+    VectorPoint,
 };
 
 fn point(id: u64, filler: usize) -> VectorPoint {
@@ -116,6 +117,7 @@ fn payload_larger_than_a_page_is_rejected_before_logging() {
     let storage = StorageConfig {
         payload_block_size: 128,
         payload_page_size: 1024,
+        payload_compression: PayloadCompression::None,
         ..StorageConfig::default()
     };
     let cfg = CollectionConfig::new(3, DistanceMetric::Dot);

@@ -1,10 +1,10 @@
 # 与 ref/qdrant 的存储差距问题清单
 
-本文对比当前 simvec 原生存储与 `ref/qdrant` 的实现，记录已确认的问题、能力差距和少量仍然合理的范围差异。问题清单是执行输入，分阶段修改方案见 `docs/plan/storage-gap-remediation.md`；格式版本与迁移的长期设计见 `docs/plan/long-term/versioning-and-migration.md`。
+本文对比 simvec 原生存储与 `ref/qdrant` 的实现，记录改造前已确认的问题、能力差距和少量仍然合理的范围差异。本文保留为历史基线证据；当前代码的逐项复核与新的修改方案见 `docs/plan/storage-comparison-and-improvement-plan.md`，格式版本与迁移的长期设计见 `docs/plan/long-term/versioning-and-migration.md`。
 
 参照版本：simvec `0ce056a`，qdrant `7c59b2d`。范围只包括本地引擎的原生存储；wasm 内存引擎不在讨论范围内。
 
-> **基线提示（2026-11）**：本文记录的是存储改造**之前**的基线与当时的判断，部分描述（WAL 用 `write_all` + `sync_all`、dense 数据整代单文件、CRC32、payload 无压缩等）已经过期。当前实现以 `AGENTS.md` 的存储章节为唯一事实源；命名/多/稀疏向量的差距分析见 `docs/analysis/named-multi-sparse-comparison.md`，细化的执行方案见 `docs/plan/design/README.md` 与 `docs/plan/remaining-work-plan.md`。历史结论保留原样，不再按代码回填。
+> **基线提示（2026-11）**：本文记录的是存储改造**之前**的基线与当时的判断，部分描述（WAL 用 `write_all` + `sync_all`、dense 数据整代单文件、CRC32、payload 无压缩等）已经过期。当前实现以 `AGENTS.md` 的存储章节为唯一事实源；整体存储的新对照与改进方案见 `docs/plan/storage-comparison-and-improvement-plan.md`，命名/多/稀疏向量的差距分析见 `docs/analysis/named-multi-sparse-comparison.md`，细化设计见 `docs/plan/design/README.md` 与 `docs/plan/named-multi-sparse-remaining-plan.md`。历史结论保留原样，不再按代码回填。
 
 ## 结论
 

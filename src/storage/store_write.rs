@@ -509,12 +509,13 @@ impl CollectionStore {
         };
         let tombstones = data.tombstones.load();
         let vectors = data.vectors.snapshot();
-        target.index.heal_deleted(
+        target.index.heal_deleted_with_dtype(
             slot - target.start,
             &vectors,
             inner.meta.segment_slots,
             target.start,
             |global| tombstones.bit(global as usize),
+            data.vectors.dtype_meta(),
         );
     }
 

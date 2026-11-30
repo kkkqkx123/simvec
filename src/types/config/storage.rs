@@ -53,7 +53,7 @@ impl Default for StorageConfig {
             meta_save_interval: 64,
             payload_block_size: 128,
             payload_page_size: 32 * 1024 * 1024,
-            payload_compression: PayloadCompression::None,
+            payload_compression: PayloadCompression::Lz4,
         }
     }
 }

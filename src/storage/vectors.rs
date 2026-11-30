@@ -1,10 +1,12 @@
-//! Dense vectors stored as one mmap-backed file per physical segment.
+//! Dense vectors stored as one mmap-backed file per physical segment, with
+//! the declared element dtype's native byte width.
 //!
 //! The generation directory owns `segments/<start>/vectors.bin`, where each
 //! file covers exactly one segment's slot range. A global slot is resolved as
 //! `segment.start + local_offset`, and a read guard is an ordered list of the
 //! segment mappings so a search sees one consistent generation.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,6 +33,26 @@ pub(crate) struct VectorDtypeMeta {
     pub zero_point: f32,
 }
 
+impl VectorDtypeMeta {
+    /// Bytes occupied by one stored row, including binary packing.
+    pub(crate) fn bytes_per_vector(&self, dim: usize) -> usize {
+        match self.dtype {
+            VectorDataType::F32 => dim * 4,
+            VectorDataType::F16 => dim * 2,
+            VectorDataType::Uint8 => dim,
+            VectorDataType::Binary => (dim + 7) / 8,
+            VectorDataType::Turbo => 0,
+        }
+    }
+
+    pub(crate) fn params(&self) -> crate::distance::dtype::QuantParams {
+        crate::distance::dtype::QuantParams {
+            scale: self.scale,
+            zero_point: self.zero_point,
+        }
+    }
+}
+
 impl Default for VectorDtypeMeta {
     fn default() -> Self {
         Self {
@@ -43,79 +65,82 @@ impl Default for VectorDtypeMeta {
 
 pub(crate) const VECTOR_DTYPE_FILE: &str = "vector_dtype.bin";
 
-/// Apply the space element dtype to a vector before it is written to the
-/// fixed-stride f32 segment file. The round-trip through the dtype's encoding
-/// makes the stored precision match the declared type (f16 keeps ~11 bits,
-/// uint8 quantizes to `scale`/`zero_point`, binary keeps only the sign).
-fn quantize_for_storage(values: &[f32], meta: VectorDtypeMeta) -> Result<Vec<f32>> {
-    if meta.dtype == VectorDataType::F32 {
-        return Ok(values.to_vec());
-    }
-    let params = crate::distance::dtype::QuantParams {
-        scale: meta.scale,
-        zero_point: meta.zero_point,
-    };
-    let encoded = crate::distance::dtype::encode_typed(values, meta.dtype, params)?;
-    crate::distance::dtype::decode_typed(meta.dtype, values.len(), &encoded, params)
+/// Encode one row into the declared element dtype's native bytes. Storing
+/// those bytes directly (instead of an f32 round-trip) makes f16/uint8/binary
+/// collections actually smaller on disk and in the page cache.
+fn encode_for_storage(values: &[f32], meta: VectorDtypeMeta) -> Result<Vec<u8>> {
+    crate::distance::dtype::encode_typed(values, meta.dtype, meta.params())
 }
 
 /// One physical segment's vector file.
 struct VectorSegment {
     path: PathBuf,
     file: parking_lot::Mutex<File>,
-    dim: usize,
     slots: u32,
+    stride: usize,
     mapping: Arc<Mmap>,
     dirty: std::sync::atomic::AtomicBool,
 }
 
 impl VectorSegment {
-    fn create(path: &Path, dim: usize, slots: u32) -> Result<Self> {
+    fn create(path: &Path, dim: usize, slots: u32, dtype: VectorDtypeMeta) -> Result<Self> {
         let file = File::options()
             .read(true)
             .write(true)
             .create_new(true)
             .open(path)?;
-        let len = segment_bytes(dim, slots);
+        let len = segment_bytes(dim, slots, dtype);
         file.set_len(len)?;
         file.sync_all()?;
-        Ok(Self::from_file(file, path.to_path_buf(), dim, slots, len)?)
+        Ok(Self::from_file(file, path.to_path_buf(), dim, slots, dtype, len)?)
     }
 
-    fn open(path: &Path, dim: usize, slots: u32) -> Result<Self> {
+    fn open(path: &Path, dim: usize, slots: u32, dtype: VectorDtypeMeta) -> Result<Self> {
         let file = File::options().read(true).write(true).open(path)?;
-        let expected = segment_bytes(dim, slots);
+        let expected = segment_bytes(dim, slots, dtype);
         let actual = file.metadata()?.len();
         if actual < expected {
             file.set_len(expected)?;
             file.sync_all()?;
         }
-        Self::from_file(file, path.to_path_buf(), dim, slots, expected)
+        Self::from_file(file, path.to_path_buf(), dim, slots, dtype, expected)
     }
 
-    fn from_file(file: File, path: PathBuf, dim: usize, slots: u32, len: u64) -> Result<Self> {
+    fn from_file(
+        file: File,
+        path: PathBuf,
+        dim: usize,
+        slots: u32,
+        dtype: VectorDtypeMeta,
+        len: u64,
+    ) -> Result<Self> {
+        let stride = dtype.bytes_per_vector(dim);
+        if stride == 0 {
+            return Err(VectorSearchError::InvalidConfig(
+                "turbo vectors have no on-disk layout".to_string(),
+            ));
+        }
         let mapping = Arc::new(unsafe { MmapOptions::new().len(len as usize).map(&file)? });
         Ok(Self {
             path,
             file: parking_lot::Mutex::new(file),
-            dim,
             slots,
+            stride,
             mapping,
             dirty: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
-    fn write(&self, local: u32, data: &[f32]) -> Result<()> {
-        if data.len() != self.dim || local as u64 >= self.slots as u64 {
+    fn write(&self, local: u32, bytes: &[u8]) -> Result<()> {
+        if bytes.len() != self.stride || local as u64 >= self.slots as u64 {
             return Err(VectorSearchError::Internal(format!(
-                "vector write outside segment {}: local {local}, dim {}",
+                "vector write outside segment {}: local {local}, stride {}, got {}",
                 self.path.display(),
-                self.dim
+                self.stride,
+                bytes.len()
             )));
         }
-        let offset = local as u64 * self.dim as u64 * 4;
-        let bytes =
-            unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+        let offset = local as u64 * self.stride as u64;
         write_at(&self.file.lock(), bytes, offset)?;
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
@@ -162,7 +187,7 @@ impl Vectors {
     ) -> Result<Self> {
         let seg_dir = segment_dir(dir, 0);
         let path = seg_dir.join("vectors.bin");
-        let segment = VectorSegment::create(&path, dim, segment_slots)?;
+        let segment = VectorSegment::create(&path, dim, segment_slots, dtype_meta)?;
         snapshot::write(&seg_dir.join(VECTOR_DTYPE_FILE), &dtype_meta)?;
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -215,7 +240,12 @@ impl Vectors {
                 }
             }
             let path = seg_dir.join("vectors.bin");
-            segments.push(Arc::new(VectorSegment::open(&path, dim, segment_slots)?));
+            segments.push(Arc::new(VectorSegment::open(
+                &path,
+                dim,
+                segment_slots,
+                dtype_meta,
+            )?));
         }
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -250,7 +280,12 @@ impl Vectors {
         let index = self.segments.read().len() as u32;
         let seg_dir = segment_dir(&self.dir, index * self.segment_slots);
         let path = seg_dir.join("vectors.bin");
-        let segment = VectorSegment::create(&path, self.dim, self.segment_slots)?;
+        let segment = VectorSegment::create(
+            &path,
+            self.dim,
+            self.segment_slots,
+            self.dtype_meta,
+        )?;
         snapshot::write(&seg_dir.join(VECTOR_DTYPE_FILE), &self.dtype_meta)?;
         self.segments.write().push(Arc::new(segment));
         Ok(())
@@ -273,7 +308,7 @@ impl Vectors {
                 segments.len()
             )));
         };
-        let stored = quantize_for_storage(data, self.dtype_meta)?;
+        let stored = encode_for_storage(data, self.dtype_meta)?;
         segment.write(local, &stored)
     }
 
@@ -286,31 +321,73 @@ impl Vectors {
         segment.sync()
     }
 
-    /// Read a vector from a captured snapshot.
-    pub fn read_slot(
+    /// Native encoded bytes of one row in a captured snapshot.
+    pub fn read_slot_bytes(
         snapshot: &[Arc<Mmap>],
         slot: u64,
         segment_slots: u32,
         dim: usize,
-    ) -> Option<&[f32]> {
+        dtype: VectorDtypeMeta,
+    ) -> Option<&[u8]> {
         if segment_slots == 0 {
             return None;
         }
         let index = (slot / segment_slots as u64) as usize;
         let local = slot % segment_slots as u64;
         let segment = snapshot.get(index)?;
-        let offset = local as usize * dim * 4;
-        let end = offset + dim * 4;
-        if end > segment.len() {
+        let stride = dtype.bytes_per_vector(dim);
+        let offset = local as usize * stride;
+        let end = offset + stride;
+        if stride == 0 || end > segment.len() {
             return None;
         }
-        let bytes = &segment[offset..end];
-        Some(unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, dim) })
+        Some(&segment[offset..end])
+    }
+
+    /// Decode one row to f32, borrowing raw f32 rows and materializing typed
+    /// rows into the caller's value. Distance paths should pass a reused
+    /// scratch through `decode_typed_into` instead of allocating per candidate.
+    pub fn read_slot_cow(
+        snapshot: &[Arc<Mmap>],
+        slot: u64,
+        segment_slots: u32,
+        dim: usize,
+        dtype: VectorDtypeMeta,
+    ) -> Result<Option<Cow<'_, [f32]>>> {
+        let Some(bytes) = Self::read_slot_bytes(snapshot, slot, segment_slots, dim, dtype) else {
+            return Ok(None);
+        };
+        if dtype.dtype == VectorDataType::F32 {
+            return Ok(Some(Cow::Borrowed(unsafe {
+                std::slice::from_raw_parts(bytes.as_ptr() as *const f32, dim)
+            })));
+        }
+        let mut scratch = Vec::with_capacity(dim);
+        crate::distance::dtype::decode_typed_into(dtype.dtype, dim, bytes, dtype.params(), &mut scratch)?;
+        Ok(Some(Cow::Owned(scratch)))
+    }
+
+    /// Borrowed f32 view of a row. Only valid for collections whose stored
+    /// dtype is f32; typed collections go through [`Self::read_slot_cow`].
+    pub fn read_slot(
+        snapshot: &[Arc<Mmap>],
+        slot: u64,
+        segment_slots: u32,
+        dim: usize,
+    ) -> Option<&[f32]> {
+        Self::read_slot_bytes(
+            snapshot,
+            slot,
+            segment_slots,
+            dim,
+            VectorDtypeMeta::default(),
+        )
+        .map(|bytes| unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, dim) })
     }
 }
 
-fn segment_bytes(dim: usize, slots: u32) -> u64 {
-    dim as u64 * slots as u64 * 4
+fn segment_bytes(dim: usize, slots: u32, dtype: VectorDtypeMeta) -> u64 {
+    dtype.bytes_per_vector(dim) as u64 * slots as u64
 }
 
 #[cfg(unix)]

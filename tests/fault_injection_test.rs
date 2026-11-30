@@ -13,6 +13,7 @@
 //! | `checkpoint_after_flush` | files fsynced, tracker not published | counts unchanged |
 //! | `checkpoint_after_tracker_publish` | tracker visible, manifest behind | counts unchanged |
 //! | `wal_before_truncate` | checkpoint ready to cut the log | counts unchanged |
+//! | `wal_after_ack_before_blob_gc` | ACK durable, blob shards not yet removed | counts unchanged |
 //! | `compaction_after_publish` | new generation published, not switched | new layout loads |
 //!
 //! The point names are the contract of `src/storage/fault.rs`; the table there
@@ -60,7 +61,10 @@ fn crash_child() {
         "wal_after_append" | "apply_before_ack" => {
             store.apply_txn(&[upsert(1)]).unwrap();
         }
-        "checkpoint_after_flush" | "checkpoint_after_tracker_publish" | "wal_before_truncate" => {
+        "checkpoint_after_flush"
+        | "checkpoint_after_tracker_publish"
+        | "wal_before_truncate"
+        | "wal_after_ack_before_blob_gc" => {
             for id in 1..=3 {
                 store.apply_txn(&[upsert(id)]).unwrap();
             }
@@ -180,6 +184,12 @@ fn a_crash_inside_the_truncate_keeps_the_collection_readable() {
     let dir = tempfile::tempdir().unwrap();
     let store_dir = dir.path().join("col");
     crash_at("wal_before_truncate", &store_dir);
+    let store = CollectionStore::open(&store_dir).unwrap();
+    assert_live_points(&store, &[1, 2, 3], &[]);
+    let second_dir = dir.path().join("after-blob-gc");
+    crash_at("wal_after_ack_before_blob_gc", &second_dir);
+    let store = CollectionStore::open(&second_dir).unwrap();
+    assert_live_points(&store, &[1, 2, 3], &[]);
     let store = CollectionStore::open(&store_dir).unwrap();
     assert_live_points(&store, &[1, 2, 3], &[]);
 }

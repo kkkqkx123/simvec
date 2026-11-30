@@ -47,6 +47,7 @@ impl CollectionStore {
                         &SearchSnapshot {
                             dim: snap.dim,
                             segment_slots: snap.segment_slots,
+                            dtype_meta: snap.dtype_meta,
                             tombstones: snap.tombstones,
                             vsnap: snap.vsnap,
                             keysnap: snap.keysnap,
@@ -90,6 +91,7 @@ impl CollectionStore {
             &SearchSnapshot {
                 dim: snap.dim,
                 segment_slots: snap.segment_slots,
+                dtype_meta: snap.dtype_meta,
                 tombstones: snap.tombstones,
                 vsnap: snap.vsnap,
                 keysnap: snap.keysnap,
@@ -148,11 +150,19 @@ impl CollectionStore {
                 return;
             }
         }
-        let Some(v) = Vectors::read_slot(snap.vsnap, slot as u64, snap.segment_slots, snap.dim)
+        let Some(v) = Vectors::read_slot_cow(
+            snap.vsnap,
+            slot as u64,
+            snap.segment_slots,
+            snap.dim,
+            snap.dtype_meta,
+        )
+        .ok()
+        .flatten()
         else {
             return;
         };
-        let dist = crate::distance::distance(metric, query.primary_vector(), v);
+        let dist = crate::distance::distance(metric, query.primary_vector(), &v);
         let score = crate::distance::to_score(metric, dist);
         let item = ScoredSlot { score, slot };
         if heap.len() < k {

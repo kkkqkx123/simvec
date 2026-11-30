@@ -332,7 +332,8 @@ impl CollectionStore {
         let inner = self.inner.read();
         let meta = &inner.meta;
         let dim = meta.vector_size;
-        let mut total = meta.slot_capacity * dim as u64 * 4;
+        let dtype = self.data_arc().vectors.dtype_meta();
+        let mut total = meta.slot_capacity * dtype.bytes_per_vector(dim) as u64;
         // Payload pointer table: 12 bytes per slot.
         total += meta.next_slot * 12;
         // Payload data area: one page per `blocks_per_page` slots, sized by
@@ -427,12 +428,13 @@ impl CollectionStore {
             } else if dead > 0 {
                 for slot in segment.start..segment.end {
                     if tombstones.bit(slot as usize) {
-                        segment.index.heal_deleted(
+                        segment.index.heal_deleted_with_dtype(
                             slot - segment.start,
                             &vectors,
                             segment_slots,
                             segment.start,
                             |global| tombstones.bit(global as usize),
+                            data.vectors.dtype_meta(),
                         );
                     }
                 }
@@ -568,7 +570,14 @@ impl CollectionStore {
         let stopped = std::sync::atomic::AtomicBool::new(false);
         let quant_store = data.quant.read();
         let qs = quant_store.as_ref().expect("quant store exists");
-        qs.rebuild(&vsnap, segment_slots, &live, dim, &stopped)?;
+        qs.rebuild(
+            &vsnap,
+            segment_slots,
+            &live,
+            dim,
+            &stopped,
+            data.vectors.dtype_meta(),
+        )?;
         Ok(true)
     }
 
