@@ -3,10 +3,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self};
 use std::sync::Arc;
 use std::thread::Builder as ThreadBuilder;
+use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
 
-use super::maintenance::maintenance_loop;
+use super::maintenance::{
+    bulk_maintenance_loop, priority_maintenance_loop, shared_maintenance_loop,
+};
 use super::{LocalVectorEngine, MaintenanceJob, SpaceHandle};
 use crate::error::{Result, VectorSearchError};
 use crate::storage::{CollectionStore, SnapshotInfo};
@@ -89,19 +92,105 @@ impl LocalVectorEngine {
         stores: HashMap<String, SpaceHandle>,
         storage: StorageConfig,
     ) -> Self {
-        let (tx, rx) = mpsc::channel::<MaintenanceJob>();
+        let (priority_tx, priority_rx) = mpsc::channel::<MaintenanceJob>();
+        let (bulk_tx, bulk_rx) = mpsc::channel::<MaintenanceJob>();
         let stores = Arc::new(RwLock::new(stores));
         let in_flight = Arc::new(Mutex::new(HashSet::new()));
+        // Running-per-collection guard: the queue dedup set covers
+        // queued-or-running per job key, this covers running per collection,
+        // so pooled workers never maintain the same collection at once.
+        let executing = Arc::new(Mutex::new(HashSet::new()));
+        let tick = Duration::from_secs(storage.maintenance_tick_secs.max(1));
+        // Both receivers are shareable so the pooled mode can serve one
+        // queue from several threads; the serial default moves them into a
+        // single worker instead.
+        let priority_rx = Arc::new(Mutex::new(priority_rx));
+        let bulk_rx = Arc::new(Mutex::new(bulk_rx));
 
-        let worker_stores = Arc::clone(&stores);
-        let worker_in_flight = Arc::clone(&in_flight);
-        let worker_jobs = tx.clone();
-        let handle = ThreadBuilder::new()
-            .name("vector-maintenance".to_string())
-            .spawn(move || {
-                maintenance_loop(rx, worker_stores, worker_jobs, worker_in_flight);
-            })
-            .expect("spawn vector-maintenance thread");
+        // Priority pool first: checkpoint/drain jobs bound log growth, so
+        // they get their own threads. The bulk pool stays empty (jobs share
+        // the priority pool through one worker) exactly when the config
+        // asks for the historical serial behavior.
+        let checkpoint_workers = storage.maintenance_checkpoint_workers.max(1);
+        let build_workers = storage.maintenance_build_workers;
+        let mut workers = Vec::new();
+        if build_workers == 0 {
+            let handle = ThreadBuilder::new()
+                .name("vector-maintenance".to_string())
+                .spawn({
+                    let worker_stores = Arc::clone(&stores);
+                    let worker_in_flight = Arc::clone(&in_flight);
+                    let worker_executing = Arc::clone(&executing);
+                    let worker_priority = priority_tx.clone();
+                    let worker_bulk = bulk_tx.clone();
+                    move || {
+                        shared_maintenance_loop(
+                            priority_rx,
+                            bulk_rx,
+                            worker_stores,
+                            worker_priority,
+                            worker_bulk,
+                            worker_in_flight,
+                            worker_executing,
+                            tick,
+                        );
+                    }
+                })
+                .expect("spawn vector-maintenance thread");
+            workers.push(handle);
+        } else {
+            for id in 0..checkpoint_workers {
+                let handle = ThreadBuilder::new()
+                    .name(format!("vector-maintenance-priority-{id}"))
+                    .spawn({
+                        let worker_stores = Arc::clone(&stores);
+                        let worker_in_flight = Arc::clone(&in_flight);
+                        let worker_executing = Arc::clone(&executing);
+                        let worker_priority = priority_tx.clone();
+                        let worker_bulk = bulk_tx.clone();
+                        let worker_rx = Arc::clone(&priority_rx);
+                        // Only the first priority thread runs the idle-tick
+                        // sweep; the rest only serve queued checkpoints.
+                        let sweep = id == 0;
+                        move || {
+                            priority_maintenance_loop(
+                                worker_rx,
+                                worker_stores,
+                                worker_priority,
+                                worker_bulk,
+                                worker_in_flight,
+                                worker_executing,
+                                tick,
+                                sweep,
+                            );
+                        }
+                    })
+                    .expect("spawn maintenance priority thread");
+                workers.push(handle);
+            }
+            for id in 0..build_workers {
+                let handle = ThreadBuilder::new()
+                    .name(format!("vector-maintenance-bulk-{id}"))
+                    .spawn({
+                        let worker_stores = Arc::clone(&stores);
+                        let worker_in_flight = Arc::clone(&in_flight);
+                        let worker_executing = Arc::clone(&executing);
+                        let worker_bulk = bulk_tx.clone();
+                        let worker_rx = Arc::clone(&bulk_rx);
+                        move || {
+                            bulk_maintenance_loop(
+                                worker_rx,
+                                worker_stores,
+                                worker_bulk,
+                                worker_in_flight,
+                                worker_executing,
+                            );
+                        }
+                    })
+                    .expect("spawn maintenance bulk thread");
+                workers.push(handle);
+            }
+        }
 
         Self {
             root_dir,
@@ -110,8 +199,9 @@ impl LocalVectorEngine {
             default_ivf: RwLock::new(None),
             default_hnsw: RwLock::new(None),
             default_quantization: RwLock::new(None),
-            jobs: Some(tx),
-            worker: Mutex::new(Some(handle)),
+            jobs_priority: Some(priority_tx),
+            jobs_bulk: Some(bulk_tx),
+            workers: Mutex::new(workers),
             in_flight,
         }
     }

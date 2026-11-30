@@ -14,7 +14,6 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
 
@@ -36,7 +35,12 @@ pub enum TxnOp {
     },
 }
 
-/// Maintenance work scheduled for the background worker thread.
+/// Maintenance work scheduled for the background worker pool.
+///
+/// Checkpoint-priority jobs (`Checkpoint`, `Drain`) bound log growth and
+/// pending backlogs; bulk jobs (`Build`, `Compact`) rebuild derived state.
+/// Workers always serve the priority queue first, and a bulk job for a
+/// collection with a queued checkpoint yields to it.
 #[derive(Debug)]
 enum MaintenanceJob {
     /// Build (or rebuild) the IVF index of a collection.
@@ -51,8 +55,36 @@ enum MaintenanceJob {
     Shutdown,
 }
 
-/// How often the idle maintenance worker runs drift / promotion sweeps.
-const MAINTENANCE_TICK: Duration = Duration::from_secs(30);
+impl MaintenanceJob {
+    /// Collection this job maintains. `Shutdown` never reaches a worker.
+    fn collection(&self) -> &str {
+        match self {
+            Self::Build(name)
+            | Self::Compact(name)
+            | Self::Checkpoint(name)
+            | Self::Drain(name) => name,
+            Self::Shutdown => "",
+        }
+    }
+
+    /// Whether this job belongs on the checkpoint-priority queue.
+    fn is_priority(&self) -> bool {
+        matches!(self, Self::Checkpoint(_) | Self::Drain(_))
+    }
+
+    /// Queue key used while the job waits. `Build` keeps its historical
+    /// bare-name key; every other class namespaces its key so a checkpoint
+    /// and a compaction for the same collection do not alias each other.
+    fn inflight_key(&self) -> String {
+        match self {
+            Self::Build(name) => name.clone(),
+            Self::Compact(name) => format!("compact:{name}"),
+            Self::Checkpoint(name) => format!("checkpoint:{name}"),
+            Self::Drain(name) => format!("drain:{name}"),
+            Self::Shutdown => String::new(),
+        }
+    }
+}
 
 /// Default live-point threshold above which HNSW collections are promoted
 /// from exact scan to the published graph (Qdrant's `full_scan_threshold`
@@ -155,8 +187,11 @@ pub struct LocalVectorEngine {
     default_hnsw: RwLock<Option<HnswConfig>>,
     /// Applied to collections created without an explicit quantization config.
     default_quantization: RwLock<Option<crate::types::QuantizationConfig>>,
-    jobs: Option<Sender<MaintenanceJob>>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    jobs_priority: Option<Sender<MaintenanceJob>>,
+    /// Bulk queue (`Build`, `Compact`). `None` while bulk jobs share the
+    /// priority pool (the `maintenance_build_workers == 0` default).
+    jobs_bulk: Option<Sender<MaintenanceJob>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
     /// Collections with a build already queued or running.
     in_flight: Arc<Mutex<HashSet<String>>>,
 }
@@ -172,10 +207,21 @@ impl std::fmt::Debug for LocalVectorEngine {
 
 impl Drop for LocalVectorEngine {
     fn drop(&mut self) {
-        if let Some(jobs) = self.jobs.take() {
-            let _ = jobs.send(MaintenanceJob::Shutdown);
+        // Wake every pool thread: one `Shutdown` per thread per queue it
+        // reads. Surplus messages are harmless; a thread that already
+        // exited makes its send fail, and `Disconnected` breaks the loop.
+        let threads = self.workers.lock().len();
+        if let Some(jobs) = self.jobs_priority.take() {
+            for _ in 0..threads {
+                let _ = jobs.send(MaintenanceJob::Shutdown);
+            }
         }
-        if let Some(handle) = self.worker.lock().take() {
+        if let Some(jobs) = self.jobs_bulk.take() {
+            for _ in 0..threads {
+                let _ = jobs.send(MaintenanceJob::Shutdown);
+            }
+        }
+        for handle in self.workers.lock().drain(..) {
             let _ = handle.join();
         }
     }

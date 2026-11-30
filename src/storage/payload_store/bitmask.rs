@@ -334,6 +334,15 @@ impl MmapBitmask {
         Ok(())
     }
 
+    /// Blocks currently marked used. Test-only: proves copy-on-write
+    /// retirement (used count grows until the checkpoint drains it) without
+    /// exposing the bitmap layout.
+    #[cfg(test)]
+    pub(crate) fn used_blocks(&self) -> u64 {
+        let inner = self.inner.read();
+        (0..inner.total_blocks).filter(|b| inner.is_used(*b)).count() as u64
+    }
+
     fn read_file(file: &mut File) -> Result<BitmaskInner> {
         file.seek(SeekFrom::Start(0))?;
         let mut header = [0u8; BITMASK_HEADER_LEN];

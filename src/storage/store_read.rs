@@ -102,7 +102,7 @@ impl CollectionStore {
     pub fn get(&self, id: &PointId) -> Result<Option<VectorPoint>> {
         let inner = self.inner.read();
         let data = self.data_arc();
-        let slot = match inner.reverse.get(id) {
+        let slot = match inner.lookup_slot(id) {
             Some(slot) => slot as u64,
             None => return Ok(None),
         };
@@ -140,7 +140,7 @@ impl CollectionStore {
     /// numbering matches the one WAL replay rebuilds, which is the invariant
     /// the commit queue exists to preserve.
     pub fn slot_of(&self, id: &PointId) -> Option<u32> {
-        let slot = self.inner.read().reverse.get(id)?;
+        let slot = self.inner.read().lookup_slot(id)?;
         let data = self.data_arc();
         (!data.tombstones.load().bit(slot as usize)).then_some(slot)
     }

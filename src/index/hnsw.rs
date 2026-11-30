@@ -33,11 +33,14 @@ use crate::types::{DistanceMetric, HnswConfig};
 use bitvec::prelude::*;
 
 mod build;
+mod frozen;
 mod heal;
 mod maintain;
 mod persist;
 mod remap;
 mod search;
+
+pub(crate) use frozen::FrozenHnsw;
 
 /// Default cap on iterative-scan expansion rounds when a filtered search
 /// comes up short and `HnswConfig::iterative_max_rounds` is unset.
@@ -501,6 +504,13 @@ impl HnswIndex {
     /// Overwrite upserts observed since this instance was built or reloaded.
     pub(crate) fn overwrites_since_build(&self) -> u64 {
         self.overwrites_since_build.load(Ordering::Relaxed)
+    }
+
+    /// Count an overwrite that keeps its graph position. Extracted so the
+    /// resident serving path shares the heap path's staleness accounting
+    /// without running a redundant re-insert.
+    pub(crate) fn note_overwrite(&self) {
+        self.overwrites_since_build.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Reflect inbound edges after a forward adjacency replacement. The

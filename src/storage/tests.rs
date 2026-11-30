@@ -925,17 +925,21 @@ fn test_replay_keeps_the_directory_consistent_after_an_overwrite() {
         assert!(seen.insert(slot), "slot {slot} is handed out twice");
     }
     // Every live slot must be named by the key stored for it: a directory that
-    // disagrees with `keys.bin` returns the wrong id from a scan.
+    // disagrees with `keys.bin` returns the wrong id from a scan. The
+    // snapshot covers both the hot map and the frozen cold views.
     let inner = reopened.inner.read();
     let keys = reopened.data_arc().keys.snapshot();
     for (slot, id) in seen.iter().map(|slot| (*slot, ())) {
         let _ = (slot, id);
     }
-    for (id, slot) in inner.reverse.iter() {
+    for (id, slot, _, _, free) in inner.directory_snapshot() {
+        if free {
+            continue;
+        }
         let key = super::Keys::read_key(&keys, slot as usize)
             .unwrap()
             .expect("live slot has a key");
-        assert_eq!(key, id.to_string());
+        assert_eq!(key, id);
     }
 }
 
@@ -2282,4 +2286,118 @@ fn test_corrupt_dtype_header_is_rejected() {
         CollectionStore::open(&store_dir).is_err(),
         "corrupt dtype header must be rejected"
     );
+}
+
+/// Frozen segments serve search from the resident view after reload, with
+/// results identical to the heap path that served them before the restart.
+#[test]
+fn test_frozen_segments_serve_resident_after_reload() {
+    use crate::types::{IndexType, SearchQuery};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_resident");
+    let cfg = config(2).with_index_type(IndexType::HNSW);
+    let query = SearchQuery::new(vec![0.0, 1.0], 9);
+    let before: Vec<(u32, String)>;
+    {
+        let store =
+            CollectionStore::create_with_segment_slots(&store_dir, "col_resident", &cfg, 4)
+                .unwrap();
+        for id in 0..9u64 {
+            upsert_logged(&store, &VectorPoint::new(id, vec![id as f32 * 0.01, 1.0]));
+        }
+        assert!(store.build_index().unwrap());
+        before = store
+            .search(&query)
+            .unwrap()
+            .iter()
+            .map(|r| (r.score.to_bits(), r.id.to_string()))
+            .collect();
+    }
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert!(reopened.has_index());
+    for segment in reopened.data_arc().hnsw_segments.load().iter() {
+        assert!(
+            segment.graph.is_resident(),
+            "frozen segment {} must serve from the resident view",
+            segment.start
+        );
+    }
+    let after: Vec<(u32, String)> = reopened
+        .search(&query)
+        .unwrap()
+        .iter()
+        .map(|r| (r.score.to_bits(), r.id.to_string()))
+        .collect();
+    assert_eq!(after, before, "resident probe must match the heap probe");
+}
+
+/// Frozen ids live in cold views after a checkpointed reopen: the hot map
+/// keeps only the tail, while reads, deletes and overwrites of frozen ids
+/// keep working through the combined lookup.
+#[test]
+fn test_cold_views_hold_frozen_ids_after_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_cold");
+    let cfg = config(2);
+    {
+        let store =
+            CollectionStore::create_with_segment_slots(&store_dir, "col_cold", &cfg, 4).unwrap();
+        for id in 0..9u64 {
+            upsert_logged(&store, &VectorPoint::new(id, vec![id as f32 * 0.01, 1.0]));
+        }
+        // One uuid id in the first frozen segment exercises the uuid table.
+        upsert_logged(
+            &store,
+            &VectorPoint::new(
+                "0193f3c2-0000-4000-8000-000000000000".to_string(),
+                vec![0.5, 0.5],
+            ),
+        );
+        store.checkpoint().unwrap();
+        assert_eq!(store.count(), 10);
+    }
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(reopened.count(), 10);
+    {
+        let inner = reopened.inner.read();
+        assert!(!inner.cold.is_empty(), "frozen segments need cold views");
+        // Slots [0,8) are frozen; only the tail slots stay hot.
+        assert_eq!(
+            inner.reverse.len(),
+            2,
+            "hot map must keep only the appendable tail"
+        );
+    }
+    let uuid = PointId::Uuid("0193f3c2-0000-4000-8000-000000000000".to_string());
+    assert!(reopened.get(&uuid).unwrap().is_some());
+    assert_eq!(reopened.slot_of(&PointId::from(3u64)), Some(3));
+    // Deleting a frozen id retires its cold entry and stays deleted.
+    reopened
+        .apply_ops(&[WalRecord::Delete {
+            point_id: "3".to_string(),
+        }])
+        .unwrap();
+    assert!(reopened.get(&PointId::from(3u64)).unwrap().is_none());
+    assert_eq!(reopened.count(), 9);
+    // Overwriting a frozen id moves it to the tail; the old slot stays dead.
+    reopened
+        .apply_ops(&[WalRecord::Upsert {
+            point: WalPoint::from_point(&VectorPoint::new(4u64, vec![0.9, 0.1])).unwrap(),
+        }])
+        .unwrap();
+    let slot = reopened.slot_of(&PointId::from(4u64)).unwrap();
+    assert!(slot >= 8, "overwrite must allocate a tail slot, got {slot}");
+    assert_eq!(reopened.count(), 9);
+    // A second reopen replays the same directory: values stay correct and
+    // replay converges on the tracker slot numbering (write-back), so the
+    // slot may differ from the live numbering while the value must not.
+    drop(reopened);
+    let again = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(again.count(), 9);
+    assert!(again.get(&PointId::from(3u64)).unwrap().is_none());
+    let v4 = again.get(&PointId::from(4u64)).unwrap().unwrap();
+    assert_eq!(v4.vector(), &[0.9f32, 0.1][..]);
+    assert_eq!(again.slot_of(&PointId::from(4u64)), Some(4));
+    assert!(again.get(&uuid).unwrap().is_some());
 }

@@ -122,6 +122,9 @@ impl CollectionStore {
         // A checkpoint is a durable boundary: dropping the reclaim hint keeps
         // live allocation and WAL replay starting from the same scan point.
         inner.free_cursor = 0;
+        // Newly frozen segments move from the hot map to cold views built
+        // from the trackers just published above; the tail stays hot.
+        inner.refresh_cold_views(&data_dir, generation_id)?;
         {
             let tombstones = self.data_arc().tombstones.load();
             let watermark = inner.meta.last_applied_txn;
@@ -410,7 +413,9 @@ impl CollectionStore {
             let drift = dead as f64 / len as f64;
             // A few tombstones are repaired through their complete inbound
             // neighborhoods; a dense stale graph is cheaper to rebuild.
-            if !segment.index.covers_all(len) || drift > 0.25 || segment.index.stale_ratio() > 0.25
+            // Heals materialize a resident segment once, then run on the
+            // heap graph for the rest of this pass.
+            if !segment.graph.covers_all(len) || drift > 0.25 || segment.graph.stale_ratio() > 0.25
             {
                 if let Some(rebuilt) = self.rebuild_segment_hnsw(
                     segment.start,
@@ -426,19 +431,25 @@ impl CollectionStore {
                     continue;
                 }
             } else if dead > 0 {
+                let mut segment = segment.clone();
+                let metrics = self.metrics_arc();
+                let dtype = data.vectors.dtype_meta();
                 for slot in segment.start..segment.end {
                     if tombstones.bit(slot as usize) {
-                        segment.index.heal_deleted_with_dtype(
+                        segment.graph.heal_deleted_with_dtype(
                             slot - segment.start,
                             &vectors,
                             segment_slots,
                             segment.start,
                             |global| tombstones.bit(global as usize),
-                            data.vectors.dtype_meta(),
+                            dtype,
+                            &metrics,
                         );
                     }
                 }
                 repaired += dead;
+                graphs.push(segment);
+                continue;
             }
             graphs.push(segment.clone());
         }

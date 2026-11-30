@@ -127,9 +127,11 @@ impl LocalVectorEngine {
 
     /// Schedule a background compaction for `collection` once its tombstone
     /// ratio crosses the threshold. Deduplicated through the in-flight set so
-    /// bursts of mutations do not flood the maintenance queue.
+    /// bursts of mutations do not flood the maintenance queue. Bulk jobs wait
+    /// on the bulk queue; a queued checkpoint for the same collection runs
+    /// first through the pool guard.
     pub(super) fn maybe_schedule_compaction(&self, collection: &str, store: &CollectionStore) {
-        let Some(jobs) = self.jobs.as_ref() else {
+        let Some(jobs) = self.jobs_bulk.as_ref() else {
             return;
         };
         if !store.needs_compaction() {
@@ -153,7 +155,7 @@ impl LocalVectorEngine {
     /// threshold. Insert-heavy workloads never cross the tombstone ratio, so
     /// this is the only trigger that bounds log growth there.
     pub(super) fn maybe_schedule_checkpoint(&self, collection: &str, store: &CollectionStore) {
-        let Some(jobs) = self.jobs.as_ref() else {
+        let Some(jobs) = self.jobs_priority.as_ref() else {
             return;
         };
         if !store.needs_checkpoint() {
@@ -177,7 +179,7 @@ impl LocalVectorEngine {
     /// drain is incremental and off the caller's thread; the previous
     /// synchronous guardrail stalled a single batch for seconds.
     pub(super) fn maybe_schedule_drain(&self, collection: &str, store: &CollectionStore) {
-        let Some(jobs) = self.jobs.as_ref() else {
+        let Some(jobs) = self.jobs_priority.as_ref() else {
             return;
         };
         if store.pending_len() < PENDING_DRAIN_ENQUEUE {
@@ -226,10 +228,11 @@ impl LocalVectorEngine {
     /// driven by the worker's idle tick; also useful for administrative
     /// tooling and tests.
     pub fn run_maintenance_sweep(&self) {
-        let Some(jobs) = self.jobs.as_ref() else {
+        let (Some(priority), Some(bulk)) = (self.jobs_priority.as_ref(), self.jobs_bulk.as_ref())
+        else {
             return;
         };
-        maintenance_sweep(&self.stores, jobs, &self.in_flight);
+        maintenance_sweep(&self.stores, priority, bulk, &self.in_flight);
     }
 
     /// Enqueue an index build unless one is already scheduled/running for the
@@ -254,7 +257,8 @@ impl LocalVectorEngine {
     /// named/kind use the dead-slot ratio exposed by `needs_compaction`. Both
     /// share the `compact:{name}` dedup key, so bursts never flood the queue.
     pub(super) fn after_named_kind_mutation(&self, collection: &str) {
-        let Some(jobs) = self.jobs.as_ref() else {
+        let (Some(priority), Some(bulk)) = (self.jobs_priority.as_ref(), self.jobs_bulk.as_ref())
+        else {
             return;
         };
         let needs = {
@@ -266,7 +270,7 @@ impl LocalVectorEngine {
             }
         };
         if needs {
-            Self::schedule_compaction(collection, jobs, &self.in_flight);
+            Self::schedule_compaction(collection, bulk, &self.in_flight);
         }
         let needs_checkpoint = {
             let handles = self.stores.read();
@@ -277,7 +281,7 @@ impl LocalVectorEngine {
             }
         };
         if needs_checkpoint {
-            Self::schedule_checkpoint(collection, jobs, &self.in_flight);
+            Self::schedule_checkpoint(collection, priority, &self.in_flight);
         }
     }
 
@@ -337,112 +341,299 @@ impl LocalVectorEngine {
     }
 }
 
-pub(super) fn maintenance_loop(
-    rx: Receiver<MaintenanceJob>,
-    stores: StoreRegistry,
-    jobs: Sender<MaintenanceJob>,
-    in_flight: Arc<Mutex<HashSet<String>>>,
+/// Per-collection execution guard: at most one maintenance job runs for a
+/// collection at a time, no matter how many pool threads exist. Returns
+/// whether the caller now owns the slot; a loser re-queues its job instead
+/// of running it, so gates that assumed the old single worker stay safe.
+fn try_begin_collection(executing: &Mutex<HashSet<String>>, name: &str) -> bool {
+    executing.lock().insert(name.to_string())
+}
+
+/// Release the execution slot and the queue dedup key after a job finishes.
+/// Both removals happen together so `wait_for_collection_jobs` (which polls
+/// the dedup set) still observes queued-or-running as one state.
+fn finish_job(
+    in_flight: &Mutex<HashSet<String>>,
+    executing: &Mutex<HashSet<String>>,
+    job: &MaintenanceJob,
 ) {
-    loop {
-        match rx.recv_timeout(MAINTENANCE_TICK) {
-            Ok(MaintenanceJob::Build(name)) => {
-                let store = stores.read().get(&name).and_then(|h| h.as_dense().cloned());
-                if let Some(store) = store {
-                    match store.build_index() {
-                        Ok(published) => {
-                            tracing::debug!(collection = %name, published, "maintenance build done")
-                        }
-                        Err(e) => tracing::warn!(
-                            collection = %name,
-                            error = %e,
-                            "maintenance build failed"
-                        ),
+    in_flight.lock().remove(&job.inflight_key());
+    if !job.collection().is_empty() {
+        executing.lock().remove(job.collection());
+    }
+}
+
+/// Whether a checkpoint-priority job for `name` is queued or running. Bulk
+/// workers consult this before starting: when a checkpoint waits, the bulk
+/// job goes back to its queue instead of racing it.
+fn checkpoint_queued(in_flight: &Mutex<HashSet<String>>, name: &str) -> bool {
+    let guard = in_flight.lock();
+    guard.contains(&format!("checkpoint:{name}")) || guard.contains(&format!("drain:{name}"))
+}
+
+/// Execute one maintenance job. The caller owns the collection's execution
+/// slot; this only does the work and releases both bookkeeping sets.
+fn run_job(
+    stores: &StoreRegistry,
+    job: MaintenanceJob,
+    in_flight: &Arc<Mutex<HashSet<String>>>,
+    executing: &Arc<Mutex<HashSet<String>>>,
+) {
+    match job {
+        MaintenanceJob::Build(name) => {
+            let store = stores.read().get(&name).and_then(|h| h.as_dense().cloned());
+            if let Some(store) = store {
+                match store.build_index() {
+                    Ok(published) => {
+                        tracing::debug!(collection = %name, published, "maintenance build done")
                     }
+                    Err(e) => tracing::warn!(
+                        collection = %name,
+                        error = %e,
+                        "maintenance build failed"
+                    ),
                 }
-                in_flight.lock().remove(&name);
             }
-            Ok(MaintenanceJob::Compact(name)) => {
-                // Three-way dispatch. Dense/named/kind each own a
-                // `compact()`; the named/kind variants reuse the same
-                // staging→publish→poison→switch→truncate sequence as the
-                // manual `compact_collection` path, under the same commit gate.
-                let handle = stores.read().get(&name).cloned();
-                let result = match handle {
-                    Some(SpaceHandle::Dense(store)) => store.compact(),
-                    Some(SpaceHandle::Named(store)) => store.compact(),
-                    Some(SpaceHandle::Kind(store)) => store.compact(),
-                    None => {
-                        in_flight.lock().remove(&format!("compact:{name}"));
-                        continue;
-                    }
-                };
-                match result {
-                    Ok(live) => {
-                        LocalVectorEngine::clear_space_maintenance_error(&stores, &name);
-                        tracing::debug!(collection = %name, live, "maintenance compaction done")
-                    }
-                    Err(e) => {
-                        LocalVectorEngine::record_space_maintenance_error(&stores, &name, &e.to_string());
-                        tracing::warn!(collection = %name, error = %e, "maintenance compaction failed")
-                    }
+            finish_job(in_flight, executing, &MaintenanceJob::Build(name));
+        }
+        MaintenanceJob::Compact(name) => {
+            // Three-way dispatch. Dense/named/kind each own a
+            // `compact()`; the named/kind variants reuse the same
+            // staging→publish→poison→switch→truncate sequence as the
+            // manual `compact_collection` path, under the same commit gate.
+            let handle = stores.read().get(&name).cloned();
+            let result = match handle {
+                Some(SpaceHandle::Dense(store)) => store.compact(),
+                Some(SpaceHandle::Named(store)) => store.compact(),
+                Some(SpaceHandle::Kind(store)) => store.compact(),
+                None => {
+                    finish_job(in_flight, executing, &MaintenanceJob::Compact(name));
+                    return;
                 }
-                in_flight.lock().remove(&format!("compact:{name}"));
-            }
-            Ok(MaintenanceJob::Checkpoint(name)) => {
-                let handle = stores.read().get(&name).cloned();
-                let outcome = match handle {
-                    Some(SpaceHandle::Dense(store)) => store.checkpoint().map(|live| live.to_string()),
-                    Some(SpaceHandle::Named(store)) => store.checkpoint().map(|_| String::new()),
-                    Some(SpaceHandle::Kind(store)) => store.checkpoint().map(|_| String::new()),
-                    None => {
-                        in_flight.lock().remove(&format!("checkpoint:{name}"));
-                        continue;
-                    }
-                };
-                match outcome {
-                    Ok(live) => {
-                        LocalVectorEngine::clear_space_maintenance_error(&stores, &name);
-                        tracing::debug!(collection = %name, live, "maintenance wal checkpoint done")
-                    }
-                    Err(e) => {
-                        LocalVectorEngine::record_space_maintenance_error(&stores, &name, &e.to_string());
-                        tracing::warn!(collection = %name, error = %e, "maintenance wal checkpoint failed")
-                    }
+            };
+            match result {
+                Ok(live) => {
+                    LocalVectorEngine::clear_space_maintenance_error(stores, &name);
+                    tracing::debug!(collection = %name, live, "maintenance compaction done")
                 }
-                in_flight.lock().remove(&format!("checkpoint:{name}"));
-            }
-            Ok(MaintenanceJob::Drain(name)) => {
-                let store = stores.read().get(&name).and_then(|h| h.as_dense().cloned());
-                if let Some(store) = store {
-                    store.drain_pending_hnsw();
+                Err(e) => {
+                    LocalVectorEngine::record_space_maintenance_error(stores, &name, &e.to_string());
+                    tracing::warn!(collection = %name, error = %e, "maintenance compaction failed")
                 }
-                in_flight.lock().remove(&format!("drain:{name}"));
             }
-            Err(RecvTimeoutError::Timeout) => {
-                // Drain pending HNSW slots into the graph before the
-                // sweep, so that freshly inserted points are incorporated
-                // into the graph structure (the sweep may then decide
-                // whether a full rebuild is warranted).
-                {
-                    let handles = stores.read();
-                    for handle in handles.values().filter_map(|h| h.as_dense()) {
-                        if matches!(handle.meta().index, IndexConfig::Hnsw(_)) {
-                            handle.drain_pending_hnsw();
-                        }
-                    }
+            finish_job(in_flight, executing, &MaintenanceJob::Compact(name));
+        }
+        MaintenanceJob::Checkpoint(name) => {
+            let handle = stores.read().get(&name).cloned();
+            let outcome = match handle {
+                Some(SpaceHandle::Dense(store)) => store.checkpoint().map(|live| live.to_string()),
+                Some(SpaceHandle::Named(store)) => store.checkpoint().map(|_| String::new()),
+                Some(SpaceHandle::Kind(store)) => store.checkpoint().map(|_| String::new()),
+                None => {
+                    finish_job(in_flight, executing, &MaintenanceJob::Checkpoint(name));
+                    return;
                 }
-                maintenance_sweep(&stores, &jobs, &in_flight);
+            };
+            match outcome {
+                Ok(live) => {
+                    LocalVectorEngine::clear_space_maintenance_error(stores, &name);
+                    tracing::debug!(collection = %name, live, "maintenance wal checkpoint done")
+                }
+                Err(e) => {
+                    LocalVectorEngine::record_space_maintenance_error(stores, &name, &e.to_string());
+                    tracing::warn!(collection = %name, error = %e, "maintenance wal checkpoint failed")
+                }
             }
-            Err(RecvTimeoutError::Disconnected) => break,
-            Ok(MaintenanceJob::Shutdown) => break,
+            finish_job(in_flight, executing, &MaintenanceJob::Checkpoint(name));
+        }
+        MaintenanceJob::Drain(name) => {
+            let store = stores.read().get(&name).and_then(|h| h.as_dense().cloned());
+            if let Some(store) = store {
+                store.drain_pending_hnsw();
+            }
+            finish_job(in_flight, executing, &MaintenanceJob::Drain(name));
+        }
+        MaintenanceJob::Shutdown => {}
+    }
+}
+
+/// Drain pending HNSW slots into the graph before a sweep, so freshly
+/// inserted points are incorporated into the graph structure (the sweep may
+/// then decide whether a full rebuild is warranted).
+fn drain_all_pending(stores: &StoreRegistry) {
+    let handles = stores.read();
+    for handle in handles.values().filter_map(|h| h.as_dense()) {
+        if matches!(handle.meta().index, IndexConfig::Hnsw(_)) {
+            handle.drain_pending_hnsw();
         }
     }
 }
 
-/// One periodic pass over all collections.
+/// Take the next job from a shared receiver with a short lock. The lock is
+/// released before the caller runs anything, so a blocking job never pins
+/// the queue for its siblings.
+fn recv_shared(
+    rx: &Mutex<Receiver<MaintenanceJob>>,
+    timeout: std::time::Duration,
+) -> std::result::Result<MaintenanceJob, RecvTimeoutError> {
+    rx.lock().recv_timeout(timeout)
+}
+
+/// Re-queue a job the worker could not run now (lost the execution guard or
+/// yielding to a checkpoint). The dedup key stays held, so no duplicate is
+/// scheduled; a short sleep keeps the re-queue from hot-spinning.
+fn requeue(tx: &Sender<MaintenanceJob>, job: MaintenanceJob) {
+    if tx.send(job).is_err() {
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1));
+}
+
+/// Serial worker: serves the priority queue first and the bulk queue when it
+/// is empty. This is the whole pool exactly when `maintenance_build_workers`
+/// is zero, preserving the historical behavior.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn shared_maintenance_loop(
+    priority_rx: Arc<Mutex<Receiver<MaintenanceJob>>>,
+    bulk_rx: Arc<Mutex<Receiver<MaintenanceJob>>>,
+    stores: StoreRegistry,
+    priority_tx: Sender<MaintenanceJob>,
+    bulk_tx: Sender<MaintenanceJob>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    executing: Arc<Mutex<HashSet<String>>>,
+    tick: std::time::Duration,
+) {
+    let mut bulk_alive = true;
+    let mut last_sweep = std::time::Instant::now();
+    // Short poll so a `Shutdown` on either queue wakes the worker promptly
+    // even while it blocks on the priority side.
+    let poll = std::time::Duration::from_millis(100).min(tick);
+    loop {
+        match recv_shared(&priority_rx, poll) {
+            Ok(MaintenanceJob::Shutdown) => break,
+            Ok(job) => {
+                debug_assert!(job.is_priority());
+                if try_begin_collection(&executing, job.collection()) {
+                    run_job(&stores, job, &in_flight, &executing);
+                } else {
+                    requeue(&priority_tx, job);
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if last_sweep.elapsed() >= tick {
+            drain_all_pending(&stores);
+            maintenance_sweep(&stores, &priority_tx, &bulk_tx, &in_flight);
+            last_sweep = std::time::Instant::now();
+        }
+        if !bulk_alive {
+            continue;
+        }
+        match bulk_rx.lock().try_recv() {
+            Ok(MaintenanceJob::Shutdown) => break,
+            Ok(job) => {
+                if checkpoint_queued(&in_flight, job.collection()) {
+                    requeue(&bulk_tx, job);
+                    continue;
+                }
+                if try_begin_collection(&executing, job.collection()) {
+                    run_job(&stores, job, &in_flight, &executing);
+                } else {
+                    requeue(&bulk_tx, job);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => bulk_alive = false,
+        }
+    }
+}
+
+/// Priority-pool worker: serves only checkpoint/drain jobs. The first thread
+/// also runs the idle-tick sweep; the rest only serve the queue.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn priority_maintenance_loop(
+    rx: Arc<Mutex<Receiver<MaintenanceJob>>>,
+    stores: StoreRegistry,
+    priority_tx: Sender<MaintenanceJob>,
+    bulk_tx: Sender<MaintenanceJob>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    executing: Arc<Mutex<HashSet<String>>>,
+    tick: std::time::Duration,
+    sweep: bool,
+) {
+    // Non-sweeping threads poll briefly so `Shutdown` stays responsive.
+    let wait = if sweep {
+        tick
+    } else {
+        std::time::Duration::from_millis(500)
+    };
+    loop {
+        match recv_shared(&rx, wait) {
+            Ok(MaintenanceJob::Shutdown) => {
+                // One `Shutdown` wakes one thread; forward it so every
+                // sibling sharing this receiver stops too.
+                let _ = priority_tx.send(MaintenanceJob::Shutdown);
+                break;
+            }
+            Ok(job) => {
+                if try_begin_collection(&executing, job.collection()) {
+                    run_job(&stores, job, &in_flight, &executing);
+                } else {
+                    requeue(&priority_tx, job);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if sweep {
+                    drain_all_pending(&stores);
+                    maintenance_sweep(&stores, &priority_tx, &bulk_tx, &in_flight);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+/// Bulk-pool worker: serves only build/compact jobs and yields to a queued
+/// checkpoint for the same collection before starting.
+pub(super) fn bulk_maintenance_loop(
+    rx: Arc<Mutex<Receiver<MaintenanceJob>>>,
+    stores: StoreRegistry,
+    bulk_tx: Sender<MaintenanceJob>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    executing: Arc<Mutex<HashSet<String>>>,
+) {
+    let wait = std::time::Duration::from_millis(500);
+    loop {
+        match recv_shared(&rx, wait) {
+            Ok(MaintenanceJob::Shutdown) => {
+                let _ = bulk_tx.send(MaintenanceJob::Shutdown);
+                break;
+            }
+            Ok(job) => {
+                if checkpoint_queued(&in_flight, job.collection()) {
+                    requeue(&bulk_tx, job);
+                    continue;
+                }
+                if try_begin_collection(&executing, job.collection()) {
+                    run_job(&stores, job, &in_flight, &executing);
+                } else {
+                    requeue(&bulk_tx, job);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+/// One periodic pass over all collections. Checkpoint-class signals go to
+/// the priority queue, build/compact signals to the bulk queue.
 pub(super) fn maintenance_sweep(
     stores: &StoreRegistry,
-    jobs: &Sender<MaintenanceJob>,
+    priority: &Sender<MaintenanceJob>,
+    bulk: &Sender<MaintenanceJob>,
     in_flight: &Arc<Mutex<HashSet<String>>>,
 ) {
     let handles = stores.read();
@@ -460,20 +651,20 @@ pub(super) fn maintenance_sweep(
             SpaceHandle::Named(store) => {
                 if store.needs_compaction() {
                     tracing::info!(collection = %name, "named garbage ratio warrants compaction");
-                    LocalVectorEngine::schedule_compaction(name, jobs, in_flight);
+                    LocalVectorEngine::schedule_compaction(name, bulk, in_flight);
                 }
                 if store.needs_checkpoint() {
-                    LocalVectorEngine::schedule_checkpoint(name, jobs, in_flight);
+                    LocalVectorEngine::schedule_checkpoint(name, priority, in_flight);
                 }
                 continue;
             }
             SpaceHandle::Kind(store) => {
                 if store.needs_compaction() {
                     tracing::info!(collection = %name, "kind garbage ratio warrants compaction");
-                    LocalVectorEngine::schedule_compaction(name, jobs, in_flight);
+                    LocalVectorEngine::schedule_compaction(name, bulk, in_flight);
                 }
                 if store.needs_checkpoint() {
-                    LocalVectorEngine::schedule_checkpoint(name, jobs, in_flight);
+                    LocalVectorEngine::schedule_checkpoint(name, priority, in_flight);
                 }
                 continue;
             }
@@ -486,15 +677,15 @@ pub(super) fn maintenance_sweep(
         // Compaction invalidated a previously published index: restore it
         // regardless of promotion switches.
         if store.take_needs_rebuild() {
-            LocalVectorEngine::schedule_build(name, jobs, in_flight);
+            LocalVectorEngine::schedule_build(name, bulk, in_flight);
             continue;
         }
 
         let meta = store.meta();
         match meta.index {
             IndexConfig::Flat => continue,
-            IndexConfig::Ivf(_) => sweep_ivf(name, store, jobs, in_flight),
-            IndexConfig::Hnsw(_) => sweep_hnsw(name, store, jobs, in_flight),
+            IndexConfig::Ivf(_) => sweep_ivf(name, store, bulk, in_flight),
+            IndexConfig::Hnsw(_) => sweep_hnsw(name, store, bulk, in_flight),
         }
     }
 }
@@ -504,7 +695,7 @@ pub(super) fn maintenance_sweep(
 pub(super) fn sweep_ivf(
     name: &str,
     store: &Arc<CollectionStore>,
-    jobs: &Sender<MaintenanceJob>,
+    bulk: &Sender<MaintenanceJob>,
     in_flight: &Arc<Mutex<HashSet<String>>>,
 ) {
     let Some(config) = store.ivf_config_opt() else {
@@ -528,14 +719,14 @@ pub(super) fn sweep_ivf(
                     threshold = config.drift_threshold,
                     "drift threshold exceeded; scheduling rebuild"
                 );
-                LocalVectorEngine::schedule_build(name, jobs, in_flight);
+                LocalVectorEngine::schedule_build(name, bulk, in_flight);
             }
         }
         None => {
             // Promotion check: build once the collection is large enough
             // and automatic promotion is enabled.
             if config.auto_promotion && store.count() >= config.min_build_points.max(1) {
-                LocalVectorEngine::schedule_build(name, jobs, in_flight);
+                LocalVectorEngine::schedule_build(name, bulk, in_flight);
             }
         }
     }
@@ -551,7 +742,7 @@ pub(super) fn sweep_ivf(
 pub(super) fn sweep_hnsw(
     name: &str,
     store: &Arc<CollectionStore>,
-    jobs: &Sender<MaintenanceJob>,
+    bulk: &Sender<MaintenanceJob>,
     in_flight: &Arc<Mutex<HashSet<String>>>,
 ) {
     let Some(config) = store.hnsw_config_opt() else {
@@ -575,7 +766,7 @@ pub(super) fn sweep_hnsw(
                     nodes,
                     "HNSW pending backlog warrants rebuild"
                 );
-                LocalVectorEngine::schedule_build(name, jobs, in_flight);
+                LocalVectorEngine::schedule_build(name, bulk, in_flight);
                 return;
             }
         }
@@ -595,7 +786,7 @@ pub(super) fn sweep_hnsw(
                         threshold,
                         "stale overwrite ratio exceeded; scheduling HNSW rebuild"
                     );
-                    LocalVectorEngine::schedule_build(name, jobs, in_flight);
+                    LocalVectorEngine::schedule_build(name, bulk, in_flight);
                 }
             }
         }
@@ -612,6 +803,53 @@ pub(super) fn sweep_hnsw(
             threshold,
             "full scan threshold reached; scheduling HNSW build"
         );
-        LocalVectorEngine::schedule_build(name, jobs, in_flight);
+        LocalVectorEngine::schedule_build(name, bulk, in_flight);
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[test]
+    fn job_queue_routing_matches_class() {
+        assert!(MaintenanceJob::Checkpoint("c".to_string()).is_priority());
+        assert!(MaintenanceJob::Drain("c".to_string()).is_priority());
+        assert!(!MaintenanceJob::Build("c".to_string()).is_priority());
+        assert!(!MaintenanceJob::Compact("c".to_string()).is_priority());
+        assert_eq!(
+            MaintenanceJob::Build("c".to_string()).inflight_key(),
+            "c".to_string()
+        );
+        assert_eq!(
+            MaintenanceJob::Compact("c".to_string()).inflight_key(),
+            "compact:c".to_string()
+        );
+        assert_eq!(
+            MaintenanceJob::Checkpoint("c".to_string()).collection(),
+            "c"
+        );
+    }
+
+    #[test]
+    fn execution_guard_is_per_collection() {
+        let executing = Mutex::new(HashSet::new());
+        assert!(try_begin_collection(&executing, "a"));
+        assert!(!try_begin_collection(&executing, "a"));
+        assert!(try_begin_collection(&executing, "b"));
+        let in_flight = Mutex::new(HashSet::from([
+            "compact:a".to_string(),
+            "checkpoint:a".to_string(),
+        ]));
+        assert!(checkpoint_queued(&in_flight, "a"));
+        assert!(!checkpoint_queued(&in_flight, "b"));
+        finish_job(
+            &in_flight,
+            &executing,
+            &MaintenanceJob::Checkpoint("a".to_string()),
+        );
+        assert!(!checkpoint_queued(&in_flight, "a"));
+        assert!(!executing.lock().contains("a"));
+        assert!(executing.lock().contains("b"));
     }
 }

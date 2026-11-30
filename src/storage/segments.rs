@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -287,9 +288,11 @@ pub(super) fn write_id_tracker(
             continue;
         };
         let id = PointId::from(id_text.as_str());
-        let live = inner.reverse.get(&id) == Some(slot);
+        // Frozen ids resolve from the cold views through the same combined
+        // lookup the read path uses, so a staged tracker never loses them.
+        let live = inner.lookup_slot(&id) == Some(slot);
         let deleted = tombstones.bit(slot as usize);
-        let version = inner.versions.get_value(&id).unwrap_or(0);
+        let version = inner.lookup_version(&id).unwrap_or(0);
         // A tracker may only name state at or below its own frontier: `lsn`
         // was captured before this segment's fsync, so a write that landed
         // while the fsync ran is newer than any byte this file can vouch for.
@@ -326,6 +329,34 @@ pub(super) fn write_id_tracker(
 
 /// File name of a segment's authoritative id directory.
 pub(crate) const ID_TRACKER_FILE: &str = "id_tracker.bin";
+
+/// Read one segment's tracker entries. Missing files report `None` (the
+/// segment never checkpointed); a present file with a bad envelope, a
+/// foreign generation or a version mismatch is `CorruptData`, exactly like
+/// the whole-generation reader. Used by the cold-view refresh, which only
+/// needs the frozen segments instead of rebuilding the whole directory.
+pub(crate) fn read_one_tracker(
+    dir: &Path,
+    generation: u64,
+    start: u32,
+) -> Result<Option<Vec<IdTrackerEntry>>> {
+    let path = segment_path(dir, start).join(ID_TRACKER_FILE);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let tracker = snapshot::read::<IdTracker>(&path)?.ok_or_else(|| {
+        VectorSearchError::CorruptData(format!(
+            "id tracker in segment {start} failed its checksum"
+        ))
+    })?;
+    if tracker.generation != generation {
+        return Err(VectorSearchError::CorruptData(format!(
+            "id tracker in segment {start} belongs to generation {}, expected {generation}",
+            tracker.generation
+        )));
+    }
+    Ok(Some(tracker.entries))
+}
 
 /// File name of a tracker waiting for its publish rename.
 pub(crate) const ID_TRACKER_STAGED_FILE: &str = "id_tracker.staged";
@@ -539,6 +570,223 @@ pub(crate) fn read_or_derive(
     Ok(SegmentSet::new(next_slot, segment_slots))
 }
 
+/// One frozen tracker's read-only view: its entries sorted by id for
+/// binary search, without a hash table.
+///
+/// Frozen segments never take point writes (an upsert allocates a new slot
+/// and tombstones the old one), so their directory can live in sorted
+/// order and answer lookups with a binary search instead of a resident
+/// hash entry per id. The appendable tail keeps the existing hash map;
+/// numeric and uuid ids stay in separate sorted tables so numeric reads
+/// never allocate, mirroring the hot [`IdMap`] split. Tombstone flags use
+/// atomics so overwrites and deletes can retire a frozen entry through a
+/// shared reference, exactly like the hot map's interior mutability.
+/// Live slot data of one frozen id. `free` flips exactly once (live to
+/// retired) through [`ColdIdTracker::mark_free`]; no path ever un-frees.
+#[derive(Debug)]
+pub(crate) struct ColdSlot {
+    pub offset: u32,
+    pub point_lsn: u64,
+    pub delete_lsn: u64,
+    pub free: AtomicBool,
+}
+
+impl Clone for ColdSlot {
+    fn clone(&self) -> Self {
+        Self {
+            offset: self.offset,
+            point_lsn: self.point_lsn,
+            delete_lsn: self.delete_lsn,
+            free: AtomicBool::new(self.free.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// Directory entry handed to compaction planning: id plus slot, water marks
+/// and liveness, with retired entries kept for their delete water marks.
+#[derive(Debug, Clone)]
+pub(crate) struct ColdDirEntry {
+    pub id: PointId,
+    pub offset: u32,
+    pub point_lsn: u64,
+    pub delete_lsn: u64,
+    pub free: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ColdIdTracker {
+    pub start: u32,
+    numeric: Vec<(u64, ColdSlot)>,
+    uuid: Vec<(String, ColdSlot)>,
+}
+
+impl ColdIdTracker {
+    /// Build the sorted view from one segment's tracker entries. Tombstoned
+    /// entries are kept with their water marks so replay and version checks
+    /// observe the same versions as the hash-backed path. Ids normalize
+    /// exactly like [`PointId::from`], so `"42"` and `42` land in the same
+    /// numeric table the hot [`IdMap`] would have used.
+    pub(crate) fn build(start: u32, entries: Vec<IdTrackerEntry>) -> Self {
+        let mut numeric = Vec::new();
+        let mut uuid = Vec::new();
+        for e in entries {
+            let slot = ColdSlot {
+                offset: e.offset,
+                point_lsn: e.point_lsn,
+                delete_lsn: e.delete_lsn,
+                free: AtomicBool::new(e.free),
+            };
+            match e.id.parse::<u64>() {
+                Ok(n) => numeric.push((n, slot)),
+                Err(_) => uuid.push((e.id, slot)),
+            }
+        }
+        numeric.sort_by_key(|(n, _)| *n);
+        uuid.sort_by(|(a, _), (b, _)| a.cmp(b));
+        Self {
+            start,
+            numeric,
+            uuid,
+        }
+    }
+
+    fn slot_of(entry: &ColdSlot, start: u32) -> Option<u32> {
+        if entry.free.load(Ordering::Relaxed) {
+            None
+        } else {
+            Some(start + entry.offset)
+        }
+    }
+
+    /// Live slot for `id`, or `None` when the id is unknown or retired.
+    /// Numeric lookups never allocate, mirroring the hot map.
+    pub(crate) fn find_id(&self, id: &PointId) -> Option<u32> {
+        match id {
+            PointId::Num(n) => self
+                .numeric
+                .binary_search_by_key(n, |&(k, _)| k)
+                .ok()
+                .and_then(|i| Self::slot_of(&self.numeric[i].1, self.start)),
+            PointId::Uuid(u) => self
+                .uuid
+                .binary_search_by(|(key, _)| key.as_str().cmp(u.as_str()))
+                .ok()
+                .and_then(|i| Self::slot_of(&self.uuid[i].1, self.start)),
+        }
+    }
+
+    /// Live slot for text ids (WAL records and snapshots carry them as
+    /// strings). Normalizes exactly like [`PointId::from`].
+    #[cfg(test)]
+    pub(crate) fn find(&self, id: &str) -> Option<u32> {
+        self.find_id(&PointId::from(id))
+    }
+
+    /// Highest water mark recorded for `id`, including retired entries.
+    pub(crate) fn version_id(&self, id: &PointId) -> Option<u64> {
+        let entry = match id {
+            PointId::Num(n) => self
+                .numeric
+                .binary_search_by_key(n, |&(k, _)| k)
+                .ok()
+                .map(|i| &self.numeric[i].1),
+            PointId::Uuid(u) => self
+                .uuid
+                .binary_search_by(|(key, _)| key.as_str().cmp(u.as_str()))
+                .ok()
+                .map(|i| &self.uuid[i].1),
+        }?;
+        Some(entry.point_lsn.max(entry.delete_lsn))
+    }
+
+    /// Retire a frozen entry (overwrite or delete of a frozen id). Returns
+    /// the retired slot when the entry was live; already-retired or unknown
+    /// ids report `None` so the caller never tombstones twice.
+    pub(crate) fn mark_free(&self, id: &PointId) -> Option<u32> {
+        let (offset, free) = match id {
+            PointId::Num(n) => self
+                .numeric
+                .binary_search_by_key(n, |&(k, _)| k)
+                .ok()
+                .map(|i| (self.numeric[i].1.offset, &self.numeric[i].1.free))?,
+            PointId::Uuid(u) => self
+                .uuid
+                .binary_search_by(|(key, _)| key.as_str().cmp(u.as_str()))
+                .ok()
+                .map(|i| (self.uuid[i].1.offset, &self.uuid[i].1.free))?,
+        };
+        free.compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .ok()
+            .map(|_| self.start + offset)
+    }
+
+    /// Every live entry as compaction directory input, with retired entries
+    /// kept for their delete water marks.
+    pub(crate) fn dir_entries(&self) -> Vec<ColdDirEntry> {
+        let mut out = Vec::with_capacity(self.numeric.len() + self.uuid.len());
+        for (n, slot) in &self.numeric {
+            out.push(ColdDirEntry {
+                id: PointId::Num(*n),
+                offset: slot.offset,
+                point_lsn: slot.point_lsn,
+                delete_lsn: slot.delete_lsn,
+                free: slot.free.load(Ordering::Relaxed),
+            });
+        }
+        for (id, slot) in &self.uuid {
+            out.push(ColdDirEntry {
+                id: PointId::Uuid(id.clone()),
+                offset: slot.offset,
+                point_lsn: slot.point_lsn,
+                delete_lsn: slot.delete_lsn,
+                free: slot.free.load(Ordering::Relaxed),
+            });
+        }
+        out
+    }
+
+    /// Global slots of the live entries, for open-time filter/index
+    /// registration without re-reading the payload files.
+    pub(crate) fn live_slots(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for slot in self.numeric.iter().map(|(_, s)| s).chain(self.uuid.iter().map(|(_, s)| s)) {
+            if !slot.free.load(Ordering::Relaxed) {
+                out.push(self.start + slot.offset);
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.numeric.len() + self.uuid.len()
+    }
+
+    /// Live entries across both tables.
+    pub(crate) fn live_len(&self) -> usize {
+        let live = |slot: &ColdSlot| !slot.free.load(Ordering::Relaxed);
+        self.numeric.iter().filter(|(_, s)| live(s)).count()
+            + self.uuid.iter().filter(|(_, s)| live(s)).count()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.numeric.is_empty() && self.uuid.is_empty()
+    }
+
+    /// Heap estimate of the view: one slot header plus the owned uuid bytes
+    /// (numeric ids are inline). Used to prove the sorted view is cheaper
+    /// than a hash entry per id.
+    #[cfg(test)]
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.numeric.len() * (size_of::<u64>() + size_of::<ColdSlot>())
+            + self
+                .uuid
+                .iter()
+                .map(|(id, _)| id.len() + size_of::<ColdSlot>())
+                .sum::<usize>()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,5 +855,71 @@ mod tests {
         // A different frontier or generation makes the accounting stale.
         assert!(read_entries(dir.path(), 3, 4, 8).is_empty());
         assert!(read_entries(dir.path(), 4, 4, 4).is_empty());
+    }
+
+    #[test]
+    fn cold_tracker_matches_hash_lookups() {
+        let entries = vec![
+            IdTrackerEntry {
+                id: "42".to_string(),
+                offset: 0,
+                point_lsn: 7,
+                delete_lsn: 0,
+                free: false,
+            },
+            IdTrackerEntry {
+                id: "deleted".to_string(),
+                offset: 1,
+                point_lsn: 5,
+                delete_lsn: 9,
+                free: true,
+            },
+            IdTrackerEntry {
+                id: "0193f3c2-0000-4000-8000-000000000000".to_string(),
+                offset: 3,
+                point_lsn: 11,
+                delete_lsn: 0,
+                free: false,
+            },
+        ];
+        let cold = ColdIdTracker::build(100, entries);
+        assert_eq!(cold.len(), 3);
+        assert!(!cold.is_empty());
+        let num = PointId::Num(42);
+        let gone = PointId::Uuid("deleted".to_string());
+        let uuid = PointId::Uuid("0193f3c2-0000-4000-8000-000000000000".to_string());
+        let missing = PointId::Uuid("missing".to_string());
+        assert_eq!(cold.find("42"), Some(100));
+        assert_eq!(cold.find_id(&num), Some(100));
+        assert_eq!(cold.find("deleted"), None);
+        assert_eq!(cold.find_id(&gone), None);
+        assert_eq!(
+            cold.find("0193f3c2-0000-4000-8000-000000000000"),
+            Some(103)
+        );
+        assert_eq!(cold.find_id(&uuid), Some(103));
+        assert_eq!(cold.find("missing"), None);
+        assert_eq!(cold.find_id(&missing), None);
+        assert_eq!(cold.version_id(&gone), Some(9));
+        assert_eq!(cold.version_id(&num), Some(7));
+        assert_eq!(cold.version_id(&missing), None);
+        // Numeric ids are inline; only uuid ids carry owned bytes.
+        let expect: usize = size_of::<u64>()
+            + size_of::<ColdSlot>()
+            + "deleted".len()
+            + size_of::<ColdSlot>()
+            + "0193f3c2-0000-4000-8000-000000000000".len()
+            + size_of::<ColdSlot>();
+        assert_eq!(cold.memory_bytes(), expect);
+        // Retiring is one-way and reports the retired slot once.
+        assert_eq!(cold.mark_free(&num), Some(100));
+        assert_eq!(cold.find_id(&num), None);
+        assert_eq!(cold.mark_free(&num), None);
+        assert_eq!(cold.mark_free(&missing), None);
+        // Delete water marks survive retirement for compaction planning.
+        let dir: Vec<ColdDirEntry> = cold.dir_entries();
+        assert_eq!(dir.len(), 3);
+        assert!(dir.iter().any(|e| e.id == gone && e.free));
+        assert_eq!(cold.live_slots(), vec![103]);
     }
 }

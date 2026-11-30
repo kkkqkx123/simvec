@@ -88,12 +88,12 @@ impl CollectionStore {
                 filter_mask: snap.filter_mask,
                 quant: quant_ctx,
             };
-            candidates.extend(segment.index.probe_candidates_iterative(
+            candidates.extend(segment.graph.probe_candidates_iterative(
                 query.primary_vector(),
                 ef,
                 query.effective_limit(),
-                segment.index.iterative_rounds(),
-                segment.index.scan_tuple_budget(),
+                segment.graph.iterative_rounds(),
+                segment.graph.scan_tuple_budget(),
                 &ctx,
             )?);
         }
@@ -134,7 +134,7 @@ impl CollectionStore {
                 filter_mask: snap.filter_mask,
                 quant: quant_ctx,
             };
-            candidates.extend(segment.index.probe_candidates(
+            candidates.extend(segment.graph.probe_candidates(
                 query.primary_vector(),
                 ef,
                 query.effective_limit(),
@@ -157,7 +157,7 @@ impl CollectionStore {
     ) -> Result<Vec<SearchResult>> {
         let mut ef = query
             .hnsw_ef()
-            .unwrap_or_else(|| snap.hnsw_segments[0].index.default_ef());
+            .unwrap_or_else(|| snap.hnsw_segments[0].graph.default_ef());
         let quant_params = query.quantization.clone().unwrap_or_default();
         let quant_enabled = self.has_quantization() && !quant_params.ignore && !quant_params.exact;
         let mut rescore = false;
@@ -201,7 +201,7 @@ impl CollectionStore {
         let wanted = query.effective_limit();
         if query.filter.is_none()
             || results.len() >= wanted
-            || ef >= snap.hnsw_segments[0].index.node_count()
+            || ef >= snap.hnsw_segments[0].graph.node_count()
         {
             self.metrics
                 .record_search(SearchPath::Hnsw, true, started.elapsed());
@@ -215,12 +215,12 @@ impl CollectionStore {
         let candidates = self.merge_pending(candidates, pending, query, snap);
         let candidates = self.rescore_exact(candidates, do_rescore, query, snap);
         let results = self.finish_candidates(candidates, query, snap)?;
-        if results.len() >= wanted || ef >= snap.hnsw_segments[0].index.node_count() {
+        if results.len() >= wanted || ef >= snap.hnsw_segments[0].graph.node_count() {
             self.metrics
                 .record_search(SearchPath::Hnsw, true, started.elapsed());
             return Ok(results);
         }
-        ef = (ef * 2).min(snap.hnsw_segments[0].index.node_count().max(1));
+        ef = (ef * 2).min(snap.hnsw_segments[0].graph.node_count().max(1));
         let candidates = self.probe_segmented_hnsw(query, ef, snap, quant)?;
         let candidates = self.merge_pending(candidates, pending, query, snap);
         let candidates = self.rescore_exact(candidates, do_rescore, query, snap);

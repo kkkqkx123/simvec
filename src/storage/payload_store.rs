@@ -178,6 +178,17 @@ pub struct PayloadStore {
     tracker: parking_lot::RwLock<Tracker>,
     bitmask: parking_lot::RwLock<MmapBitmask>,
     pages: parking_lot::RwLock<Pages>,
+    /// Retired `(page_id, block_offset, length)` spans waiting for the next
+    /// checkpoint. Drained after the tracker is saved, so a crash always
+    /// leaves the new pointers durable (or journaled) before the old blocks
+    /// become reusable — and a stale on-disk bitmask still marks them used,
+    /// which the open-time rebuild treats as harmless orphaned bytes.
+    ///
+    /// Copy-on-write: overwriting a slot allocates fresh blocks instead of
+    /// freeing the old ones in place, so published page bytes stay immutable
+    /// between checkpoints. That immutability is what lets a later
+    /// compaction stage reuse clean segments byte-for-byte.
+    pending_free: parking_lot::Mutex<Vec<(u32, u32, u32)>>,
 }
 
 impl PayloadStore {
@@ -202,6 +213,7 @@ impl PayloadStore {
             tracker: parking_lot::RwLock::new(tracker),
             bitmask: parking_lot::RwLock::new(bitmask),
             pages: parking_lot::RwLock::new(pages),
+            pending_free: parking_lot::Mutex::new(Vec::new()),
         })
     }
 
@@ -287,6 +299,7 @@ impl PayloadStore {
             tracker: parking_lot::RwLock::new(tracker),
             bitmask: parking_lot::RwLock::new(bitmask),
             pages: parking_lot::RwLock::new(pages),
+            pending_free: parking_lot::Mutex::new(Vec::new()),
         })
     }
 
@@ -367,15 +380,17 @@ impl PayloadStore {
         let mut tracker = self.tracker.write();
         let bitmask = self.bitmask.write();
 
-        // Free old blocks if the slot had data.
+        // Retire old blocks instead of freeing them in place: the new value
+        // lands in freshly allocated blocks below, so the published page
+        // bytes stay immutable until the next checkpoint drains this list
+        // (after the new pointers are saved). See `checkpoint`.
         if let Some(old_ptr) = tracker.get(slot) {
             if !old_ptr.is_empty() {
-                bitmask.free_blocks(
-                    old_ptr.page_id as usize,
-                    old_ptr.block_offset as usize,
+                self.pending_free.lock().push((
+                    old_ptr.page_id,
+                    old_ptr.block_offset,
                     old_ptr.length,
-                    &self.config,
-                );
+                ));
             }
         }
 
@@ -420,13 +435,31 @@ impl PayloadStore {
             let pages = self.pages.read();
             pages.sync()?
         };
+        // New pointers go durable before the blocks they replaced become
+        // reusable: a crash between the tracker save and the bitmask persist
+        // leaves a stale bitmask that still marks the old blocks used (open
+        // rebuilds around the live pointers) instead of aliasing live data.
+        let tracker = self.tracker.read();
+        tracker.save(&self.base_path, &self.config)?;
+        drop(tracker);
+        {
+            let retired: Vec<(u32, u32, u32)> = self.pending_free.lock().drain(..).collect();
+            if !retired.is_empty() {
+                let bitmask = self.bitmask.write();
+                for (page_id, block_offset, length) in retired {
+                    bitmask.free_blocks(
+                        page_id as usize,
+                        block_offset as usize,
+                        length,
+                        &self.config,
+                    );
+                }
+            }
+        }
         {
             let bitmask = self.bitmask.read();
             bitmask.persist()?;
         }
-        let tracker = self.tracker.read();
-        tracker.save(&self.base_path, &self.config)?;
-        drop(tracker);
         if pages_dirty > 0 {
             tracing::debug!(pages = pages_dirty, "payload store checkpoint");
         }
@@ -780,5 +813,72 @@ mod tests {
         let last = framed.len() - 1;
         framed[last] ^= 0x01;
         assert!(decode_payload_json(&framed).is_err());
+    }
+}
+
+#[cfg(test)]
+mod cow_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tiny() -> Payload {
+        [("k".to_string(), json!("v"))].into_iter().collect()
+    }
+
+    #[test]
+    fn test_cow_defers_reuse_until_checkpoint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Tiny pages: 4 blocks of 64 bytes, so block reuse is observable.
+        let config = StoreConfig {
+            block_size: 64,
+            page_size: 256,
+            ..StoreConfig::default()
+        };
+        let store = PayloadStore::create(dir.path(), config).expect("create");
+        let p = tiny();
+        store.put(0, Some(&p)).unwrap();
+        assert_eq!(store.bitmask.read().used_blocks(), 1);
+        // Three overwrites without a checkpoint: each allocates fresh blocks
+        // and none of the retired spans is reused in place.
+        store.put(0, Some(&p)).unwrap();
+        store.put(0, Some(&p)).unwrap();
+        store.put(0, Some(&p)).unwrap();
+        assert_eq!(store.pending_free.lock().len(), 3);
+        assert_eq!(store.bitmask.read().used_blocks(), 4);
+        // The checkpoint drains the retired spans back into the allocator.
+        store.checkpoint().unwrap();
+        assert!(store.pending_free.lock().is_empty());
+        assert_eq!(store.bitmask.read().used_blocks(), 1);
+        assert_eq!(
+            store.get(0).unwrap().unwrap().get("k"),
+            Some(&json!("v"))
+        );
+    }
+
+    #[test]
+    fn test_cow_crash_between_tracker_and_bitmask_heals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            PayloadStore::create(dir.path(), StoreConfig::default()).expect("create");
+        let p = tiny();
+        store.put(0, Some(&p)).unwrap();
+        store.put(0, Some(&p)).unwrap();
+        // Crash window: pages synced and tracker saved, but the retired
+        // blocks never drained and the bitmask never persisted.
+        store.pages.read().sync().unwrap();
+        store
+            .tracker
+            .read()
+            .save(&store.base_path, &store.config)
+            .unwrap();
+        drop(store);
+        let reopened = PayloadStore::open(dir.path()).expect("open");
+        // The live pointer validates; the retired span heals to free instead
+        // of aliasing live data.
+        assert_eq!(
+            reopened.get(0).unwrap().unwrap().get("k"),
+            Some(&json!("v"))
+        );
+        assert_eq!(reopened.bitmask.read().used_blocks(), 1);
     }
 }

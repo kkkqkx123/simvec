@@ -80,8 +80,6 @@ impl CollectionStore {
                 .with_slot_base(start),
             config,
         )?;
-        let mut built = built;
-        built.set_metrics(self.metrics_arc());
         persist::save_hnsw_at(
             &segment_hnsw::file_path(&files.dir(), start),
             &built.to_persisted(),
@@ -112,12 +110,23 @@ impl CollectionStore {
         } else {
             None
         };
-        Ok(Some(SegmentHnsw {
+        // Serve the freshly written file from its resident view: the heap
+        // graph above only existed to run the build. A file this call just
+        // wrote always opens; anything else degrades to no graph.
+        let Some(frozen) = crate::index::hnsw::FrozenHnsw::open(
+            &segment_hnsw::file_path(&files.dir(), start),
+            config,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(SegmentHnsw::resident(
             start,
             end,
-            index: Arc::new(built),
-            quant: quant.transpose()?.flatten(),
-        }))
+            frozen,
+            config.clone(),
+            quant.transpose()?.flatten(),
+        )))
     }
 
     /// Supply the IVF configuration after open. Collections persist their
@@ -302,14 +311,21 @@ impl CollectionStore {
         let step = segment_slots.max(1);
         for start in (0..boundary).step_by(step as usize) {
             let end = (start + step).min(boundary);
-            let Some(data) = persist::load_hnsw_at(&segment_hnsw::file_path(&files.dir(), start))?
+            // Open the file straight into its resident serving view: no
+            // heap unpack, no reverse edges. Damage still discards the file
+            // and degrades that segment to exact scan.
+            let Some(frozen) =
+                crate::index::hnsw::FrozenHnsw::open(&segment_hnsw::file_path(&files.dir(), start), &config)?
             else {
                 missing = true;
                 uncovered.extend(start..end);
                 continue;
             };
-            let covered = data.nodes.len() as u32;
-            if data.dim != dim || data.distance != distance || covered == 0 || covered > end - start
+            let covered = frozen.node_count() as u32;
+            if frozen.dim() != dim
+                || frozen.distance() != distance
+                || covered == 0
+                || covered > end - start
             {
                 missing = true;
                 uncovered.extend(start..end);
@@ -322,32 +338,24 @@ impl CollectionStore {
                 missing = true;
                 uncovered.extend(start + covered..end);
             }
-            match HnswIndex::from_persisted(data, &config) {
-                Ok(mut index) => {
-                    index.set_metrics(self.metrics_arc());
-                    let quant = {
-                        let guard = files.quant.read();
-                        match guard.as_ref() {
-                            Some(q) => super::quant::QuantStore::load_segment_file(
-                                &super::quant::segment_file_path(&files.dir(), start),
-                                segment_slots,
-                                q.bytes_per_vector(),
-                            )?,
-                            None => None,
-                        }
-                    };
-                    loaded.push(SegmentHnsw {
-                        start,
-                        end: start + covered,
-                        index: Arc::new(index),
-                        quant,
-                    });
+            let quant = {
+                let guard = files.quant.read();
+                match guard.as_ref() {
+                    Some(q) => super::quant::QuantStore::load_segment_file(
+                        &super::quant::segment_file_path(&files.dir(), start),
+                        segment_slots,
+                        q.bytes_per_vector(),
+                    )?,
+                    None => None,
                 }
-                Err(_) => {
-                    missing = true;
-                    uncovered.extend(start..end);
-                }
-            }
+            };
+            loaded.push(SegmentHnsw::resident(
+                start,
+                start + covered,
+                frozen,
+                config.clone(),
+                quant,
+            ));
         }
         files.hnsw_segments.store(Arc::new(loaded));
 
@@ -407,17 +415,10 @@ impl CollectionStore {
                 .unwrap_or(0);
             if slot < covered {
                 // Overwrites keep their graph position but must still be
-                // counted so staleness-based rebuilding can see them.
-                let vsnap = files.vectors.snapshot();
+                // counted so staleness-based rebuilding can see them. The
+                // serving graph stays resident; no mutation is needed.
                 if let Some(target) = segmented.iter().find(|s| slot >= s.start && slot < s.end) {
-                    target.index.insert_with_dtype(
-                        slot - target.start,
-                        vector,
-                        &vsnap,
-                        segment_slots,
-                        target.start,
-                        files.vectors.dtype_meta(),
-                    );
+                    target.graph.note_overwrite();
                 }
                 return;
             }
@@ -425,19 +426,22 @@ impl CollectionStore {
                 self.pending.lock().push(slot);
                 // Before the first segment fills, the single growing graph
                 // still takes incremental inserts. Pending remains authoritative
-                // for search, but the concurrent adjacency edits keep the
-                // version-based torn-read recovery path exercised.
+                // for search; a resident first segment materializes here so
+                // the insert runs on the heap graph.
                 if (slot as u64) < segment_slots as u64 {
                     let vsnap = files.vectors.snapshot();
+                    let dtype = files.vectors.dtype_meta();
+                    let metrics = self.metrics_arc();
                     let mut graphs = (**segmented).clone();
                     if let Some(target) = graphs.iter_mut().find(|s| s.start == 0) {
-                        target.index.insert_with_dtype(
+                        target.graph.insert_new(
                             slot - target.start,
                             vector,
                             &vsnap,
                             segment_slots,
                             target.start,
-                            files.vectors.dtype_meta(),
+                            dtype,
+                            &metrics,
                         );
                         target.end = slot + 1;
                         files.hnsw_segments.store(Arc::new(graphs));
@@ -744,7 +748,8 @@ impl CollectionStore {
             let local_segment = slot / step * step;
             if local_segment == 0 && slot < step {
                 // The first segment is still growing: incremental adjacency
-                // edits keep the graph live under concurrent reads.
+                // edits keep the graph live under concurrent reads. A
+                // resident first segment materializes here for the insert.
                 if let Some(target) = graphs.iter_mut().find(|s| s.start == 0) {
                     if let Some(vector) = Vectors::read_slot_cow(
                         &vsnap,
@@ -756,13 +761,15 @@ impl CollectionStore {
                     .ok()
                     .flatten()
                     {
-                        target.index.insert_with_dtype(
+                        let metrics = self.metrics_arc();
+                        target.graph.insert_new(
                             slot - target.start,
                             &vector,
                             &vsnap,
                             segment_slots,
                             target.start,
                             files.vectors.dtype_meta(),
+                            &metrics,
                         );
                     }
                     target.end = target.end.max(slot + 1);
@@ -990,17 +997,17 @@ impl CollectionStore {
         if !hnsw_segments.is_empty() {
             let nodes: u64 = hnsw_segments
                 .iter()
-                .map(|segment| segment.index.built_at_live_count())
+                .map(|segment| segment.graph.built_at_live_count())
                 .sum();
             let overwrites: u64 = hnsw_segments
                 .iter()
-                .map(|segment| segment.index.overwrites_since_build())
+                .map(|segment| segment.graph.overwrites_since_build())
                 .sum();
             let stale = hnsw_segments
                 .iter()
-                .map(|segment| segment.index.stale_ratio())
+                .map(|segment| segment.graph.stale_ratio())
                 .fold(0.0f64, f64::max);
-            let first = &hnsw_segments[0].index;
+            let first = &hnsw_segments[0].graph;
             return Some(IndexInfo {
                 index_kind: IndexKind::Hnsw,
                 lists: 0,

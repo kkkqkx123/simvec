@@ -14,8 +14,7 @@ use super::*;
 /// Whether this id already has a water mark at or above `lsn`.
 fn stale_for_id(inner: &StoreInner, id: &PointId, lsn: u64) -> bool {
     inner
-        .versions
-        .get_value(id)
+        .lookup_version(id)
         .is_some_and(|version| version >= lsn)
 }
 
@@ -146,7 +145,7 @@ impl CollectionStore {
                 continue;
             };
             let id = PointId::from(point.id.as_str());
-            if inner.reverse.contains_key(&id) || inner.reserved.contains_id(&id) {
+            if inner.contains_id(&id) || inner.reserved.contains_id(&id) {
                 continue;
             }
             inner.reserved.insert_value(&id, ());
@@ -224,12 +223,12 @@ impl CollectionStore {
                     let point = point.to_point()?;
                     // An overwrite moves the id to a new slot and tombstones
                     // the old one, so both segments have dirty bytes to flush.
-                    let previous = inner.reverse.get(&id);
+                    let previous = inner.lookup_slot(&id);
                     self.apply_upsert_locked(inner, &point, lsn)?;
                     if let Some(old) = previous {
                         applied_slots.push(old);
                     }
-                    if let Some(slot) = inner.reverse.get(&id) {
+                    if let Some(slot) = inner.lookup_slot(&id) {
                         applied_slots.push(slot);
                     }
                     touched.push(id);
@@ -239,7 +238,7 @@ impl CollectionStore {
                     if stale_for_id(inner, &id, lsn) {
                         continue;
                     }
-                    if let Some(slot) = inner.reverse.get(&id) {
+                    if let Some(slot) = inner.lookup_slot(&id) {
                         applied_slots.push(slot);
                     }
                     self.apply_delete_locked(inner, &id)?;
@@ -251,7 +250,7 @@ impl CollectionStore {
                         if stale_for_id(inner, &id, lsn) {
                             continue;
                         }
-                        if let Some(slot) = inner.reverse.get(&id) {
+                        if let Some(slot) = inner.lookup_slot(&id) {
                             applied_slots.push(slot);
                         }
                         self.apply_delete_locked(inner, &id)?;
@@ -352,7 +351,7 @@ impl CollectionStore {
         let id = point.id.clone();
         // The id keeps its water mark but not its slot. `reserved` only marks
         // presence for new ids, so a consumed reservation is cleared here.
-        let previous = inner.reverse.get(&id);
+        let previous = inner.lookup_slot(&id);
         inner.reserved.remove_value(&id);
         let slot = match previous {
             Some(old) if inner.replaying => old,
@@ -468,7 +467,7 @@ impl CollectionStore {
     /// no-op — exactly what replay must do with the same record.
     fn payload_slot_of_locked(&self, inner: &StoreInner, point_id: &str) -> Option<u32> {
         let id = PointId::from(point_id);
-        let slot = inner.reverse.get(&id)?;
+        let slot = inner.lookup_slot(&id)?;
         if self.data_arc().tombstones.load().bit(slot as usize) {
             return None;
         }
@@ -476,7 +475,7 @@ impl CollectionStore {
     }
 
     pub(super) fn apply_delete_locked(&self, inner: &mut StoreInner, id: &PointId) -> Result<()> {
-        if let Some(slot) = inner.reverse.remove(id) {
+        if let Some(slot) = inner.remove_id(id) {
             self.apply_delete_slot_locked(inner, slot)?;
         }
         Ok(())
@@ -492,31 +491,39 @@ impl CollectionStore {
         Ok(())
     }
 
-    /// Repair the one segment graph that contains a deleted slot. Replay does
-    /// not see a published graph at open, so this is a live-only optimization;
-    /// the persisted graph keeps the node and searches still filter it out.
+    /// Repair the one segment graph that contains a deleted slot. A resident
+    /// segment materializes here so the repair runs on the heap graph;
+    /// replay does not see a published graph at open, so this is a live-only
+    /// optimization and the persisted graph keeps the node while searches
+    /// still filter it out.
     fn heal_hnsw_after_delete(&self, inner: &StoreInner, slot: u32) {
         if inner.meta.segment_slots == 0 {
             return;
         }
         let data = self.data_arc();
         let graphs = data.hnsw_segments.load();
-        let Some(target) = graphs
+        let Some(position) = graphs
             .iter()
-            .find(|segment| slot >= segment.start && slot < segment.end)
+            .position(|segment| slot >= segment.start && slot < segment.end)
         else {
             return;
         };
         let tombstones = data.tombstones.load();
         let vectors = data.vectors.snapshot();
-        target.index.heal_deleted_with_dtype(
-            slot - target.start,
+        let dtype = data.vectors.dtype_meta();
+        let metrics = self.metrics_arc();
+        let mut swapped = (**graphs).clone();
+        let seg_start = swapped[position].start;
+        swapped[position].graph.heal_deleted_with_dtype(
+            slot - seg_start,
             &vectors,
             inner.meta.segment_slots,
-            target.start,
+            seg_start,
             |global| tombstones.bit(global as usize),
-            data.vectors.dtype_meta(),
+            dtype,
+            &metrics,
         );
+        data.hnsw_segments.store(Arc::new(swapped));
     }
 
     pub(super) fn update_tombstone_bit(&self, slot: usize, value: bool) {

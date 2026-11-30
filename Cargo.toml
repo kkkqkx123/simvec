@@ -101,3 +101,11 @@ harness = false
 [[bench]]
 name = "compaction_io_vs_garbage"
 harness = false
+
+[[bench]]
+name = "wal_replay_bench"
+harness = false
+
+[[bench]]
+name = "snapshot_window_bench"
+harness = false

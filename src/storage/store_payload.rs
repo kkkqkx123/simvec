@@ -124,7 +124,7 @@ impl CollectionStore {
         if let Some(current) = working.get(id) {
             return Ok(current.clone());
         }
-        let Some(slot) = inner.reverse.get(id) else {
+        let Some(slot) = inner.lookup_slot(id) else {
             return Ok(None);
         };
         if self.data_arc().tombstones.load().bit(slot as usize) {
@@ -247,8 +247,7 @@ impl CollectionStore {
         let slot = self
             .inner
             .read()
-            .reverse
-            .get(id)
+            .lookup_slot(id)
             .ok_or_else(|| VectorSearchError::InvalidPointId(id.to_string()))?;
         if data.tombstones.load().bit(slot as usize) {
             return Err(VectorSearchError::InvalidPointId(format!(

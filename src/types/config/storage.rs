@@ -16,6 +16,22 @@ pub enum PayloadCompression {
     Lz4,
 }
 
+/// Default idle-tick interval for the maintenance worker, in seconds.
+fn default_maintenance_tick_secs() -> u64 {
+    30
+}
+
+/// Default checkpoint-pool size. One worker keeps the default engine serial.
+fn default_checkpoint_workers() -> usize {
+    1
+}
+
+/// Default build/compact-pool size. Zero means bulk jobs share the
+/// checkpoint pool, which is what keeps the default engine to one thread.
+fn default_build_workers() -> usize {
+    0
+}
+
 /// Engine-level storage tuning for the local engine.
 ///
 /// One instance governs every collection under the engine root: these knobs
@@ -42,6 +58,18 @@ pub struct StorageConfig {
     /// Payload page value compression for newly written values.
     #[serde(default)]
     pub payload_compression: PayloadCompression,
+    /// Idle-tick interval driving drift/promotion sweeps, in seconds.
+    #[serde(default = "default_maintenance_tick_secs")]
+    pub maintenance_tick_secs: u64,
+    /// Checkpoint/drain worker count. Every worker in this pool takes only
+    /// checkpoint-priority jobs.
+    #[serde(default = "default_checkpoint_workers")]
+    pub maintenance_checkpoint_workers: usize,
+    /// Build/compact worker count. Zero (the default) means bulk jobs share
+    /// the checkpoint pool, so the default engine stays single-threaded;
+    /// a positive value spawns a dedicated bulk pool.
+    #[serde(default = "default_build_workers")]
+    pub maintenance_build_workers: usize,
 }
 
 impl Default for StorageConfig {
@@ -54,6 +82,9 @@ impl Default for StorageConfig {
             payload_block_size: 128,
             payload_page_size: 32 * 1024 * 1024,
             payload_compression: PayloadCompression::Lz4,
+            maintenance_tick_secs: default_maintenance_tick_secs(),
+            maintenance_checkpoint_workers: default_checkpoint_workers(),
+            maintenance_build_workers: default_build_workers(),
         }
     }
 }
@@ -96,6 +127,23 @@ impl StorageConfig {
                 "payload_page_size must be a positive multiple of payload_block_size".to_string(),
             ));
         }
+        if self.maintenance_tick_secs == 0 || self.maintenance_tick_secs > 3600 {
+            return Err(VectorSearchError::InvalidConfig(
+                "maintenance_tick_secs must be within [1, 3600]".to_string(),
+            ));
+        }
+        if self.maintenance_checkpoint_workers == 0
+            || self.maintenance_checkpoint_workers > 8
+        {
+            return Err(VectorSearchError::InvalidConfig(
+                "maintenance_checkpoint_workers must be within [1, 8]".to_string(),
+            ));
+        }
+        if self.maintenance_build_workers > 8 {
+            return Err(VectorSearchError::InvalidConfig(
+                "maintenance_build_workers must be within [0, 8]".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -106,5 +154,34 @@ impl StorageConfig {
             page_size: self.payload_page_size,
             compression: self.payload_compression,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maintenance_tuning_defaults_keep_serial_behavior() {
+        let config = StorageConfig::default();
+        assert_eq!(config.maintenance_tick_secs, 30);
+        assert_eq!(config.maintenance_checkpoint_workers, 1);
+        assert_eq!(config.maintenance_build_workers, 0);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn maintenance_tuning_rejects_zero_pools_and_zero_tick() {
+        let mut config = StorageConfig::default();
+        config.maintenance_tick_secs = 0;
+        assert!(config.validate().is_err());
+        let mut config = StorageConfig::default();
+        config.maintenance_checkpoint_workers = 0;
+        assert!(config.validate().is_err());
+        let mut config = StorageConfig::default();
+        config.maintenance_checkpoint_workers = 2;
+        config.maintenance_build_workers = 2;
+        config.maintenance_tick_secs = 5;
+        config.validate().unwrap();
     }
 }

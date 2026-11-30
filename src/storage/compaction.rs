@@ -92,14 +92,9 @@ fn build_plan(
         new_capacity,
         map,
         live_count,
-        points: inner
-            .versions
-            .iter()
-            .map(|(id, version)| match inner.reverse.get(&id) {
-                Some(slot) => (id.to_string(), slot, version, 0, false),
-                None => (id.to_string(), 0, 0, version, true),
-            })
-            .collect(),
+        // Hot entries plus cold views, with hot shadowing stale cold
+        // entries; retired frozen ids keep their delete water marks.
+        points: inner.directory_snapshot(),
     }
 }
 
@@ -271,8 +266,7 @@ fn stage_hnsw_segments(
             .with_slot_base(start),
             config,
         )?;
-        persist::save_hnsw_at(&segment_hnsw::file_path(dir, start), &index.to_persisted())?;
-        let quant = {
+        persist::save_hnsw_at(&segment_hnsw::file_path(dir, start), &index.to_persisted())?;        let quant = {
             let data = store.data_arc();
             let guard = data.quant.read();
             match guard.as_ref() {
@@ -304,12 +298,22 @@ fn stage_hnsw_segments(
         } else {
             None
         };
-        graphs.push(SegmentHnsw {
+        // Serve the staged file from its resident view, matching the live
+        // rebuild path; the heap graph above only existed to run the build.
+        let Some(frozen) = crate::index::hnsw::FrozenHnsw::open(
+            &segment_hnsw::file_path(dir, start),
+            config,
+        )?
+        else {
+            continue;
+        };
+        graphs.push(SegmentHnsw::resident(
             start,
             end,
-            index: Arc::new(index),
+            frozen,
+            config.clone(),
             quant,
-        });
+        ));
     }
     Ok(graphs)
 }
@@ -766,21 +770,38 @@ impl CollectionStore {
         *self.generation.write() = next_generation;
 
         // Rebuild the in-memory directory against the new slot numbering.
-        // Tombstones are already all-clear in the staged table.
+        // Tombstones are already all-clear in the staged table. Frozen
+        // segments serve from fresh cold views built from the staged
+        // trackers below; only the appendable tail stays in the hot map.
         inner.meta = meta;
         // Compaction rewrote the slot layout, so the reclaim scan restarts
         // from the tail base exactly as it does for a replayed store.
         inner.free_cursor = 0;
         inner.reverse.clear();
+        inner.cold.clear();
         {
+            let frozen_end = super::segments::immutable_end(
+                plan.live_count,
+                plan.segment_slots,
+            );
             let files = self.data_arc();
             let keys_view = files.keys.snapshot();
             for slot in 0..plan.live_count as usize {
                 let key = Keys::read_key(&keys_view, slot)?.ok_or_else(|| {
                     VectorSearchError::CorruptData(format!("live slot {slot} has no key"))
                 })?;
+                if (slot as u64) < frozen_end as u64 {
+                    continue;
+                }
                 inner.reverse.insert(&PointId::from(key), slot as u32);
             }
+        }
+        // Fresh cold views from the staged trackers the plan just wrote;
+        // the tail above stays hot. Retired ids keep their delete water
+        // marks through the file entries.
+        {
+            let new_generation = self.generation.read().clone();
+            inner.refresh_cold_views(&new_generation.path(), new_generation.id())?;
         }
         {
             // Pre-read all live payloads once for the filter bitmap and

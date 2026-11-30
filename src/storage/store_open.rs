@@ -215,6 +215,7 @@ impl CollectionStore {
                 meta,
                 reverse: IdMap::with_capacity(slot_capacity as usize),
                 reserved: IdMap::default(),
+                cold: Vec::new(),
                 versions: IdMap::default(),
                 next_lsn: 1,
                 ivf_config: match &config.index {
@@ -372,6 +373,7 @@ impl CollectionStore {
 
         let wal = Wal::open_or_create(&dir.join("wal"), storage.wal_segment_bytes)?;
         wal.bind_generation(generation.id());
+        let generation_id = generation.id();
 
         let store = Arc::new_cyclic(|weak| Self {
             dir: dir.to_path_buf(),
@@ -389,6 +391,7 @@ impl CollectionStore {
                 meta,
                 reverse,
                 reserved: IdMap::default(),
+                cold: Vec::new(),
                 versions,
                 next_lsn: 1,
                 last_drift_ratio: None,
@@ -418,6 +421,26 @@ impl CollectionStore {
             build_points_total: AtomicU64::new(0),
             metrics: Arc::new(Metrics::default()),
         });
+        // Build frozen id views before WAL replay: replay resolves known
+        // ids through the same combined lookup as live traffic, and the
+        // filter/index registration must cover frozen live slots too.
+        {
+            let mut inner = store.inner.write();
+            inner.refresh_cold_views(&data_dir, generation_id)?;
+            let live = inner.cold_live_slots();
+            let files = store.data_arc();
+            let ps_guard = files.payload_store.load();
+            let payload_store = ps_guard
+                .as_ref()
+                .as_ref()
+                .expect("payload store is present");
+            for slot in live {
+                if let Ok(Some(p)) = payload_store.get(slot) {
+                    inner.filter_bitmap.register_slot(slot, Some(&p));
+                    inner.payload_indexes.register_slot(slot, Some(&p));
+                }
+            }
+        }
         store.replay_wal()?;
         store.load_index()?;
         Ok(store)
@@ -495,7 +518,7 @@ impl CollectionStore {
                 }
             }
         }
-        let live = inner.reverse.len() as u64;
+        let live = inner.live_id_count();
         let tomb = self.data_arc().tombstones.load().count_ones();
         let changed =
             water_changed || inner.meta.live_count != live || inner.meta.tombstone_count != tomb;
@@ -543,7 +566,7 @@ pub(super) fn validate_admission_locked(inner: &StoreInner, ops: &[WalRecord]) -
             continue;
         };
         let id = PointId::from(point.id.as_str());
-        if inner.reverse.contains_key(&id) || inner.reserved.contains_id(&id) {
+        if inner.contains_id(&id) || inner.reserved.contains_id(&id) {
             continue;
         }
         if !new_ids.insert(point.id.as_str()) {

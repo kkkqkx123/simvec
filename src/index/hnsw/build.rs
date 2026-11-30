@@ -198,7 +198,7 @@ impl HnswIndex {
         slot_base: u32,
     ) {
         if self.node(slot).is_some() {
-            self.overwrites_since_build.fetch_add(1, Ordering::Relaxed);
+            self.note_overwrite();
             return;
         }
 
