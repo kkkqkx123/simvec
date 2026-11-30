@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use super::NamedStore;
 use crate::engine::LocalVectorEngine;
 use crate::types::{
-    CollectionConfig, DistanceMetric, IndexConfig, PointId, SearchQuery, VectorData, VectorPoint,
-    VectorSpaceConfig,
+    CollectionConfig, DistanceMetric, IndexConfig, PointId, QuantizationConfig,
+    QuantizationSearchParams, SearchQuery, VectorData, VectorPoint, VectorSpaceConfig,
 };
 
 fn data_dir(root: &std::path::Path) -> std::path::PathBuf {
@@ -2293,4 +2293,122 @@ fn named_sparse_mmap_tier_search_and_reopen() {
     let reopened = NamedStore::open(&dir, &storage).unwrap();
     assert_eq!(reopened.search(&q(1)).unwrap().len(), 1);
     assert_eq!(reopened.search(&q(2)).unwrap().len(), 1);
+}
+
+#[test]
+fn named_dense_ann_honors_per_query_quantization_override() {
+    // A quantization override is honored only for a dense space whose ANN is
+    // trained and whose codes are ready; everywhere else it keeps failing.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("named_quant_override");
+    let storage = crate::types::StorageConfig::default();
+    let spaces = BTreeMap::from([
+        (
+            "text".to_string(),
+            VectorSpaceConfig::dense(4, DistanceMetric::Cosine)
+                .with_index(IndexConfig::Hnsw(crate::types::HnswConfig::default()))
+                .with_quantization(QuantizationConfig::scalar(0.99)),
+        ),
+        (
+            "keywords".to_string(),
+            VectorSpaceConfig::sparse(DistanceMetric::Dot),
+        ),
+    ]);
+    let store = NamedStore::create(
+        &dir,
+        "named_quant_override",
+        &spaces,
+        None,
+        &IndexConfig::Flat,
+        &storage,
+    )
+    .unwrap();
+    let points: Vec<VectorPoint> = (0..64u32)
+        .map(|i| {
+            VectorPoint::with_named(
+                format!("p{i}"),
+                "text",
+                VectorData::dense(vec![i as f32, (i % 7) as f32, 1.0, 0.0]),
+            )
+            .with_named_vector("keywords", VectorData::sparse(vec![1], vec![1.0]))
+        })
+        .collect();
+    store.upsert_batch(&points).unwrap();
+    store.checkpoint().unwrap();
+    {
+        let ann = store.ann.load();
+        let index = ann.get("text").expect("dense space has an ANN index");
+        assert!(index.is_trained(), "checkpoint must publish a trained graph");
+        assert_eq!(index.quantization_state(), "ready");
+    }
+
+    // Full-coverage probe widths make the candidate set deterministic, so the
+    // quantized, exact and widened traversals must agree bit-for-bit.
+    let mut base = named_query(
+        "text",
+        VectorData::dense(vec![3.0, 3.0 % 7.0, 1.0, 0.0]),
+    );
+    base.search_mode = Some(crate::types::SearchMode::KNN {
+        k: 10,
+        ef_search: Some(256),
+    });
+    let plain = store.search(&base).unwrap();
+    assert!(!plain.is_empty());
+
+    let quantized = |params: QuantizationSearchParams| {
+        let mut query = base.clone();
+        query.quantization = Some(params);
+        query
+    };
+    let ids = |hits: &[crate::types::SearchResult]| {
+        hits.iter().map(|r| r.id.clone()).collect::<Vec<_>>()
+    };
+    let bits = |hits: &[crate::types::SearchResult]| {
+        hits.iter().map(|r| r.score.to_bits()).collect::<Vec<_>>()
+    };
+
+    // ignore: exact traversal, same ids and same scores.
+    let via_ignore = store
+        .search(&quantized(QuantizationSearchParams {
+            ignore: true,
+            exact: false,
+            rescore: None,
+            oversampling: None,
+        }))
+        .unwrap();
+    assert_eq!(ids(&plain), ids(&via_ignore));
+    assert_eq!(bits(&plain), bits(&via_ignore));
+
+    // oversampling: wider probe, rescoring keeps the set identical.
+    let via_oversample = store
+        .search(&quantized(QuantizationSearchParams {
+            ignore: false,
+            exact: false,
+            rescore: None,
+            oversampling: Some(3.0),
+        }))
+        .unwrap();
+    assert_eq!(ids(&plain), ids(&via_oversample));
+
+    // rescore:false can never be honored here: always rescoring is structural.
+    assert!(
+        store
+            .search(&quantized(QuantizationSearchParams {
+                ignore: false,
+                exact: false,
+                rescore: Some(false),
+                oversampling: None,
+            }))
+            .is_err()
+    );
+
+    // Exact-scan targets keep rejecting the override.
+    let mut sparse = named_query("keywords", VectorData::sparse(vec![1], vec![1.0]));
+    sparse.quantization = Some(QuantizationSearchParams {
+        ignore: true,
+        exact: false,
+        rescore: None,
+        oversampling: None,
+    });
+    assert!(store.search(&sparse).is_err());
 }

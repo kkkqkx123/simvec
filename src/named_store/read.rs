@@ -62,11 +62,14 @@ impl NamedStore {
     }
 
     /// Whether the dead-slot ratio warrants a background compaction.
-    /// Uses the tombstoned-slot ratio (the only garbage signal available
-    /// without a new arena `garbage_bytes()` API) and a minimum absolute
-    /// garbage count to avoid thrashing small collections. Only serving
-    /// collections are ever asked; scratch/quarantine handles are skipped by
-    /// the maintenance sweep.
+    /// Uses the tombstoned-slot ratio plus a minimum absolute garbage count
+    /// to avoid thrashing small collections. Byte-level garbage (vector
+    /// bytes, arena slack, posting tombstones) is observable through the
+    /// maintenance status but deliberately excluded from the trigger: with a
+    /// whole-generation rewrite as the only compaction, waking it for a few
+    /// kilobytes of arena slack would rewrite megabytes of live bytes.
+    /// Only serving collections are ever asked; scratch/quarantine handles
+    /// are skipped by the maintenance sweep.
     pub fn needs_compaction(&self) -> bool {
         const COMPACTION_THRESHOLD: f64 = 0.2;
         const MIN_GARBAGE: u64 = 1000;
@@ -195,7 +198,6 @@ impl NamedStore {
         }
         let started = std::time::Instant::now();
         let (target, data) = query.single_target()?;
-        reject_exact_query_controls(query)?;
         let space = self.spaces.get(target).ok_or_else(|| {
             VectorSearchError::InvalidConfig(format!("unknown named-vector space {target}"))
         })?;
@@ -205,6 +207,35 @@ impl NamedStore {
                 space.kind.as_name(),
                 data.kind().as_name()
             )));
+        }
+        // Per-query controls: `nprobe` stays rejected on named collections
+        // (no IVF tier exists here). A quantization override is honored only
+        // for a dense space whose ANN is trained and whose codes are ready —
+        // `ignore`/`exact` switch that probe to exact traversal and
+        // `oversampling` widens it; everywhere else the override is rejected
+        // below, so an unhonorable request never drops silently.
+        // `rescore: false` is always rejected: named paths rescore every
+        // survivor from the authoritative column by construction.
+        let mut quant_exact = false;
+        let mut quant_oversample = 1usize;
+        if query.nprobe.is_some() || query.quantization.is_some() {
+            let params = query.quantization.clone().unwrap_or_default();
+            let ann_ready = matches!(space.kind, crate::types::VectorKind::Dense)
+                && self
+                    .ann
+                    .load()
+                    .get(target)
+                    .filter(|index| index.is_trained())
+                    .is_some_and(|index| index.quantization_state() == "ready");
+            if query.nprobe.is_some() || params.rescore == Some(false) || !ann_ready {
+                reject_exact_query_controls(query)?;
+            } else {
+                quant_exact = params.ignore || params.exact;
+                quant_oversample = params
+                    .oversampling
+                    .map(|o| (o.max(1.0).ceil() as usize).max(1))
+                    .unwrap_or(1);
+            }
         }
         let max_vectors = space
             .multi_config
@@ -338,11 +369,19 @@ impl NamedStore {
                         .hnsw_ef()
                         .unwrap_or_else(|| (limit.saturating_mul(8)).clamp(32, 512));
                     let mut k = limit.saturating_mul(4).max(ef);
+                    // A honored oversampling widens the probe the same way
+                    // dense collections do; rescoring stays exact because
+                    // probe scores are discarded below.
+                    ef = ef.saturating_mul(quant_oversample);
                     let mut hits: Vec<(f32, u32)> = Vec::new();
                     let mut rounds = 0usize;
                     let mut kept = 0usize;
                     loop {
-                        hits = match index.probe(values, ef, k, access) {
+                        hits = match if quant_exact {
+                            index.probe_exact(values, ef, k, access)
+                        } else {
+                            index.probe(values, ef, k, access)
+                        } {
                             Ok(h) => h,
                             Err(_) => break,
                         };

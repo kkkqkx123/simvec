@@ -165,7 +165,10 @@ pub enum VectorSpaceConfig {
         #[serde(default)]
         index_type: SparseIndexType,
         /// Affine params used when `datatype` is `Uint8`. Defaults to identity
-        /// so a byte is its own value when no scale is declared.
+        /// so a byte is its own value when no scale is declared. Params stay
+        /// per space by design: per-posting params would cost only a few bytes
+        /// per term but are not worth a format migration while ranking shows
+        /// no systematic quantization offset.
         #[serde(default)]
         dtype_params: SparseDtypeParams,
     },

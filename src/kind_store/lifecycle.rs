@@ -506,6 +506,9 @@ impl KindStore {
     /// Reclaim tombstoned slots by building and publishing a complete new
     /// generation. Nothing in the serving generation is overwritten, so a
     /// failure leaves both the files and the WAL exactly as they were.
+    /// The rewrite covers the whole generation: while payloads are updated
+    /// in place per slot, no segment-level reuse may spare untouched
+    /// segments.
     pub fn compact(&self) -> Result<u64> {
         self.ensure_not_poisoned()?;
         let _gate = self.gate.lock();

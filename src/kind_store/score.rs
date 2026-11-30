@@ -174,7 +174,8 @@ impl Ord for ScoreKey {
 ///   the largest stored weight the *worst* contribution), so pruning is
 ///   disabled, matching Qdrant.
 /// - **Cosine**: the score divides by the stored norm, so a single weight
-///   bound no longer bounds the score. Disabled.
+///   bound no longer bounds the score. Disabled; enabling it first needs a
+///   scale conversion plus a point-by-point proof against the exact path.
 ///
 /// Slots are finalized in ascending order: a slot is scored once every cursor
 /// that contains it has contributed, which is exactly when the merge leaves it
@@ -418,9 +419,10 @@ fn max_sim(
 ///
 /// For Cosine, `distance_cosine` recomputes `|q|` for every (query, stored)
 /// sub-vector pair. When the same query is scored against many points, that
-/// term is invariant and can be computed once per query. `q_norms[i]`则是第
-/// `i` 个 query 子向量范数的缓存；`None` 走原始 `distance()` 路径（其余 metric
-/// 的 query 侧没有可提取的不变量，保持原样以确保与 `naive` 完全一致）。
+/// term is invariant and can be computed once per query. `q_norms[i]` caches
+/// the norm of the `i`-th query sub-vector; `None` keeps the original
+/// `distance()` path (other metrics expose no query-side invariant worth
+/// caching, so they stay untouched to match `naive` exactly).
 fn max_sim_with_norms(
     query: &crate::types::MultiVector,
     q_norms: Option<&[f32]>,

@@ -546,12 +546,39 @@ impl SpaceAnn {
     /// Approximate kNN probe over an authoritative vector source. Returns
     /// `(output_score, global_slot)` pairs. An untrained index returns no
     /// candidates, which callers treat as a signal to fall back to exact scan.
+    /// Quantized traversal applies when codes are ready; use `probe_exact`
+    /// for a per-query ignore that must bypass the codes.
     pub(crate) fn probe(
         &self,
         query: &[f32],
         ef: usize,
         k: usize,
         access: &dyn VectorAccess,
+    ) -> Result<Vec<(f32, u32)>> {
+        self.probe_impl(query, ef, k, access, true)
+    }
+
+    /// Same as `probe` with quantized traversal disabled: the graph walk
+    /// decodes the authoritative column. Scores stay approximate either way —
+    /// callers rescore every survivor exactly — so this only changes which
+    /// slots are visited, never a returned score.
+    pub(crate) fn probe_exact(
+        &self,
+        query: &[f32],
+        ef: usize,
+        k: usize,
+        access: &dyn VectorAccess,
+    ) -> Result<Vec<(f32, u32)>> {
+        self.probe_impl(query, ef, k, access, false)
+    }
+
+    fn probe_impl(
+        &self,
+        query: &[f32],
+        ef: usize,
+        k: usize,
+        access: &dyn VectorAccess,
+        use_quant: bool,
     ) -> Result<Vec<(f32, u32)>> {
         let guard = self.index.load_full();
         let Some(index) = guard.as_ref() else {
@@ -561,24 +588,26 @@ impl SpaceAnn {
         // codes instead of decoding the authoritative column. Candidate scores
         // are discarded by the caller, which rescoring makes exact, so this
         // only affects which slots are visited.
-        if let Some(quant) = self.quant.as_ref() {
-            if let Some(result) = quant.with_query(query, |qctx| {
-                let ctx = HnswSearchContext {
-                    tombstones: None,
-                    vectors: access,
-                    segment_slots: u32::MAX,
-                    slot_base: 0,
-                    filter_mask: None,
-                    quant: Some(HnswQuantCtx {
-                        bytes_per_vector: qctx.bytes_per_vector,
-                        slot_base: qctx.slot_base,
-                        snapshot: qctx.snapshot,
-                        query: qctx.query,
-                    }),
-                };
-                index.probe_candidates(query, ef, k, &ctx)
-            })? {
-                return result;
+        if use_quant {
+            if let Some(quant) = self.quant.as_ref() {
+                if let Some(result) = quant.with_query(query, |qctx| {
+                    let ctx = HnswSearchContext {
+                        tombstones: None,
+                        vectors: access,
+                        segment_slots: u32::MAX,
+                        slot_base: 0,
+                        filter_mask: None,
+                        quant: Some(HnswQuantCtx {
+                            bytes_per_vector: qctx.bytes_per_vector,
+                            slot_base: qctx.slot_base,
+                            snapshot: qctx.snapshot,
+                            query: qctx.query,
+                        }),
+                    };
+                    index.probe_candidates(query, ef, k, &ctx)
+                })? {
+                    return result;
+                }
             }
         }
         let ctx = HnswSearchContext {

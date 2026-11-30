@@ -750,6 +750,11 @@ impl NamedStore {
     /// Writers are excluded for the whole call by `gate`, so `inner.points`
     /// cannot change while the `inner` lock is released — which is what makes
     /// it safe to serve reads from the old generation during staging.
+    ///
+    /// The rewrite covers the whole generation: while payloads are updated
+    /// in place per slot, no segment-level reuse may spare untouched
+    /// segments, so every compaction repacks all live slots and rebuilds all
+    /// derived indexes.
     pub fn compact(&self) -> Result<u64> {
         self.ensure_not_poisoned()?;
         let _gate = self.gate.lock();

@@ -193,8 +193,11 @@ impl CollectionConfig {
         }
         // Index and quantization tiers are legal only for dense spaces:
         // sparse uses posting + exact and multi uses MaxSim, neither of which
-        // has an ANN graph or a quantization codebook. Validate per space so a
-        // named collection may mix an ANN dense space with an exact sparse one.
+        // has an ANN graph today. Multi quantization stays rejected in layers:
+        // scalar needs no codebook but waits on the multi-quant gate, while
+        // product needs a codebook training schedule first. Validate per space
+        // so a named collection may mix an ANN dense space with an exact
+        // sparse one.
         for (name, space) in &self.vectors {
             // Per-space settings override the collection tier. This lets a
             // mixed collection keep a sparse space on Flat while a dense

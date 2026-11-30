@@ -15,10 +15,9 @@
 | [05-background-compaction.md](05-background-compaction.md) | 后台压实 | P-5 | 任务类型、触发指标、读不中断、ACK 水位、段级 vs 整代 |
 | [06-observability-and-consistency.md](06-observability-and-consistency.md) | 可观测性与文档一致性 | O-1、D-2、D-3、R-1（文档面） | 状态结构、C ABI 兼容、文档事实源 |
 
-配套（上一轮产出，作为历史基线而非事实源）：
-- `../named-multi-sparse-status-audit.md`（落地核查）
-- `../named-multi-sparse-next-plan.md`（遗留问题清单与阶段划分）
-- `../named-multi-sparse-remediation.md`（阶段 0–6 原始方案）
+配套（历史基线而非事实源，已归档删除，当前可执行输入见上层目录）：
+- `../named-multi-sparse-remaining-plan.md`（当前剩余任务与修改方案）
+- `../analysis/named-multi-sparse-comparison.md` 与 `../analysis/named-multi-sparse-issue-list.md`（基线证据，不回填）
 
 ## 2. 全局设计原则（不可协商）
 
