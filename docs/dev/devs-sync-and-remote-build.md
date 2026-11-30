@@ -34,7 +34,8 @@ gitlink）、`vec-bench/data/`（数据集包另传）、`vec-bench/results/`、
 
 ## 同步步骤
 
-本地打包（`sha` 取本地 HEAD 短哈希）：
+本地打包（`sha` 取本地 HEAD 短哈希）。devs 已装 `zstd` 1.3.3（2026-11-30，`tar -I zstd` 可用，
+`tar --zstd` 仍不可用——那是高版本 tar 才有的选项）；两种包都可同步，`.tar.zst` 略小：
 
 ```bash
 cd /home/kkkqkx/code
@@ -44,6 +45,7 @@ tar --zstd -cf ~/sync-pkgs/simvec-src-<sha>.tar.zst \
   --exclude='simvec/ref' --exclude='*/node_modules' \
   --exclude='*/__pycache__' --exclude='*/.mypy_cache' \
   --exclude='*.bak' simvec
+# 或（无 zstd 本地环境时）：tar -czf ~/sync-pkgs/simvec-src-<sha>.tar.gz ...（同排除项）
 ```
 
 记录构建信息（HEAD 哈希、日期、本地工具链、未提交变更），随包传输：
@@ -53,14 +55,20 @@ tar --zstd -cf ~/sync-pkgs/simvec-src-<sha>.tar.zst \
   git -C ~/code/simvec status --short; } > ~/sync-pkgs/simvec-src-<sha>.BUILD_INFO.txt
 scp ~/sync-pkgs/simvec-src-<sha>.tar.zst ~/sync-pkgs/simvec-src-<sha>.BUILD_INFO.txt \
   devs:/data/kkkqkx/simvec/
+# （gzip 包同理：scp ...tar.gz；远端解压把 -I zstd 换成 -z）
 ```
 
-远端覆盖解压并抽查（文件数对得上即视为完整）：
+远端覆盖解压并抽查（文件数对得上即视为完整）。直接覆盖 `repo/` 会删掉远端暖
+`target/`（全量重建约数十分钟），日常同步优先覆盖解压到空目录再原子改名，
+保留 `target/` 时改用 rsync 覆盖（见下）；只有基准性结论前才用空目录全新解压复核：
 
 ```bash
-ssh devs "cd /data/kkkqkx/simvec && tar --zstd -xf simvec-src-<sha>.tar.zst -C repo --strip-components=1 \
-  && cp simvec-src-<sha>.BUILD_INFO.txt repo/BUILD_INFO.txt \
-  && tar --zstd -tf simvec-src-<sha>.tar.zst | wc -l && du -sh repo"
+ssh devs "cd /data/kkkqkx/simvec && rm -rf repo.new && mkdir repo.new \
+  && tar -I zstd -xf simvec-src-<sha>.tar.zst -C repo.new --strip-components=1 \
+  && cp simvec-src-<sha>.BUILD_INFO.txt repo.new/BUILD_INFO.txt \
+  && tar -I zstd -tf simvec-src-<sha>.tar.zst | wc -l && du -sh repo.new"
+# 确认无误后：rm -rf repo && mv repo.new repo
+#（保留暖 target/ 时：mv repo/target repo.new/target 先搬过去再改名）
 ```
 
 小规模变更直接传文件，路径与仓库根一一对应：

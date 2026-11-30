@@ -76,7 +76,14 @@ const PENDING_POSTING_BYTES: usize = 8;
 /// Test-only counter of posting-record body decodes. Used by the K-1 cold-open
 /// test to assert that mapping an `Mmap` dictionary does not read bucket bodies.
 #[cfg(test)]
-static BODY_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    /// Test-only counter of posting-record body decodes on this thread. Used
+    /// by the K-1 cold-open test to assert that mapping an `Mmap` dictionary
+    /// does not read bucket bodies. Thread-local (not a process-wide atomic)
+    /// so concurrently running tests cannot pollute each other's counts: every
+    /// open/decode in that test is synchronous on the test thread.
+    static BODY_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// Affine parameters for `Uint8` posting weights: `value = (q - zero_point) * scale`.
 ///
@@ -1728,7 +1735,7 @@ fn encode_record(
 /// verified first; a mismatch rejects the whole record.
 fn decode_record(bytes: &[u8], params: &WeightParams, f: &mut impl FnMut(u32, f32)) -> Result<()> {
     #[cfg(test)]
-    BODY_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    BODY_READS.with(|cell| cell.set(cell.get() + 1));
     if bytes.len() < RECORD_HEADER + 4 {
         return Err(VectorSearchError::CorruptData("short posting record".into()));
     }
@@ -2213,16 +2220,18 @@ mod tests {
             }
             map.flush_checkpoint(9, |_| true).unwrap();
         }
-        BODY_READS.store(0, std::sync::atomic::Ordering::SeqCst);
+        BODY_READS.with(|cell| cell.set(0));
         // Cold open must map the dictionary but not decode any bucket body.
         let reopened = mmap(dir.path(), Some(9));
         assert!(reopened.mapped_bytes() > 0);
         assert_eq!(reopened.term_count(), 100);
-        assert_eq!(
-            BODY_READS.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "cold open must not read posting bodies"
-        );
+        BODY_READS.with(|cell| {
+            assert_eq!(
+                cell.get(),
+                0,
+                "cold open must not read posting bodies"
+            );
+        });
     }
 
     #[test]

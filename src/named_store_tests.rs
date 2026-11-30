@@ -1901,17 +1901,23 @@ fn concurrent_reads_and_writes_during_compaction_stay_consistent() {
         })
     };
 
-    // The writer only produces garbage once it has overwritten something, so
-    // retry until three real compactions ran instead of assuming the first one
-    // has work to do.
+    // The writer only produces garbage once it has overwritten something. A bare
+    // iteration budget finishes in microseconds on a fast machine -- before the
+    // writer thread is even scheduled -- so bound the wait by wall time and
+    // sleep (not yield) between attempts: sleeping also hands the compaction
+    // `gate` to the writer instead of starving it in a tight re-lock loop.
+    // Breaking early on writer errors keeps the diagnostic below truthful: a
+    // genuinely broken writer fails on `errors`, not on a timeout.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut compactions = 0;
-    let mut attempts = 0;
-    while compactions < 3 && attempts < 500 {
-        attempts += 1;
+    while compactions < 3 && std::time::Instant::now() < deadline {
+        if errors.load(Ordering::Relaxed) > 0 {
+            break;
+        }
         if store.compact().unwrap() > 0 {
             compactions += 1;
         } else {
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
     assert_eq!(

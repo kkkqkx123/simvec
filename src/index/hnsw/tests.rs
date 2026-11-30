@@ -681,9 +681,13 @@ pub(super) fn test_concurrent_insert_and_probe_exercises_version_reload() {
     // at least one concurrent mutation and reload the neighborhood.
     let base = blobs(30);
     let mut vectors: Vec<Vec<f32>> = base.iter().map(|(v, _)| v.clone()).collect();
-    // Extra slots inserted by the writer thread, clustered on blob 1 so
-    // reverse-links keep mutating the same hub neighborhoods.
-    let extra: Vec<Vec<f32>> = (0..300)
+    // Extra slots inserted by the writer threads, clustered on blob 1 so
+    // reverse-links keep mutating the same hub neighborhoods. Sized for
+    // `ROUNDS` contention rounds below; only the inserted prefix counts in
+    // the final node assertion.
+    const ROUNDS: usize = 8;
+    const PER_ROUND: usize = 100;
+    let extra: Vec<Vec<f32>> = (0..ROUNDS * PER_ROUND)
         .map(|i| {
             let mut v = vec![50.0f32; DIM];
             v[i % DIM] += (i % 11) as f32 * 0.1;
@@ -705,42 +709,69 @@ pub(super) fn test_concurrent_insert_and_probe_exercises_version_reload() {
 
     let first_extra = base.len() as u32;
     let total_slots = vectors.len();
-    let writer_mmaps = mmaps.clone();
-    let writer_index = Arc::clone(&index);
-    let writer = std::thread::spawn(move || {
-        for i in 0..extra.len() as u32 {
-            writer_index.insert(first_extra + i, &extra[i as usize], &writer_mmaps, 256, 0);
+    // One writer/reader overlap may miss the tiny version-torn window on some
+    // schedules (the reload fires only when a mutation lands mid-copy of the
+    // exact node being read), so sample contention in bounded rounds with
+    // fresh slots per round and stop at the first observed reload. A broken
+    // double-read protocol would fail every round, so the regression power is
+    // kept while single-schedule flakiness is gone.
+    let extra = std::sync::Arc::new(extra);
+    let mut inserted: u32 = 0;
+    for _ in 0..ROUNDS {
+        if metrics.snapshot().search_version_reloads > 0 {
+            break;
         }
-    });
-
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let reader_index = Arc::clone(&index);
-    let reader_stop = Arc::clone(&stop);
-    let reader = std::thread::spawn(move || {
-        while !reader_stop.load(std::sync::atomic::Ordering::Relaxed) {
-            for _ in 0..50 {
-                let _ = reader_index.probe_candidates(
-                    &[50.0; DIM],
-                    8,
-                    5,
-                    &HnswSearchContext {
-                        tombstones: Some(&all_live(total_slots)),
-                        vectors: &crate::index::MmapVectorAccess::new(&mmaps, 256, DIM),
-                        segment_slots: 256,
-                        slot_base: 0,
-                        filter_mask: None,
-                        quant: None,
-                    },
+        let round_base = first_extra + inserted;
+        let round_off = inserted as usize;
+        let round_extra = std::sync::Arc::clone(&extra);
+        let writer_mmaps = mmaps.clone();
+        let writer_index = Arc::clone(&index);
+        let writer = std::thread::spawn(move || {
+            for i in 0..PER_ROUND as u32 {
+                writer_index.insert(
+                    round_base + i,
+                    &round_extra[round_off + i as usize],
+                    &writer_mmaps,
+                    256,
+                    0,
                 );
             }
-        }
-    });
+        });
 
-    writer.join().unwrap();
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    reader.join().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_index = Arc::clone(&index);
+        let reader_stop = Arc::clone(&stop);
+        // Like the writer, the reader needs its own owned segment list: a
+        // `move` closure captures by value and borrows its own capture, so
+        // sharing the outer `mmaps` across rounds would be a use-after-move.
+        let reader_mmaps = mmaps.clone();
+        let reader = std::thread::spawn(move || {
+            while !reader_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for _ in 0..50 {
+                    let _ = reader_index.probe_candidates(
+                        &[50.0; DIM],
+                        8,
+                        5,
+                        &HnswSearchContext {
+                            tombstones: Some(&all_live(total_slots)),
+                            vectors: &crate::index::MmapVectorAccess::new(&reader_mmaps, 256, DIM),
+                            segment_slots: 256,
+                            slot_base: 0,
+                            filter_mask: None,
+                            quant: None,
+                        },
+                    );
+                }
+            }
+        });
 
-    assert_eq!(index.node_count(), vectors.len());
+        writer.join().unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+        inserted += PER_ROUND as u32;
+    }
+
+    assert_eq!(index.node_count(), base.len() + inserted as usize);
     assert!(
         metrics.snapshot().search_version_reloads > 0,
         "write/read contention must exercise the version double-read reload path"

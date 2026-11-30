@@ -55,6 +55,14 @@
 与 `QUICK=1` 的关系：门槛 bench 用完整数据集跑（QUICK 只作秒级冒烟，不用于门槛判定，遵守
 `AGENTS.md:10` "never compare QUICK vs full numbers"）。
 
+### 门槛分母基线（2026-11-30，devs，debug 构建，仅作数量级参考）
+
+精确 MaxSim 在 named Multi 空间（dim16、每点 1–6 子向量、1200 点、top10、20 查询）测得
+`7.54ms/q`、`224B/pt`（arena 常驻）。据此量化实现必须达到：recall@10 不变（rescore 后）、
+常驻 `≤ 75B/pt`、端到端 `≤ 9.05ms/q`。debug 绝对值不可与 release/跨机器比较；正式门槛判定仍以
+`benches/multi_quant_recall` 在完整数据集上的 release  numbers 为准，本基线只证明精确路径已经
+足够精益（每点两百字节量级），量化收益需先过 bench 再认领。
+
 ## 5. 达标后验收（`named-multi-sparse-ijk-plan.md §6` 已有判据）
 
 - `multi_quant_matches_exact_top10`：量化路径 rescore 结果与精确路径 1e-4 内一致。
