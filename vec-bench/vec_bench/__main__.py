@@ -1,6 +1,7 @@
 """CLI entry point: `python -m vec_bench {download,run} ...`"""
 
 import argparse
+import json
 import logging
 import pathlib
 import sys
@@ -25,10 +26,31 @@ def cmd_download(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_json_params(raw: str | None, flag: str) -> dict:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"{flag} is not valid JSON: {e}")
+    if not isinstance(parsed, dict):
+        raise SystemExit(f"{flag} must be a JSON object, got {type(parsed).__name__}")
+    return parsed
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     from .runner import ensure_downloaded
 
-    backend = make_backend(args.backend, args.work_root, vars(args.backend_kwargs))
+    backend = make_backend(
+        args.backend,
+        args.work_root,
+        {
+            "dsn": args.dsn,
+            "url": args.qdrant_url,
+            "index_params": _parse_json_params(args.index_params, "--index-params"),
+            "search_params": _parse_json_params(args.search_params, "--search-params"),
+        },
+    )
     try:
         ensure_downloaded(args.dataset, args.data_root)
         result = run(
@@ -37,6 +59,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             args.data_root,
             k=args.k,
             max_queries=args.max_queries,
+            max_train=args.max_train,
             insert_batch=args.insert_batch,
             warmup=args.warmup,
             drop_old=not args.keep,
@@ -71,6 +94,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("-k", type=int, default=100)
     p_run.add_argument("--max-queries", type=int, default=None,
                        help="limit number of test queries (default: all)")
+    p_run.add_argument("--max-train", type=int, default=None,
+                       help="limit number of train rows (subset smoke, default: all); "
+                            "subset recall is not comparable to full runs")
     p_run.add_argument("--insert-batch", type=int, default=1000)
     p_run.add_argument("--warmup", type=int, default=50)
     p_run.add_argument("--keep", action="store_true",
@@ -78,6 +104,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT)
     p_run.add_argument("--dsn", default=None,
                        help="pgvector only: connection string, e.g. postgresql://u:p@host/db")
+    p_run.add_argument("--qdrant-url", default=None,
+                       help="qdrant only: server URL (default: local embedded mode), "
+                            "e.g. http://127.0.0.1:16333")
+    p_run.add_argument("--index-params", default=None,
+                       help="backend-specific build parameters as a JSON object, "
+                            "e.g. '{\"m\": 32, \"ef_construct\": 200}'")
+    p_run.add_argument("--search-params", default=None,
+                       help="backend-specific query parameters as a JSON object, "
+                            "e.g. '{\"ef_search\": 128}'")
     p_run.set_defaults(func=cmd_run)
     return parser
 
@@ -86,8 +121,6 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command == "run":
-        args.backend_kwargs = {"dsn": args.dsn} if args.dsn else {}
     return args.func(args)
 
 

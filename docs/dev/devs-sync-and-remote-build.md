@@ -119,16 +119,22 @@ devs 已有离线 Python 工具链（uv + CPython 3.11，见 `/data/kkkqkx/tools
 系统 Python 3.6.9 不可用）。vec-bench 用独立 venv，依赖离线安装：
 
 ```bash
-# 本地（有外网）：备 cp311 wheelhouse
-pip download -d wheelhouse311 -p cp311 --only-binary=:all: \
-  pyarrow numpy qdrant-client psycopg pgvector
+# 本地（有外网）：备 cp311 wheelhouse（devs 为 glibc 2.17 基线，
+# pyarrow 取 13.0.0、numpy 取 1.26.4，实测可在 devs import；
+# qdrant-client 等其余包取解析到的最新版）
+pip download -d wheelhouse311 --only-binary=:all: \
+  --implementation cp --python-version 311 --platform manylinux2014_x86_64 --abi cp311 \
+  "pyarrow==13.0.0" "numpy==1.26.4" "qdrant-client" "psycopg[binary]" "pgvector"
 tar --zstd -cf ~/sync-pkgs/simvec-wheelhouse311.tar.zst wheelhouse311
-scp ~/sync-pkgs/simvec-wheelhouse311.tar.zst devs:/data/kkkqkx/simvec/packages/
+scp ~/sync-pkgs/simvec-wheelhouse311.tar.zst devs:/data/kkkqkx/simvec/
+ssh devs "mkdir -p /data/kkkqkx/simvec/packages/wheelhouse311 \
+  && tar -I zstd -xf /data/kkkqkx/simvec/simvec-wheelhouse311.tar.zst \
+     -C /data/kkkqkx/simvec/packages"
 
-# devs：建 venv 并离线安装
+# devs：建 venv 并离线安装（uv 是 /data/kkkqkx/tools/ 下的单文件可执行程序）
 ssh devs "cd /data/kkkqkx/simvec \
-  && /data/kkkqkx/tools/uv/uv venv --python /data/kkkqkx/tools/python3.11/bin/python3.11 .venv-vecbench \
-  && /data/kkkqkx/tools/uv/uv pip install --python .venv-vecbench/bin/python \
+  && /data/kkkqkx/tools/uv venv --python /data/kkkqkx/tools/python3.11/bin/python3.11 .venv-vecbench \
+  && /data/kkkqkx/tools/uv pip install --python .venv-vecbench/bin/python \
        --offline --no-index --find-links packages/wheelhouse311 \
        pyarrow numpy qdrant-client psycopg pgvector"
 ```
@@ -149,27 +155,51 @@ python -m vec_bench run --backend simvec --dataset cohere_small_100k \
 
 ## devs 上的 pgvector
 
-系统 PG 版本过老，不改动；pgvector 以 Docker 方式运行（镜像自包含，
-与宿主 glibc 无关）。前提：账号在 `docker` 组内（`docker info` 可用）。
+系统 PG 版本过老，不改动；devs 已有 `docker` 但无外网，拉取
+`pgvector/pgvector` 镜像不可行，改为宿主源码编译 PG 14.25 +
+pgvector 0.8.1（devs 有 gcc/make/flex/bison，无需 root，前缀装进
+`/data/kkkqkx/simvec/pg14`）。docker 环境不需任何修改，也不使用。
 
 ```bash
-# 本地（有外网）
-docker pull pgvector/pgvector:pg16
-docker save pgvector/pgvector:pg16 | zstd > ~/sync-pkgs/pgvector-pg16.image.tar.zst
-scp ~/sync-pkgs/pgvector-pg16.image.tar.zst devs:/data/kkkqkx/simvec/packages/
+# 本地（有外网）：备源码包后传输
+curl -sL -o ~/sync-pkgs/postgresql-14.25.tar.bz2 \
+  https://ftp.postgresql.org/pub/source/v14.25/postgresql-14.25.tar.bz2
+curl -sL -o ~/sync-pkgs/pgvector-0.8.1.tar.gz \
+  https://github.com/pgvector/pgvector/archive/refs/tags/v0.8.1.tar.gz
+scp ~/sync-pkgs/postgresql-14.25.tar.bz2 ~/sync-pkgs/pgvector-0.8.1.tar.gz \
+  devs:/data/kkkqkx/simvec/
 
-# devs：导入并起库
-ssh devs "docker load -i /data/kkkqkx/simvec/packages/pgvector-pg16.image.tar.zst \
-  && docker run -d --name pgvector-bench -p 5433:5432 \
-     -e POSTGRES_PASSWORD=bench -e POSTGRES_DB=bench pgvector/pgvector:pg16"
+# devs：编译安装（约数分钟，8 并行）
+ssh devs "mkdir -p /data/kkkqkx/simvec/pgbuild14 \
+  && tar -xjf /data/kkkqkx/simvec/postgresql-14.25.tar.bz2 -C /data/kkkqkx/simvec/pgbuild14 \
+  && tar -xzf /data/kkkqkx/simvec/pgvector-0.8.1.tar.gz -C /data/kkkqkx/simvec/pgbuild14 \
+  && cd /data/kkkqkx/simvec/pgbuild14/postgresql-14.25 \
+  && ./configure --prefix=/data/kkkqkx/simvec/pg14 --without-llvm --without-readline --without-zlib \
+  && make -j8 && make install \
+  && cd ../pgvector-0.8.1 \
+  && make PG_CONFIG=/data/kkkqkx/simvec/pg14/bin/pg_config -j8 install"
+
+# devs：起库（socket 落 /tmp，端口 5544，用户 bench，数据目录常驻以便复跑）
+ssh devs "export PATH=/data/kkkqkx/simvec/pg14/bin:\$PATH \
+  && initdb -D /data/kkkqkx/simvec/pgdata-bench -E UTF8 -U bench \
+  && pg_ctl -D /data/kkkqkx/simvec/pgdata-bench -l /data/kkkqkx/simvec/pg14-server.log \
+     -o '-k /tmp -p 5544' start \
+  && psql -h /tmp -p 5544 -U bench -d postgres \
+     -c \"CREATE EXTENSION vector;\""
 ```
 
-基准命令（`--dsn` 指向该库）：
+基准命令（`--dsn` 指向该库；`CREATE EXTENSION` 由后端 `setup` 兜底，
+手动建一次即可）：
 
 ```bash
-python -m vec_bench run --backend pgvector --dataset cohere_small_100k \
-  --dsn postgresql://postgres:bench@localhost:5433/bench
+python -m vec_bench run --backend pgvector --dataset openai_small_50k \
+  --dsn 'postgresql://bench@/postgres?host=/tmp&port=5544'
 ```
+
+实测：50k×1536 COPY 插入约 13 s（3844 vec/s），默认 hnsw 构建约
+282 s，m32/ec200 构建约 1195 s，recall 0.993→0.9985。
+停库不断数据：`pg_ctl -D /data/kkkqkx/simvec/pgdata-bench stop`，
+下次直接 `pg_ctl ... start` 即可。
 
 ## 反向取回
 

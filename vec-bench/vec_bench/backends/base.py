@@ -32,3 +32,7 @@ class Backend(ABC):
     @abstractmethod
     def search(self, query: np.ndarray, k: int) -> list[int]:
         """Return the top-k ids for one query vector."""
+
+    def params(self) -> dict:
+        """Index/search parameters for this run; recorded into result JSON."""
+        return {}

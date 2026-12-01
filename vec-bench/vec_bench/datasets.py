@@ -31,6 +31,12 @@ DATASETS: dict[str, dict] = {
     "gist_medium_1m": dict(
         dim=960, metric="l2", size=1_000_000, file_count=1, with_gt=True,
     ),
+    "openai_small_50k": dict(
+        dim=1536, metric="cosine", size=50_000, file_count=1, with_gt=True,
+    ),
+    # NOTE: sift_* / glove_* exist on the mirror but publish no
+    # neighbors.parquet, so recall cannot be computed for them; they stay
+    # unregistered until a ground-truth source appears.
 }
 
 TEST_FILE = "test.parquet"
@@ -68,15 +74,23 @@ def dataset_files(name: str) -> list[str]:
 
 def download(name: str, local_root: pathlib.Path) -> dict[str, pathlib.Path]:
     """Download all files of `name` into `local_root/<dir_name>/`, skipping
-    files whose local size already matches the remote object."""
-    import oss2
+    files whose local size already matches the remote object.
 
+    Fully offline-friendly: when every file is already present locally,
+    no network import happens and nothing is revalidated.
+    """
     dir_name = dataset_dir_name(name)
     ds_root = local_root / dir_name
     ds_root.mkdir(parents=True, exist_ok=True)
 
-    bucket = oss2.Bucket(oss2.AnonymousAuth(), OSS_ENDPOINT, "benchmark")
     files = dataset_files(name)
+    if all((ds_root / f).exists() for f in files):
+        log.info("all files of %s already present", dir_name)
+        return {f: ds_root / f for f in files}
+
+    import oss2
+
+    bucket = oss2.Bucket(oss2.AnonymousAuth(), OSS_ENDPOINT, "benchmark")
 
     todo: list[tuple[str, pathlib.Path]] = []
     for f in files:

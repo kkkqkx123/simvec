@@ -13,3 +13,11 @@ dist/
 build/
 .venv/
 venv/
+
+# vec-bench: datasets, results and scratch workdirs are test data, never
+# committed. Only the download entry (vec_bench/datasets.py) is tracked.
+vec-bench/data/
+vec-bench/results/
+vec-bench/results-devs/
+vec-bench/work/
+wheelhouse*/

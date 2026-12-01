@@ -35,8 +35,13 @@ def _vectors_2d(col) -> np.ndarray:
     return flat.reshape(rows, -1)
 
 
-def _iter_train_vectors(ds_dir: pathlib.Path, file_count: int, batch_rows: int):
-    """Yield (ids, vectors) batches across all train shard files."""
+def _iter_train_vectors(ds_dir: pathlib.Path, file_count: int, batch_rows: int,
+                        max_rows: int | None = None):
+    """Yield (ids, vectors) batches across all train shard files.
+
+    `max_rows` caps the total yielded rows (subset smoke); None means all.
+    """
+    yielded = 0
     files = [f for f in dataset_files_names(file_count) if f.startswith("train")]
     for fname in files:
         pf = ParquetFile(ds_dir / fname, memory_map=True)
@@ -46,7 +51,15 @@ def _iter_train_vectors(ds_dir: pathlib.Path, file_count: int, batch_rows: int):
         for record in pf.iter_batches(batch_size=batch_rows, columns=[id_col, vec_col]):
             ids = record.column(0).to_pylist()
             vecs = _vectors_2d(record.column(1))
+            if max_rows is not None:
+                take = min(len(ids), max_rows - yielded)
+                if take <= 0:
+                    return
+                ids, vecs = ids[:take], vecs[:take]
+            yielded += len(ids)
             yield ids, vecs
+            if max_rows is not None and yielded >= max_rows:
+                return
 
 
 def dataset_files_names(file_count: int) -> list[str]:
@@ -85,6 +98,7 @@ def run(
     *,
     k: int = 100,
     max_queries: int | None = None,
+    max_train: int | None = None,
     insert_batch: int = 1000,
     warmup: int = 50,
     drop_old: bool = True,
@@ -98,7 +112,8 @@ def run(
     backend.setup(dim, metric, drop_old=drop_old)
     inserted = 0
     t0 = time.perf_counter()
-    for ids, vecs in _iter_train_vectors(ds_dir, meta["file_count"], insert_batch):
+    for ids, vecs in _iter_train_vectors(ds_dir, meta["file_count"], insert_batch,
+                                          max_train):
         inserted += backend.insert(ids, vecs)
     insert_s = time.perf_counter() - t0
     log.info("inserted %d vectors in %.1fs (%.0f vec/s)",
@@ -120,22 +135,31 @@ def run(
     recalls: list[float] = []
     latencies: list[float] = []
     # test.parquet rows are in query-id order, matching the gt mapping
+    t0 = time.perf_counter()
     for qid, q in enumerate(queries):
-        t0 = time.perf_counter()
+        tq = time.perf_counter()
         result = backend.search(q, k)
-        latencies.append(time.perf_counter() - t0)
+        latencies.append(time.perf_counter() - tq)
         recalls.append(recall_at_k(result, gt.get(qid, []), k))
+    search_s = time.perf_counter() - t0
 
+    params = backend.params() if hasattr(backend, "params") else {}
     return {
         "backend": backend.name,
         "dataset": name,
         "metric": metric,
         "k": k,
+        "max_train": max_train,
+        "index_params": params.get("index", {}),
+        "search_params": params.get("search", {}),
+        **({"mode": params["mode"]} if "mode" in params else {}),
         "num_queries": len(queries),
         "inserted": inserted,
         "insert_seconds": insert_s,
         "insert_vec_per_s": inserted / insert_s if insert_s else 0.0,
         "optimize_seconds": optimize_s,
+        "search_seconds": search_s,
+        "search_qps": len(queries) / search_s if search_s else 0.0,
         "recall": {
             "mean": float(np.mean(recalls)) if recalls else 0.0,
             "min": float(np.min(recalls)) if recalls else 0.0,

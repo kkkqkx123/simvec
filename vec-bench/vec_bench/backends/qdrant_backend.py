@@ -1,12 +1,16 @@
-"""Qdrant backend in local (embedded) mode, mirroring VectorDBBench's
-qdrant_local client: index disabled during bulk insert, then rebuilt."""
+"""Qdrant backend: local embedded mode by default, server mode with `url`.
+
+Local mode mirrors VectorDBBench's qdrant_local client: index disabled during
+bulk insert, then rebuilt. Server mode reuses the same parameter surface;
+point it at a scratch server (or a scratch collection) and clean up afterwards.
+"""
 
 import pathlib
 import time
 
 import numpy as np
 
-from .base import Backend, simvec_distance
+from .base import Backend
 
 QDRANT_BATCH = 100
 _WAIT_SECONDS = 5
@@ -15,29 +19,56 @@ _WAIT_SECONDS = 5
 class QdrantBackend(Backend):
     name = "qdrant"
 
-    def __init__(self, workdir: pathlib.Path, collection: str = "bench", **kwargs):
+    def __init__(
+        self,
+        workdir: pathlib.Path,
+        collection: str = "bench",
+        url: str | None = None,
+        index_params: dict | None = None,
+        search_params: dict | None = None,
+        **kwargs,
+    ):
         self._workdir = workdir
         self._collection = collection
+        self._url = url
+        self._index_params = dict(index_params or {})
+        self._search_params = dict(search_params or {})
         self._client = None
+
+    def params(self) -> dict:
+        return {
+            "mode": "server" if self._url else "local",
+            "index": dict(self._index_params),
+            "search": {"hnsw_ef": 256, **self._search_params},
+        }
 
     def setup(self, dim: int, metric: str, drop_old: bool) -> None:
         from qdrant_client import QdrantClient, models
 
         self._models = models
-        self._client = QdrantClient(path=str(self._workdir))
+        if self._url:
+            self._client = QdrantClient(url=self._url)
+        else:
+            self._client = QdrantClient(path=str(self._workdir))
         if drop_old and self._client.collection_exists(self._collection):
             self._client.delete_collection(self._collection)
         if not self._client.collection_exists(self._collection):
+            distance = (
+                models.Distance.COSINE
+                if metric == "cosine"
+                else models.Distance.EUCLID
+                if metric == "l2"
+                else models.Distance.DOT
+            )
+            hnsw_kwargs = {
+                k: self._index_params[k]
+                for k in ("m", "ef_construct", "on_disk")
+                if k in self._index_params
+            }
             self._client.create_collection(
                 self._collection,
-                vectors_config=models.VectorParams(
-                    size=dim,
-                    distance=models.Distance.COSINE
-                    if metric == "cosine"
-                    else models.Distance.EUCLID
-                    if metric == "l2"
-                    else models.Distance.DOT,
-                ),
+                vectors_config=models.VectorParams(size=dim, distance=distance),
+                hnsw_config=models.HnswConfigDiff(**hnsw_kwargs),
             )
         # speed up bulk load: no HNSW updates while inserting
         self._client.update_collection(
@@ -80,7 +111,9 @@ class QdrantBackend(Backend):
             collection_name=self._collection,
             query=query.tolist(),
             limit=k,
-            search_params=self._models.SearchParams(hnsw_ef=256),
+            search_params=self._models.SearchParams(
+                hnsw_ef=self._search_params.get("hnsw_ef", 256)
+            ),
         ).points
         return [int(p.id) for p in res]
 
@@ -88,6 +121,3 @@ class QdrantBackend(Backend):
         if self._client is not None:
             self._client.close()
             self._client = None
-
-
-_ = simvec_distance  # kept for parity with other backends
