@@ -110,18 +110,6 @@ fn run_case(live: u64, blob: bool) -> Row {
     let wal_bytes = dir_bytes(&wal_dir);
 
     // Pure scan cost: decode every record, apply nothing.
-    if std::env::var("WAL_LS").is_ok() {
-        let mut names: Vec<_> = std::fs::read_dir(&wal_dir)
-            .unwrap()
-            .flatten()
-            .map(|e| {
-                let len = e.metadata().map(|m| m.len()).unwrap_or(0);
-                format!("{}:{len}", e.file_name().to_string_lossy())
-            })
-            .collect();
-        names.sort();
-        eprintln!("wal dir: {names:?}");
-    }
     let started = Instant::now();
     let wal = Wal::open_or_create(&wal_dir, 64 * 1024).expect("wal open");
     let segments = wal.segment_names().len();

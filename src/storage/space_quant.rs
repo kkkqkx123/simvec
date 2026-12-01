@@ -128,7 +128,7 @@ impl SpaceQuant {
     /// newly written slot so a checkpoint can tell whether a full re-encode is
     /// needed without walking the codes.
     pub(crate) fn note_written(&self) {
-        let _ = self.covered_rows.fetch_update(
+        let _ = self.covered_rows.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |rows| (rows != u64::MAX).then(|| rows.saturating_add(1)),
@@ -137,7 +137,7 @@ impl SpaceQuant {
 
     /// Record that a coded slot stopped being live.
     pub(crate) fn note_deleted(&self) {
-        let _ = self.covered_rows.fetch_update(
+        let _ = self.covered_rows.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |rows| (rows != u64::MAX && rows > 0).then(|| rows - 1),

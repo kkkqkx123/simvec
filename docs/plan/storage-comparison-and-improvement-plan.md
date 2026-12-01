@@ -5,7 +5,7 @@
 >
 > 与既有文档的关系：`docs/issue/storage-comparison-with-qdrant.md` 是改造前的历史问题清单，其中的若干结论已经过期；`docs/analysis/named-multi-sparse-comparison.md` 的当前对照节覆盖 named/multi/sparse 三类空间；`docs/plan/long-term/deferred-decisions.md` 记录已决定暂缓的项目。本文只基于当前代码复核整体存储，并提出**新的**修改项，不回填历史结论，也不重复已暂缓项目的论证。
 
-> **实施状态（当前提交）：** 第 3.1、3.2、3.3、3.4、3.6、3.7 项已落地，3.5 完成写时复制（段级复用待后续），3.8 已补性能基准待跑数裁决：WAL blob 已按日志段分片并随截断回收；named/kind checkpoint 已改由维护作业调度并上报真实状态；dense dtype 已写成原生字节宽度并经统一访问边界解码；payload 压缩默认改为 LZ4；崩溃矩阵新增 ACK 后 blob 回收窗口；维护池已拆分为 checkpoint 优先队列与 bulk 队列（`maintenance_tick_secs`、`maintenance_checkpoint_workers`、`maintenance_build_workers`，默认值保持单 worker 串行），同集合同时最多一个作业。HNSW 常驻拓扑完成两阶段：`MmapHnswLinks` 按需解码压缩链接流并强制 dense-from-0 校验，`FrozenHnsw` 以与堆路径逐行镜像的贪心/beam/迭代逻辑直接 serving 冻结段（候选集与堆路径逐项对等已由回归锁定），`HnswLinkOverlay` 为检查点合并预留合并原语；任何写入插入/删除修复按需物化堆图，覆盖写只计 staleness。id tracker 完成两阶段：`ColdIdTracker` 按数字/uuid 分表排序二分，冻结段经已发布 tracker 在 open/checkpoint/压实三处建冷视图，读写/重放/压实计划全走热冷合并查找。payload 写时复制落地：覆盖写只分配新块并延迟释放旧块，检查点按“页同步→tracker 落盘→释放旧块→bitmask 落盘”顺序回收，崩溃窗口由打洞重建自愈并有单测覆盖。条件性优化（WAL 段稀疏索引、流式/免 WAL 快照）已补 `wal_replay_bench`（扫描/全开分离计时）与 `snapshot_window_bench`（窗口阻塞倍数）及快照窗口并发正确性回归，触发阈值待服务端跑数后裁决。
+> **实施状态（当前提交）：** 第 3.1、3.2、3.3、3.4、3.6、3.7 项已落地，3.5 完成写时复制（段级复用待后续），3.8 已补性能基准待跑数裁决：WAL blob 已按日志段分片并随截断回收；named/kind checkpoint 已改由维护作业调度并上报真实状态；dense dtype 已写成原生字节宽度并经统一访问边界解码；payload 压缩默认改为 LZ4；崩溃矩阵新增 ACK 后 blob 回收窗口；维护池已拆分为 checkpoint 优先队列与 bulk 队列（`maintenance_tick_secs`、`maintenance_checkpoint_workers`、`maintenance_build_workers`，默认值保持单 worker 串行），同集合同时最多一个作业。HNSW 常驻拓扑完成两阶段：`MmapHnswLinks` 按需解码压缩链接流并强制 dense-from-0 校验，`FrozenHnsw` 以与堆路径逐行镜像的贪心/beam/迭代逻辑直接 serving 冻结段（候选集与堆路径逐项对等已由回归锁定），`HnswLinkOverlay` 为检查点合并预留合并原语；任何写入插入/删除修复按需物化堆图，覆盖写只计 staleness。id tracker 完成两阶段：`ColdIdTracker` 按数字/uuid 分表排序二分，冻结段经已发布 tracker 在 open/checkpoint/压实三处建冷视图，读写/重放/压实计划全走热冷合并查找。payload 写时复制落地：覆盖写只分配新块并延迟释放旧块，检查点按“页同步→tracker 落盘→释放旧块→bitmask 落盘”顺序回收，崩溃窗口由打洞重建自愈并有单测覆盖。条件性优化已由服务端跑数裁决：`wal_replay_bench` 显示扫描占比最高四成且重放不足一秒，段稀疏索引不启动；`snapshot_window_bench` 显示窗口内写入停顿约等于快照拷贝时长，流式快照触发成立、免 WAL 快照因改变恢复语义不采纳；`compaction_io_vs_garbage` 已记录段复用前基线，并发正确性回归已覆盖快照窗口。
 
 ## 1. 结论
 
@@ -142,8 +142,8 @@
 
 - **payload 压缩默认值。** `StorageConfig::payload_compression` 默认 `None`，Qdrant blobstore 默认 LZ4；逐值 codec 字节已经支持新旧值共存，因此把默认改为 `Lz4` 不需要迁移，但应先用 `QUICK=1 cargo bench` 做本地 smoke，确认小 payload 的 CPU 代价可接受，配置仍可显式关闭。
 - **状态字段。** named/kind 的 `wal_blob_bytes`、`gate_wait_ms` 当前硬编码为 0，随第 3.2 项一起改为真实值；不要为此扩展 C ABI，字段已存在。
-- **WAL 段索引与后台预建。** Qdrant 保留条目偏移索引与更多预建段；simvec 的 replay 是顺序 mmap 扫描，单写者场景足够。只有当重放时间成为启动瓶颈时，再在 WAL 段内加稀疏 offset 索引；`retain_closed` 与 WAL delta 属于副本能力，不引入。
-- **流式/免 WAL 快照。** 当前全代复制加硬链接增量和 pin 已解决主要成本；只有在快照窗口实测阻塞写入时，才按 Qdrant 的 manifest 文件版本设计流式 tar 与无 WAL 快照，不改变现有自包含恢复语义。
+- **WAL 段索引与后台预建。** Qdrant 保留条目偏移索引与更多预建段；simvec 的 replay 是顺序 mmap 扫描，单写者场景足够。只有当重放时间成为启动瓶颈时，再在 WAL 段内加稀疏 offset 索引；`retain_closed` 与 WAL delta 属于副本能力，不引入。服务端实测（devs，同机同档）：单段扫描占比不足一成，多段（11 段）升至四成但重放总量不足一秒，未同时满足扫描主导与启动瓶颈两条，不启动。
+- **流式/免 WAL 快照。** 当前全代复制加硬链接增量和 pin 已解决主要成本；只有在快照窗口实测阻塞写入时，才按 Qdrant 的 manifest 文件版本设计流式 tar 与无 WAL 快照，不改变现有自包含恢复语义。服务端实测（devs，同机同档）：快照全程持有队列门与维护锁，窗口内写入停顿约等于拷贝时长，触发成立；但免 WAL 会改变快照自包含恢复语义，不采纳，只做流式（拷贝期放行写入、收尾重 pin 补齐 WAL 尾部）。流式实现为 correctness 关键的大改动，待立项后实施。
 
 ## 4. 明确保留的差异
 

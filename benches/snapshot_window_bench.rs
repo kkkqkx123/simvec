@@ -80,16 +80,15 @@ fn writer_loop(
     stop: &AtomicBool,
     barrier: Option<&Barrier>,
 ) -> Vec<u128> {
-    let mut lat = Vec::with_capacity(n as usize);
+    let mut lat = Vec::with_capacity(n.min(4096) as usize);
     // Warmup op before the barrier: proves this thread is inside the apply
-    // path when the main thread opens the snapshot window.
-    let started = Instant::now();
+    // path when the main thread opens the snapshot window. The warmup is
+    // NOT counted: it completes before the window opens.
     store
         .apply_ops(&[WalRecord::Upsert {
             point: WalPoint::from_point(&point(first_id)).expect("wal point"),
         }])
         .expect("upsert");
-    lat.push(started.elapsed().as_micros());
     if let Some(barrier) = barrier {
         barrier.wait();
     }
@@ -147,21 +146,26 @@ fn main() {
 
     // Window run: writers overlap exactly one snapshot_to. A barrier
     // holds the snapshot until every writer has finished one warmup op, so
-    // the overlap does not depend on thread-startup timing.
+    // the overlap does not depend on thread-startup timing. Writers then
+    // loop unboundedly until the window closes: whatever they manage under
+    // load is genuinely in-window (a fixed op count can finish early under
+    // a starved scheduler and measure nothing).
     let snap_dir = dir.path().join("snap");
-    let running = Arc::new(AtomicBool::new(true));
+    // `stopped` starts false (keep going) and is set after the snapshot
+    // closes the window. Same stop-flag shape as the baseline's `stop`.
+    let stopped = Arc::new(AtomicBool::new(false));
     let barrier = Arc::new(Barrier::new(writers as usize + 1));
     let handles: Vec<_> = (0..writers)
         .map(|w| {
             let store = Arc::clone(&store);
-            let running = Arc::clone(&running);
+            let stopped = Arc::clone(&stopped);
             let barrier = Arc::clone(&barrier);
             std::thread::spawn(move || {
                 writer_loop(
                     &store,
                     live + 200_000 + w * per_writer,
-                    per_writer,
-                    &running,
+                    u64::MAX,
+                    &stopped,
                     Some(&barrier),
                 )
             })
@@ -171,11 +175,14 @@ fn main() {
     let started = Instant::now();
     store.snapshot_to(&snap_dir).expect("snapshot");
     let snap_ms = started.elapsed().as_secs_f64() * 1e3;
-    running.store(false, Ordering::Relaxed);
+    stopped.store(true, Ordering::Relaxed);
     let mut window = Vec::new();
     for h in handles {
         window.extend(h.join().expect("writer"));
     }
+    let mut window_sorted = window.clone();
+    window_sorted.sort_unstable();
+    let window_p50 = percentile(window_sorted, 0.50);
     let window_max = window.iter().copied().max().unwrap_or(0);
     let snap_bytes = dir_bytes(&snap_dir);
 
@@ -183,11 +190,11 @@ fn main() {
     println!("snapshot: {snap_bytes} bytes in {snap_ms:.1} ms");
     println!("baseline per-op apply: p50 {base_p50} us, max {base_max} us (n={})", base.len());
     println!(
-        "in-window per-op apply: max {window_max} us (n={}), window/snapshot overlap on every op above",
+        "in-window per-op apply: p50 {window_p50} us, max {window_max} us (n={}), window/snapshot overlap on every op above",
         window.len()
     );
     let stall = window_max as f64 / base_max.max(1) as f64;
-    println!("window_max/base_max: {stall:.1}x");
+    println!("window_max/base_max: {stall:.2}x");
     println!(
         "\nread the last line: streaming/no-WAL snapshots fire only when the\n\
          window measurably blocks writes on the same machine and gear."

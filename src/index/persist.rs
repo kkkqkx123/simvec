@@ -368,6 +368,7 @@ pub(crate) struct HnswLinkOverlay {
 }
 
 impl HnswLinkOverlay {
+    #[cfg(test)]
     pub(crate) fn set(&mut self, slot: u32, layer: u8, neighbors: Vec<u32>) {
         self.dirty.insert((slot, layer), neighbors);
     }
@@ -376,6 +377,7 @@ impl HnswLinkOverlay {
         self.dirty.get(&(slot, layer)).map(Vec::as_slice)
     }
 
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.dirty.is_empty()
     }

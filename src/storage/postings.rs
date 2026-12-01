@@ -73,8 +73,8 @@ const FORMAT_VERSION: u32 = 3;
 /// byte budget (the on-disk representation is compressed).
 const PENDING_POSTING_BYTES: usize = 8;
 
-/// Test-only counter of posting-record body decodes. Used by the K-1 cold-open
-/// test to assert that mapping an `Mmap` dictionary does not read bucket bodies.
+// Test-only counter of posting-record body decodes. Used by the K-1 cold-open
+// test to assert that mapping an `Mmap` dictionary does not read bucket bodies.
 #[cfg(test)]
 thread_local! {
     /// Test-only counter of posting-record body decodes on this thread. Used
@@ -436,6 +436,7 @@ impl DictMap {
         None
     }
 
+    #[cfg(test)]
     fn mapped_bytes(&self) -> u64 {
         self.map.len() as u64
     }
@@ -1003,6 +1004,7 @@ impl Postings {
 
     /// Bytes of term-dictionary header arrays currently memory-mapped (K-1).
     /// Zero in `MutableRam` mode; positive after a cold `Mmap` open.
+    #[cfg(test)]
     pub fn mapped_bytes(&self) -> u64 {
         let segments = self.segments.lock();
         segments
