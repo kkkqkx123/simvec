@@ -135,19 +135,29 @@ class SimvecBackend(Backend):
         self._engine.drain_pending(self._collection)
 
     def search(self, query: np.ndarray, k: int) -> list[int]:
-        ef_search = self._search_params.get("ef_search")
-        nprobe = self._search_params.get("nprobe")
+        # Orthogonal tail gears reuse the sweep caliber without new flags:
+        # a sweep entry may override `k`/`with_payload`/`with_vector` so one
+        # insert can time k=10 vs k=100 and payload/vector on/off at the same
+        # k (same dataset same k comparison). Defaults keep the historical
+        # behavior (k from the runner, no payload/vector echo).
+        params = self._search_params or {}
+        effective_k = int(params.get("k", k))
+        with_payload = bool(params.get("with_payload", False))
+        with_vector = bool(params.get("with_vector", False))
+        ef_search = params.get("ef_search")
+        nprobe = params.get("nprobe")
         if ef_search is None and nprobe is None:
             hits = self._engine.search_vector(
-                self._collection, query, k, with_payload=False, with_vector=False
+                self._collection, query, effective_k,
+                with_payload=with_payload, with_vector=with_vector,
             )
             return [int(h["id"]) for h in hits]
         q: dict = {
             "vectors": [{"space": "", "data": {"Dense": query.tolist()}}],
-            "limit": k,
-            "with_payload": False,
-            "with_vector": False,
-            "search_mode": {"KNN": {"k": k, "ef_search": ef_search}},
+            "limit": effective_k,
+            "with_payload": with_payload,
+            "with_vector": with_vector,
+            "search_mode": {"KNN": {"k": effective_k, "ef_search": ef_search}},
         }
         if nprobe is not None:
             q["nprobe"] = nprobe

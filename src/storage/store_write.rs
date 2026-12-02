@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::assert_not_applying;
-use super::queue::{CommitQueue, APPLY_WAIT_TIMEOUT};
+use super::queue::{timeout_for_ops, CommitQueue};
 use super::WalRecord;
 use super::{CollectionStore, StoreInner};
 
@@ -84,7 +84,7 @@ impl CollectionStore {
             CommitQueue::enqueue(&self.queue, &self.self_weak, ops.to_vec())?
         };
         drop(permit);
-        let outcome = completion.wait(APPLY_WAIT_TIMEOUT);
+        let outcome = completion.wait(timeout_for_ops(ops.len()));
         self.metrics.record_apply_wait(enqueued.elapsed());
         outcome
     }
@@ -208,6 +208,18 @@ impl CollectionStore {
         // One bump per batch: compaction compares this counter across its
         // temp-file rewrite phase to prove no write raced it.
         self.mutations.fetch_add(1, AtomicOrdering::Relaxed);
+        // Batch-aware capacity reservation for group commit: grow once for
+        // the whole batch instead of per slot inside `allocate_slot_locked`.
+        // Every live upsert allocates a fresh slot (an overwrite tombstones
+        // its old slot), so the upsert count is the tight upper bound; the
+        // per-slot path stays as the backstop for reclaimed tail slots.
+        let fresh = ops
+            .iter()
+            .filter(|op| matches!(op, WalRecord::Upsert { .. }))
+            .count();
+        if fresh > 0 {
+            self.ensure_capacity(inner, inner.meta.next_slot + fresh as u64)?;
+        }
         // Versions advance once the batch is applied, so several operations
         // on the same id inside one transaction all take effect. A replay of
         // that transaction later still sees the version and is skipped.

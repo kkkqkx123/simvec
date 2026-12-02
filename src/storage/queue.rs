@@ -56,7 +56,24 @@ use crate::error::{Result, VectorSearchError};
 /// The worker settles every ticket it takes, so reaching this timeout means
 /// the applier is stuck or dead; failing the write is the only recovery that
 /// leaves the collection usable for reads.
+///
+/// This is the base budget for a small transaction. Large `insert-batch`
+/// values legitimately need more: devs measures ~5ms per point (1000-point
+/// batches average ~5s for openai_small_50k), so a 5000-point batch needs
+/// ~25s plus variance and trips the base budget. Use
+/// [`timeout_for_ops`] for the effective per-transaction wait.
 pub(crate) const APPLY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Effective wait for a transaction of `ops_len` records.
+///
+/// Base budget plus 10ms per record (2x the measured ~5ms per point) so
+/// larger batches do not time out while still failing fast on a stuck
+/// worker for small writes. The worker still poisons and fails waiters
+/// immediately on panic or apply error, independent of this bound.
+#[inline]
+pub(crate) fn timeout_for_ops(ops_len: usize) -> Duration {
+    APPLY_WAIT_TIMEOUT.saturating_add(Duration::from_millis(10 * ops_len as u64))
+}
 
 /// Completion slot shared between one writer and the queue worker.
 pub(crate) struct Completion {

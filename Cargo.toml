@@ -109,3 +109,7 @@ harness = false
 [[bench]]
 name = "snapshot_window_bench"
 harness = false
+
+[[bench]]
+name = "search_tail_bench"
+harness = false
