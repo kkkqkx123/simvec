@@ -121,6 +121,7 @@ fn test_probe_candidates_skips_tombstones_and_scores_all() {
                 slot_base: 0,
                 filter_mask: None,
                 dtype_meta: crate::storage::vectors::VectorDtypeMeta::default(),
+                query_norm: None,
             },
         )
         .unwrap();
@@ -140,6 +141,7 @@ fn test_probe_candidates_skips_tombstones_and_scores_all() {
                 slot_base: 0,
                 filter_mask: None,
                 dtype_meta: crate::storage::vectors::VectorDtypeMeta::default(),
+                query_norm: None,
             },
         )
         .unwrap();
@@ -175,6 +177,7 @@ fn test_pending_slots_are_probed() {
                 slot_base: 0,
                 filter_mask: None,
                 dtype_meta: crate::storage::vectors::VectorDtypeMeta::default(),
+                query_norm: None,
             },
         )
         .unwrap();
@@ -198,6 +201,7 @@ fn test_pending_slots_are_probed() {
                 slot_base: 0,
                 filter_mask: None,
                 dtype_meta: crate::storage::vectors::VectorDtypeMeta::default(),
+                query_norm: None,
             },
         )
         .unwrap();

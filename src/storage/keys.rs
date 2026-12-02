@@ -148,4 +148,20 @@ impl Keys {
             None => Ok(None),
         }
     }
+
+    /// Borrowed key for the search tail: same validation as [`Self::read_key`]
+    /// but no `String` allocation. The returned `&str` borrows the mmap
+    /// snapshot, so numeric ids can convert via `PointId::from_key_str`
+    /// without any allocation at all.
+    pub fn read_key_str(view: &KeysView, slot: usize) -> Result<Option<&str>> {
+        match view.blob(slot) {
+            Some(bytes) => {
+                let key = std::str::from_utf8(bytes).map_err(|e| {
+                    VectorSearchError::CorruptData(format!("invalid utf8 key at slot {slot}: {e}"))
+                })?;
+                Ok(Some(key))
+            }
+            None => Ok(None),
+        }
+    }
 }

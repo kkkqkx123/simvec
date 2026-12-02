@@ -49,6 +49,46 @@ pub fn distance(metric: DistanceMetric, a: &[f32], b: &[f32]) -> f32 {
     kernel::selected().distance(metric, a, b)
 }
 
+/// L2 norm of a query vector, computed once per search and reused for every
+/// candidate by [`distance_with_query_norm`]. See `naive::cosine_query_norm`.
+#[inline]
+pub fn cosine_query_norm(query: &[f32]) -> f32 {
+    naive::cosine_query_norm(query)
+}
+
+/// Internal distance with an optional precomputed query norm (Cosine only).
+///
+/// When `metric` is Cosine and `query_norm` is `Some(|q|)` (computed once per
+/// search via [`cosine_query_norm`]), each candidate skips its query-norm
+/// accumulation; all other combinations delegate to [`distance`]. Final
+/// scores still go through [`to_score`] from authoritative vectors, so the
+/// higher-is-better contract is unchanged.
+#[inline]
+pub fn distance_with_query_norm(
+    metric: DistanceMetric,
+    a: &[f32],
+    b: &[f32],
+    query_norm: Option<f32>,
+) -> f32 {
+    kernel::selected().distance_with_query_norm(metric, a, b, query_norm)
+}
+
+/// Query norm for a dense search: currently `None` for every metric.
+///
+/// The per-kernel cached-norm branches (`distance_with_query_norm` and the
+/// `VectorAccess::distance_to_with_query_norm` overrides) are kept and
+/// covered by `test_cosine_with_query_norm_agrees_with_naive` (max diff
+/// 1.2e-7), but the devs single-threaded 1536-dim/10k bench shows only
+/// ~0.1% win (4586us vs 4580us, `norm-bench.log`), far below the plan's
+/// 10% gate for enabling. Hot paths therefore stay on the uncached dispatch
+/// until a SIMD generation proves a reproducible >10% win; wiring the
+/// `Some` branch back in is one line per call site via this helper.
+#[inline]
+pub fn query_norm_for_search(metric: DistanceMetric, query: &[f32]) -> Option<f32> {
+    let _ = (metric, query);
+    None
+}
+
 /// Convert an internal distance to the Qdrant-compatible output score.
 pub fn to_score(metric: DistanceMetric, dist: f32) -> f32 {
     match metric {
@@ -360,6 +400,64 @@ mod tests {
                     let got = k.distance(metric, &a, &b);
                     assert_kernels_close(metric, dim, expected, got);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_cosine_with_query_norm_agrees_with_naive() {
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
+        let kernels = crate::distance::kernel::all_kernels()
+            .into_iter()
+            .filter(|k| k.is_available())
+            .collect::<Vec<_>>();
+        if kernels.is_empty() {
+            eprintln!("no kernels available, skipping");
+            return;
+        }
+        for dim in [1usize, 7, 8, 15, 16, 31, 128, 1536] {
+            for _ in 0..20 {
+                let a: Vec<f32> = (0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect();
+                let b: Vec<f32> = (0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect();
+                let expected = naive::distance(DistanceMetric::Cosine, &a, &b);
+                let qn = naive::cosine_query_norm(&a);
+                for k in &kernels {
+                    let got = k.distance_with_query_norm(DistanceMetric::Cosine, &a, &b, Some(qn));
+                    assert_kernels_close(DistanceMetric::Cosine, dim, expected, got);
+                }
+                // Top-level dispatch with the cached norm matches the
+                // uncached dispatch within the same tolerance.
+                let got = super::distance_with_query_norm(
+                    DistanceMetric::Cosine,
+                    &a,
+                    &b,
+                    Some(qn),
+                );
+                assert_kernels_close(DistanceMetric::Cosine, dim, expected, got);
+            }
+        }
+        // Zero-vector and empty edge cases keep the uncached semantics.
+        for (a, b) in [
+            (vec![0.0f32; 8], vec![1.0f32; 8]),
+            (vec![1.0f32; 8], vec![0.0f32; 8]),
+            (vec![0.0f32; 8], vec![0.0f32; 8]),
+        ] {
+            let expected = naive::distance(DistanceMetric::Cosine, &a, &b);
+            let qn = naive::cosine_query_norm(&a);
+            for k in &kernels {
+                let got = k.distance_with_query_norm(DistanceMetric::Cosine, &a, &b, Some(qn));
+                assert_eq!(got, expected, "zero-norm cached path diverged");
+            }
+        }
+        // Non-Cosine metrics ignore the norm and stay exact.
+        let a = [0.1f32, 0.2, 0.3, 0.4];
+        let b = [0.5f32, 0.6, 0.7, 0.8];
+        for metric in [DistanceMetric::Euclid, DistanceMetric::Dot, DistanceMetric::Manhattan] {
+            let expected = naive::distance(metric, &a, &b);
+            for k in &kernels {
+                let got = k.distance_with_query_norm(metric, &a, &b, Some(1.0));
+                assert_kernels_close(metric, 4, expected, got);
             }
         }
     }

@@ -226,6 +226,35 @@ pub unsafe extern "C" fn simvec_drain_pending(
     })
 }
 
+/// Open or close the bulk-load window for a dense collection.
+///
+/// While open, fresh slots stay in `pending` without incremental graph
+/// work and post-mutation maintenance scheduling is skipped.
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `collection` must be a valid null-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_set_bulk_loading(
+    engine: *mut simvec_engine_t,
+    collection: *const c_char,
+    enabled: c_int,
+) -> c_int {
+    guard(engine, |handle| {
+        let collection = match input_str(collection) {
+            Ok(collection) => collection,
+            Err(code) => return handle.fail_code(code, "invalid collection name".to_string()),
+        };
+        match handle
+            .engine
+            .set_bulk_loading(collection, enabled != 0)
+        {
+            Ok(()) => handle.ok(),
+            Err(err) => handle.fail(&err),
+        }
+    })
+}
+
 /// Operational metrics snapshot as JSON.
 ///
 /// # Safety

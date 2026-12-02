@@ -376,11 +376,12 @@ impl NamedStore {
                     let mut hits: Vec<(f32, u32)> = Vec::new();
                     let mut rounds = 0usize;
                     let mut kept = 0usize;
+                    let dense_query_norm = crate::distance::query_norm_for_search(metric, values);
                     loop {
                         hits = match if quant_exact {
-                            index.probe_exact(values, ef, k, access)
+                            index.probe_exact(values, ef, k, access, dense_query_norm)
                         } else {
-                            index.probe(values, ef, k, access)
+                            index.probe(values, ef, k, access, dense_query_norm)
                         } {
                             Ok(h) => h,
                             Err(_) => break,

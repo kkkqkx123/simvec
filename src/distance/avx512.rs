@@ -200,6 +200,54 @@ pub unsafe fn distance_cosine(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// Cosine distance with a precomputed query norm (ZMM).
+///
+/// Equivalent to [`distance_cosine`] with `|q|` hoisted out of the loop.
+/// Accumulates only dot + candidate norm, saving one of three reductions.
+///
+/// # Safety
+/// Same preconditions as [`distance_cosine`].
+#[target_feature(enable = "avx512f,avx512dq,avx2")]
+pub unsafe fn distance_cosine_with_query_norm(a: &[f32], b: &[f32], query_norm: f32) -> f32 {
+    unsafe {
+        let mut acc_dot = _mm512_setzero_ps();
+        let mut acc_nb = _mm512_setzero_ps();
+        let mut i = 0;
+        let len = a.len();
+        while i + 16 <= len {
+            if i + 64 < len {
+                _mm_prefetch(a.as_ptr().add(i + 64) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(b.as_ptr().add(i + 64) as *const i8, _MM_HINT_T0);
+            }
+            let av = _mm512_loadu_ps(a.as_ptr().add(i));
+            let bv = _mm512_loadu_ps(b.as_ptr().add(i));
+            acc_dot = _mm512_fmadd_ps(av, bv, acc_dot);
+            acc_nb = _mm512_fmadd_ps(bv, bv, acc_nb);
+            i += 16;
+        }
+        let mut dot_extra = 0.0f32;
+        let mut nb_extra = 0.0f32;
+        if i + 8 <= len {
+            let av8 = _mm256_loadu_ps(a.as_ptr().add(i));
+            let bv8 = _mm256_loadu_ps(b.as_ptr().add(i));
+            dot_extra += horizontal_sum256(_mm256_mul_ps(av8, bv8));
+            nb_extra += horizontal_sum256(_mm256_mul_ps(bv8, bv8));
+            i += 8;
+        }
+        let mut dot = horizontal_sum512(acc_dot) + dot_extra;
+        let mut norm_b = horizontal_sum512(acc_nb) + nb_extra;
+        for j in i..len {
+            dot += a[j] * b[j];
+            norm_b += b[j] * b[j];
+        }
+        let denom = query_norm * norm_b.sqrt();
+        if denom == 0.0 {
+            return 1.0;
+        }
+        1.0 - (dot / denom).clamp(-1.0, 1.0)
+    }
+}
+
 /// Manhattan distance (dual-accumulator, 32-wide main loop).
 ///
 /// # Safety

@@ -176,6 +176,40 @@ define_kernels! {
     }
 }
 
+impl Kernel {
+    /// Cosine distance with a precomputed query norm; other metrics ignore
+    /// `query_norm` and use the regular path. Only the `Cosine + Some(norm)`
+    /// combination takes the cached branch, so the dispatch table gains one
+    /// branch without changing its structure (same variant list, same
+    /// ranking in `IMPLS`).
+    #[inline]
+    pub fn distance_with_query_norm(
+        self,
+        metric: DistanceMetric,
+        a: &[f32],
+        b: &[f32],
+        query_norm: Option<f32>,
+    ) -> f32 {
+        if metric != DistanceMetric::Cosine {
+            return self.distance(metric, a, b);
+        }
+        let Some(qn) = query_norm else {
+            return self.distance(metric, a, b);
+        };
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => unsafe { super::avx2::distance_cosine_with_query_norm(a, b, qn) },
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx512 => unsafe { super::avx512::distance_cosine_with_query_norm(a, b, qn) },
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => unsafe { super::neon::distance_cosine_with_query_norm(a, b, qn) },
+            #[cfg(feature = "simd_portable")]
+            Kernel::Portable => super::portable::distance_cosine_with_query_norm(a, b, qn),
+            Kernel::Naive => super::naive::distance_cosine_with_query_norm(a, b, qn),
+        }
+    }
+}
+
 /// Preference-ordered kernel table, generated in declaration order of
 /// `define_kernels!` (Avx2 > Avx512 > Neon > Portable? > Naive; per-arch
 /// cfgs drop the inapplicable entries).

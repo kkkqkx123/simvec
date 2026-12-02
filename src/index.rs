@@ -136,6 +136,8 @@ pub(crate) struct IvfSearchContext<'a> {
     pub slot_base: u32,
     pub filter_mask: Option<&'a BitVec>,
     pub dtype_meta: crate::storage::vectors::VectorDtypeMeta,
+    /// Precomputed `|query|` for Cosine, computed once per search.
+    pub query_norm: Option<f32>,
 }
 
 /// In-memory IVFFlat index for one collection.
@@ -460,7 +462,12 @@ impl IvfIndex {
                 )
                 .ok()
                 .flatten()?;
-                let dist = crate::distance::distance(self.metric, query, &v);
+                let dist = crate::distance::distance_with_query_norm(
+                    self.metric,
+                    query,
+                    &v,
+                    ctx.query_norm,
+                );
                 Some((crate::distance::to_score(self.metric, dist), global))
             })
             .collect();

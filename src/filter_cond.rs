@@ -58,6 +58,22 @@ impl std::fmt::Display for PointId {
     }
 }
 
+impl PointId {
+    /// Borrowed key conversion for the search tail: numeric ids parse
+    /// without allocating, UUIDs allocate once. Same normalization as
+    /// `From<String>`/`From<&str>` (numeric strings become `Num`), but the
+    /// intermediate `String` is skipped so k=100 result assembly pays one
+    /// allocation per UUID instead of one per hit.
+    #[inline]
+    pub fn from_key_str(s: &str) -> Self {
+        if let Ok(n) = s.parse::<u64>() {
+            Self::Num(n)
+        } else {
+            Self::Uuid(s.to_owned())
+        }
+    }
+}
+
 /// Declared schema of an indexed payload field.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema,

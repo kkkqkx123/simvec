@@ -32,6 +32,7 @@ impl CollectionStore {
             .offset
             .unwrap_or(0)
             .saturating_add(query.effective_limit());
+        let query_norm = crate::distance::query_norm_for_search(metric, query.primary_vector());
         let heap: BinaryHeap<std::cmp::Reverse<ScoredSlot>> = (0..next_slot as u32)
             .into_par_iter()
             .filter(|s| !snap.tombstones.bit(*s as usize))
@@ -44,6 +45,7 @@ impl CollectionStore {
                         k,
                         metric,
                         query,
+                        query_norm,
                         &SearchSnapshot {
                             dim: snap.dim,
                             segment_slots: snap.segment_slots,
@@ -116,6 +118,7 @@ impl CollectionStore {
         k: usize,
         metric: crate::types::DistanceMetric,
         query: &SearchQuery,
+        query_norm: Option<f32>,
         snap: &SearchSnapshot<'_>,
     ) {
         let SearchSnapshot {
@@ -134,10 +137,10 @@ impl CollectionStore {
             }
         }
         if let Some(filter) = &query.filter {
-            let Some(id) = Keys::read_key(keysnap, slot as usize)
+            let Some(id) = Keys::read_key_str(keysnap, slot as usize)
                 .ok()
                 .flatten()
-                .map(PointId::from)
+                .map(PointId::from_key_str)
             else {
                 return;
             };
@@ -162,7 +165,12 @@ impl CollectionStore {
         else {
             return;
         };
-        let dist = crate::distance::distance(metric, query.primary_vector(), &v);
+        let dist = crate::distance::distance_with_query_norm(
+            metric,
+            query.primary_vector(),
+            &v,
+            query_norm,
+        );
         let score = crate::distance::to_score(metric, dist);
         let item = ScoredSlot { score, slot };
         if heap.len() < k {

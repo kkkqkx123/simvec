@@ -59,6 +59,24 @@ pub(crate) trait VectorAccess: Sync {
         Some(crate::distance::distance(metric, query, &v))
     }
 
+    /// Cosine fast path with a precomputed query norm (one norm per search
+    /// instead of one per candidate). Default delegates to [`Self::distance_to`]
+    /// so sources without a scratch override keep exact behavior; mmap and
+    /// named blob sources override this to route the candidate side through
+    /// the per-kernel cached-norm loop with zero extra allocation.
+    fn distance_to_with_query_norm(
+        &self,
+        global_slot: u64,
+        query: &[f32],
+        query_norm: Option<f32>,
+        metric: crate::types::DistanceMetric,
+    ) -> Option<f32> {
+        let v = self.get(global_slot)?;
+        Some(crate::distance::distance_with_query_norm(
+            metric, query, &v, query_norm,
+        ))
+    }
+
     /// Internal distance between two *stored* vectors. Returns `None` when
     /// either slot is absent.
     ///
@@ -167,6 +185,34 @@ impl VectorAccess for MmapVectorAccess<'_> {
             let mut pair = cell.borrow_mut();
             self.decode_into(global_slot, &mut pair.0)?;
             Some(crate::distance::distance(metric, query, &pair.0))
+        })
+    }
+
+    fn distance_to_with_query_norm(
+        &self,
+        global_slot: u64,
+        query: &[f32],
+        query_norm: Option<f32>,
+        metric: crate::types::DistanceMetric,
+    ) -> Option<f32> {
+        if query_norm.is_none() {
+            return self.distance_to(global_slot, query, metric);
+        }
+        if self.dtype.dtype == crate::types::VectorDataType::F32 {
+            let v = Vectors::read_slot(self.segments, global_slot, self.segment_slots, self.dim)?;
+            return Some(crate::distance::distance_with_query_norm(
+                metric, query, v, query_norm,
+            ));
+        }
+        MMAP_SCRATCH.with(|cell| {
+            let mut pair = cell.borrow_mut();
+            self.decode_into(global_slot, &mut pair.0)?;
+            Some(crate::distance::distance_with_query_norm(
+                metric,
+                query,
+                &pair.0,
+                query_norm,
+            ))
         })
     }
 

@@ -22,6 +22,7 @@ impl HnswIndex {
         segment_slots: u32,
         slot: u32,
         slot_base: u32,
+        query_norm: Option<f32>,
     ) -> Option<f32> {
         let global = slot + slot_base;
         if let Some(q) = qctx {
@@ -38,7 +39,9 @@ impl HnswIndex {
         // Route through the access source so typed named spaces can decode
         // into a reused scratch inside this call (zero per-candidate alloc);
         // dense mmap keeps its zero-copy borrow via the default impl.
-        access.distance_to(global as u64, query, self.metric)
+        // Cosine reuses the per-search query norm (one norm per search
+        // instead of one per candidate); other metrics ignore it.
+        access.distance_to_with_query_norm(global as u64, query, query_norm, self.metric)
     }
 
     /// Greedy descent with `ef = 1`: repeatedly move to the closest neighbor
@@ -53,6 +56,7 @@ impl HnswIndex {
         segment_slots: u32,
         qctx: Option<&HnswQuantCtx<'_>>,
         slot_base: u32,
+        query_norm: Option<f32>,
     ) -> Cand {
         let mut best = start;
         loop {
@@ -68,9 +72,15 @@ impl HnswIndex {
                 buf.extend_from_slice(&node.layer(layer).read());
                 let mut improved = false;
                 for &slot in buf.iter() {
-                    let Some(dist) =
-                        self.cand_dist(query, qctx, access, segment_slots, slot, slot_base)
-                    else {
+                    let Some(dist) = self.cand_dist(
+                        query,
+                        qctx,
+                        access,
+                        segment_slots,
+                        slot,
+                        slot_base,
+                        query_norm,
+                    ) else {
                         continue;
                     };
                     if (Cand { dist, slot }).cmp(&best) == std::cmp::Ordering::Less {
@@ -223,6 +233,7 @@ impl HnswIndex {
                     ctx.segment_slots,
                     slot,
                     ctx.slot_base,
+                    ctx.query_norm,
                 ) else {
                     continue;
                 };
@@ -278,6 +289,7 @@ impl HnswIndex {
             ctx.segment_slots,
             entry.slot,
             ctx.slot_base,
+            ctx.query_norm,
         ) else {
             return Ok(Vec::new());
         };
@@ -296,6 +308,7 @@ impl HnswIndex {
                 ctx.segment_slots,
                 ctx.quant.as_ref(),
                 ctx.slot_base,
+                ctx.query_norm,
             );
             lc -= 1;
         }
@@ -342,6 +355,7 @@ impl HnswIndex {
             ctx.segment_slots,
             entry.slot,
             ctx.slot_base,
+            ctx.query_norm,
         ) else {
             return Ok(Vec::new());
         };
@@ -360,6 +374,7 @@ impl HnswIndex {
                 ctx.segment_slots,
                 ctx.quant.as_ref(),
                 ctx.slot_base,
+                ctx.query_norm,
             );
             lc -= 1;
         }

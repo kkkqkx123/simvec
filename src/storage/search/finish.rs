@@ -25,6 +25,7 @@ impl CollectionStore {
             return candidates;
         }
         let metric = self.inner.read().meta.distance;
+        let query_norm = crate::distance::query_norm_for_search(metric, query.primary_vector());
         let scored: Vec<(f32, u32)> = pending
             .par_iter()
             .copied()
@@ -43,7 +44,12 @@ impl CollectionStore {
                 )
                 .ok()
                 .flatten()?;
-                let dist = crate::distance::distance(metric, query.primary_vector(), &v);
+                let dist = crate::distance::distance_with_query_norm(
+                    metric,
+                    query.primary_vector(),
+                    &v,
+                    query_norm,
+                );
                 Some((crate::distance::to_score(metric, dist), s))
             })
             .collect();
@@ -74,14 +80,15 @@ impl CollectionStore {
             ..
         } = snap;
         // 2. Post-filter on payload, against the snapshots taken by the
-        // caller (one compaction generation).
+        // caller (one compaction generation). Borrowed key read avoids one
+        // `String` per candidate; numeric ids convert without allocating.
         if let Some(filter) = &query.filter {
             let mut kept = Vec::with_capacity(candidates.len());
             for (score, slot) in candidates {
-                let key = Keys::read_key(keysnap, slot as usize)?.ok_or_else(|| {
+                let key = Keys::read_key_str(keysnap, slot as usize)?.ok_or_else(|| {
                     VectorSearchError::CorruptData(format!("slot {slot} has no key"))
                 })?;
-                let id = PointId::from(key);
+                let id = PointId::from_key_str(key);
                 let payload = match payload_view {
                     Some(ps) => ps.get(slot)?,
                     None => self.read_payload_at(slot)?,
@@ -155,19 +162,22 @@ impl CollectionStore {
         };
 
         // 5. Assemble results against the same snapshots the scan used.
+        // Borrowed key read plus pre-sized output: k=100 pays no per-hit
+        // `String` for numeric ids and no result `Vec` regrowth.
         let with_payload = query
             .with_payload
             .unwrap_or(crate::types::DEFAULT_WITH_PAYLOAD);
         let with_vector = query.with_vector.unwrap_or(false);
-        let mut results = Vec::new();
-        for (score, slot) in top
+        let page: Vec<(f32, u32)> = top
             .into_iter()
             .skip(query.offset.unwrap_or(0))
             .take(query.limit)
-        {
-            let key = Keys::read_key(keysnap, slot as usize)?
+            .collect();
+        let mut results = Vec::with_capacity(page.len());
+        for (score, slot) in page {
+            let key = Keys::read_key_str(keysnap, slot as usize)?
                 .ok_or_else(|| VectorSearchError::CorruptData(format!("slot {slot} has no key")))?;
-            let mut result = SearchResult::new(PointId::from(key), score);
+            let mut result = SearchResult::new(PointId::from_key_str(key), score);
             if with_payload {
                 let payload = match payload_view {
                     Some(ps) => ps.get(slot)?,

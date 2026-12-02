@@ -143,7 +143,9 @@ impl CollectionStore {
             quant_candidates
         } else {
             // Rerank with exact distances for guaranteed recall of the
-            // visible top-k.
+            // visible top-k. The per-search query norm is reused here as
+            // well; scores still come from authoritative vectors.
+            let query_norm = crate::distance::query_norm_for_search(metric, query.primary_vector());
             let mut reranked: Vec<(f32, u32)> = Vec::with_capacity(quant_candidates.len());
             for (_, slot) in quant_candidates {
                 let Some(v) = Vectors::read_slot_cow(
@@ -158,7 +160,12 @@ impl CollectionStore {
                 else {
                     continue;
                 };
-                let dist = crate::distance::distance(metric, query.primary_vector(), &v);
+                let dist = crate::distance::distance_with_query_norm(
+                    metric,
+                    query.primary_vector(),
+                    &v,
+                    query_norm,
+                );
                 let score = crate::distance::to_score(metric, dist);
                 reranked.push((score, slot));
             }
@@ -216,10 +223,10 @@ impl CollectionStore {
         // equality filters this double-checks but keeps correctness simple; the
         // bitmap already eliminated most non-matching slots cheaply.
         if let Some(filter) = &query.filter {
-            let Some(id) = Keys::read_key(snap.keysnap, slot as usize)
+            let Some(id) = Keys::read_key_str(snap.keysnap, slot as usize)
                 .ok()
                 .flatten()
-                .map(PointId::from)
+                .map(PointId::from_key_str)
             else {
                 return;
             };

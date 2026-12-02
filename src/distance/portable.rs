@@ -48,6 +48,11 @@ pub fn distance_cosine(a: &[f32], b: &[f32]) -> f32 {
     naive::distance_cosine(a, b)
 }
 
+/// Delegates to naive; cached-norm variant for the query-norm fast path.
+pub fn distance_cosine_with_query_norm(a: &[f32], b: &[f32], query_norm: f32) -> f32 {
+    naive::distance_cosine_with_query_norm(a, b, query_norm)
+}
+
 /// Delegates to naive; replace with `std::simd` or `wide` when the
 /// toolchain allows it.
 pub fn distance_l1(a: &[f32], b: &[f32]) -> f32 {

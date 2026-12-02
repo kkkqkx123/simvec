@@ -216,6 +216,7 @@ impl FrozenHnsw {
         segment_slots: u32,
         slot: u32,
         slot_base: u32,
+        query_norm: Option<f32>,
     ) -> Option<f32> {
         let global = slot + slot_base;
         if let Some(q) = qctx {
@@ -229,7 +230,7 @@ impl FrozenHnsw {
                 q.query, code,
             ));
         }
-        access.distance_to(global as u64, query, self.metric)
+        access.distance_to_with_query_norm(global as u64, query, query_norm, self.metric)
     }
 
     /// Copy one adjacency list into the per-thread scratch buffer. The
@@ -267,6 +268,7 @@ impl FrozenHnsw {
         segment_slots: u32,
         qctx: Option<&HnswQuantCtx<'_>>,
         slot_base: u32,
+        query_norm: Option<f32>,
     ) -> Cand {
         let mut best = start;
         loop {
@@ -283,9 +285,15 @@ impl FrozenHnsw {
                 }
                 let mut improved = false;
                 for &slot in buf.iter() {
-                    let Some(dist) =
-                        self.cand_dist(query, qctx, access, segment_slots, slot, slot_base)
-                    else {
+                    let Some(dist) = self.cand_dist(
+                        query,
+                        qctx,
+                        access,
+                        segment_slots,
+                        slot,
+                        slot_base,
+                        query_norm,
+                    ) else {
                         continue;
                     };
                     if (Cand { dist, slot }).cmp(&best) == std::cmp::Ordering::Less {
@@ -377,6 +385,7 @@ impl FrozenHnsw {
                     ctx.segment_slots,
                     slot,
                     ctx.slot_base,
+                    ctx.query_norm,
                 ) else {
                     continue;
                 };
@@ -442,6 +451,7 @@ impl FrozenHnsw {
             ctx.segment_slots,
             slot,
             ctx.slot_base,
+            ctx.query_norm,
         ) else {
             return Ok(Vec::new());
         };
@@ -457,6 +467,7 @@ impl FrozenHnsw {
                 ctx.segment_slots,
                 ctx.quant.as_ref(),
                 ctx.slot_base,
+                ctx.query_norm,
             );
             lc -= 1;
         }
@@ -495,6 +506,7 @@ impl FrozenHnsw {
             ctx.segment_slots,
             slot,
             ctx.slot_base,
+            ctx.query_norm,
         ) else {
             return Ok(Vec::new());
         };
@@ -510,6 +522,7 @@ impl FrozenHnsw {
                 ctx.segment_slots,
                 ctx.quant.as_ref(),
                 ctx.slot_base,
+                ctx.query_norm,
             );
             lc -= 1;
         }
@@ -636,6 +649,7 @@ mod tests {
             slot_base: 0,
             filter_mask: None,
             quant: None,
+            query_norm: None,
         };
         for center in [[0.0f32; DIM], [50.0; DIM], vectors[3].clone().try_into().unwrap()] {
             let want = heap.probe_candidates(&center, 24, 10, &ctx).unwrap();
@@ -682,6 +696,7 @@ mod tests {
             slot_base: 0,
             filter_mask: None,
             quant: None,
+            query_norm: None,
         };
         let center = [0.0f32; DIM];
         let want = frozen.probe_candidates(&center, 24, 10, &ctx).unwrap();

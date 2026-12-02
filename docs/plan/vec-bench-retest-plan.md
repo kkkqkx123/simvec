@@ -43,17 +43,17 @@
 
 ## 3. 冒烟矩阵（子集，先行，全部通过才进全量）
 
-`--max-train 2000 --max-queries 10`，-k 保持 100。子集 recall 恒为
-0.034（真值含子集外 id，三后端一致），只看完成性。状态：6/6 通过。
+`--max-train 2000 --max-queries 10`，-k 保持 100。子集 recall 只看完成性，
+不与全量比较。实测记录见 `docs/archive/vec-bench-retest-results-20261201.md` §1。
 
-| 后端 | 参数 | 结果 |
+| 后端 | 参数 | 目的 |
 |---|---|---|
-| simvec | flat | 通过（插入 5 s） |
-| simvec | hnsw + ef64 | 通过 |
-| qdrant 本地 | 默认 | 通过（插入 289 s，再次确认 7 vec/s 量级） |
-| qdrant 服务端 | m8/ec32 + ef32 | 通过（插入 4.4 s，为本地 65 倍，mode 落盘） |
-| pgvector | 默认 | 通过（插入 0.7 s） |
-| pgvector | workers 旋钮 | 通过（SET 路径无报错） |
+| simvec | flat | 流程冒烟 |
+| simvec | hnsw + ef64 | 查询参数透传冒烟 |
+| qdrant 本地 | 默认 | 形态确认（全量不再跑） |
+| qdrant 服务端 | m8/ec32 + ef32 | 服务端路径冒烟，确认 mode 落盘 |
+| pgvector | 默认 | 流程冒烟 |
+| pgvector | workers 旋钮 | 会话 SET 路径冒烟 |
 
 ## 4. 全量矩阵（openai 50k，`--max-queries 100`）
 
@@ -75,20 +75,5 @@ qdrant 本地全量不再跑（已有 2 小时参考值，形态上被服务端�
 - 冒烟 6 项全过才启动全量；任一失败先修后重冒烟。
 - 全量结果 `max_train` 为 null，`inserted` 50000，参数落盘齐全。
 - 数字只用于本机相对比较（曲线斜率、加速比），不跨机器。
-
-## 6. 全量复测结果（openai 50k，100 查询）
-
-| 后端 | 参数 | 插入 | 构建 | recall | p50 |
-|---|---|---|---|---|---|
-| simvec | hnsw + ef256 | 375 s | 73 s | 1.0 | 56 ms |
-| pgvector | 默认 + workers（1GB/4） | 12 s | 64 s | 0.9867 | 14 ms |
-| qdrant 服务端 | 默认 + ef128 | 65 s（774 vec/s，为本地 110 倍） | 25 s | 0.9932 | 11 ms |
-
-结论：
-
-- simvec ef128→ef256：p50 46 ms→56 ms，recall 保持 1.0，曲线平坦，
-  符合瓶颈分析“此规模下遍历非主导”的判断。
-- pgvector workers 旋钮：构建 282 s→64 s（4.4 倍），recall 0.993→0.9867
-  略降（并行建图质量差异，100 查询下统计更稳），时间换召回的斜率成立。
-- qdrant 服务端确认可用：插入为本地模式 110 倍，查询 p50 11 ms 全场最低；
-  本地模式不再用于全量。
+- 实测数字一律写入 `docs/archive/vec-bench-retest-results-*.md` 并关联
+  `vec-bench/results-devs/` 原始 JSON，不回写本计划文档。

@@ -73,6 +73,10 @@ pub(crate) struct HnswSearchContext<'a> {
     pub slot_base: u32,
     pub filter_mask: Option<&'a BitVec>,
     pub quant: Option<HnswQuantCtx<'a>>,
+    /// Precomputed `|query|` for Cosine, computed once per search and reused
+    /// for every visited candidate (`None` for other metrics or when the
+    /// caller did not precompute). Quantized traversal ignores it.
+    pub query_norm: Option<f32>,
 }
 
 /// Per-thread reusable working sets for the search hot path.

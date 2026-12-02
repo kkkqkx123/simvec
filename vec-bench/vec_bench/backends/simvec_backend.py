@@ -31,7 +31,20 @@ class SimvecBackend(Backend):
     def params(self) -> dict:
         index = dict(self._index_params) or {"type": "hnsw"}
         index.setdefault("type", "hnsw")
-        return {"index": index, "search": dict(self._search_params)}
+        return {
+            "index": index,
+            "search": dict(self._search_params),
+            "bulk_load": bool(getattr(self, "_bulk_load", False)),
+        }
+
+    def set_bulk_loading(self, enabled: bool) -> None:
+        self._bulk_load = bool(enabled)
+        setter = getattr(self._engine, "set_bulk_loading", None)
+        if setter is not None and self._engine is not None:
+            setter(self._collection, bool(enabled))
+
+    def set_search_params(self, params: dict) -> None:
+        self._search_params = dict(params or {})
 
     def setup(self, dim: int, metric: str, drop_old: bool) -> None:
         if self._workdir.exists():
@@ -103,6 +116,10 @@ class SimvecBackend(Backend):
         return {"quantization_config": self._quantization}
 
     def insert(self, ids: list[int], vectors: np.ndarray) -> int:
+        raw = getattr(self._engine, "upsert_batch_raw", None)
+        if raw is not None:
+            raw(self._collection, [str(int(i)) for i in ids], vectors)
+            return len(ids)
         points = [
             {"id": str(int(i)), "vector": row.tolist()}
             for i, row in zip(ids, vectors)
@@ -121,11 +138,15 @@ class SimvecBackend(Backend):
         ef_search = self._search_params.get("ef_search")
         nprobe = self._search_params.get("nprobe")
         if ef_search is None and nprobe is None:
-            hits = self._engine.search_vector(self._collection, query.tolist(), k)
+            hits = self._engine.search_vector(
+                self._collection, query, k, with_payload=False, with_vector=False
+            )
             return [int(h["id"]) for h in hits]
         q: dict = {
             "vectors": [{"space": "", "data": {"Dense": query.tolist()}}],
             "limit": k,
+            "with_payload": False,
+            "with_vector": False,
             "search_mode": {"KNN": {"k": k, "ef_search": ef_search}},
         }
         if nprobe is not None:

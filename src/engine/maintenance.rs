@@ -73,6 +73,12 @@ impl LocalVectorEngine {
         Ok(())
     }
 
+    /// Open or close the bulk-load window for a dense collection.
+    pub fn set_bulk_loading(&self, collection: &str, enabled: bool) -> Result<()> {
+        self.store(collection)?.set_bulk_loading(enabled);
+        Ok(())
+    }
+
     /// Durability state of a collection. Dense stores report per-segment water
     /// marks in `segments`; named/kind stores instead report real per-space
     /// state in `by_space` — no more hardcoded `healthy/lsn=0`.
@@ -205,6 +211,16 @@ impl LocalVectorEngine {
     /// incrementally repair the HNSW graph if it has stale references to
     /// tombstoned slots.
     pub(super) fn after_mutation(&self, collection: &str, store: &Arc<CollectionStore>) {
+        // Bulk-load window keeps WAL checkpoints (full suppression lets the
+        // log grow, proven by the vec-bench retest) and only suppresses
+        // drain/build work: incremental graph inserts are already skipped by
+        // the store, so scheduling them here would only contend with the
+        // load. Compaction and repair are deferred to the explicit optimize
+        // after the window closes.
+        if store.is_bulk_loading() {
+            self.maybe_schedule_checkpoint(collection, store);
+            return;
+        }
         self.maybe_schedule_drain(collection, store);
         // Repair HNSW references to tombstoned slots in batches: the sweep
         // takes `build_mutex` and walks every segment, while
@@ -674,6 +690,11 @@ pub(super) fn maintenance_sweep(
         let Some(store) = handle.as_dense() else {
             continue;
         };
+        // Bulk-load window defers all builds to the explicit optimize;
+        // check before consuming the rebuild flag so it survives the window.
+        if store.is_bulk_loading() {
+            continue;
+        }
         // Compaction invalidated a previously published index: restore it
         // regardless of promotion switches.
         if store.take_needs_rebuild() {
@@ -698,6 +719,11 @@ pub(super) fn sweep_ivf(
     bulk: &Sender<MaintenanceJob>,
     in_flight: &Arc<Mutex<HashSet<String>>>,
 ) {
+    // Bulk-load window defers builds to the explicit optimize after the
+    // window closes; checkpoints still flow via `after_mutation`.
+    if store.is_bulk_loading() {
+        return;
+    }
     let Some(config) = store.ivf_config_opt() else {
         return;
     };
@@ -745,6 +771,9 @@ pub(super) fn sweep_hnsw(
     bulk: &Sender<MaintenanceJob>,
     in_flight: &Arc<Mutex<HashSet<String>>>,
 ) {
+    if store.is_bulk_loading() {
+        return;
+    }
     let Some(config) = store.hnsw_config_opt() else {
         return;
     };

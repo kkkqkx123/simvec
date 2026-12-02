@@ -144,6 +144,45 @@ mod imp {
         }
     }
 
+    /// Cosine distance with a precomputed query norm (NEON, 8-wide).
+    #[target_feature(enable = "neon")]
+    pub unsafe fn distance_cosine_with_query_norm(a: &[f32], b: &[f32], query_norm: f32) -> f32 {
+        unsafe {
+            let mut acc_dot0 = vdupq_n_f32(0.0);
+            let mut acc_nb0 = vdupq_n_f32(0.0);
+            let mut acc_dot1 = vdupq_n_f32(0.0);
+            let mut acc_nb1 = vdupq_n_f32(0.0);
+            let mut i = 0;
+            let len = a.len();
+            while i + 8 <= len {
+                if i + 32 < len {
+                    prefetch_l1(a.as_ptr().add(i + 32));
+                    prefetch_l1(b.as_ptr().add(i + 32));
+                }
+                let av0 = vld1q_f32(a.as_ptr().add(i));
+                let bv0 = vld1q_f32(b.as_ptr().add(i));
+                let av1 = vld1q_f32(a.as_ptr().add(i + 4));
+                let bv1 = vld1q_f32(b.as_ptr().add(i + 4));
+                acc_dot0 = vfmaq_f32(acc_dot0, av0, bv0);
+                acc_nb0 = vfmaq_f32(acc_nb0, bv0, bv0);
+                acc_dot1 = vfmaq_f32(acc_dot1, av1, bv1);
+                acc_nb1 = vfmaq_f32(acc_nb1, bv1, bv1);
+                i += 8;
+            }
+            let mut dot = vaddvq_f32(vaddq_f32(acc_dot0, acc_dot1));
+            let mut norm_b = vaddvq_f32(vaddq_f32(acc_nb0, acc_nb1));
+            for j in i..len {
+                dot += a[j] * b[j];
+                norm_b += b[j] * b[j];
+            }
+            let denom = query_norm * norm_b.sqrt();
+            if denom == 0.0 {
+                return 1.0;
+            }
+            1.0 - (dot / denom).clamp(-1.0, 1.0)
+        }
+    }
+
     /// Manhattan distance (NEON, dual-accumulator, 8-wide).
     #[target_feature(enable = "neon")]
     pub unsafe fn distance_l1(a: &[f32], b: &[f32]) -> f32 {
@@ -188,7 +227,10 @@ mod imp {
 }
 
 #[cfg(target_arch = "aarch64")]
-pub use imp::{distance, distance_cosine, distance_l1, distance_l2, inner_product};
+pub use imp::{
+    distance, distance_cosine, distance_cosine_with_query_norm, distance_l1, distance_l2,
+    inner_product,
+};
 
 #[cfg(not(target_arch = "aarch64"))]
 mod imp_fallback {
@@ -208,6 +250,9 @@ mod imp_fallback {
     pub fn distance_cosine(a: &[f32], b: &[f32]) -> f32 {
         naive::distance_cosine(a, b)
     }
+    pub fn distance_cosine_with_query_norm(a: &[f32], b: &[f32], query_norm: f32) -> f32 {
+        naive::distance_cosine_with_query_norm(a, b, query_norm)
+    }
     pub fn distance_l1(a: &[f32], b: &[f32]) -> f32 {
         naive::distance_l1(a, b)
     }
@@ -217,4 +262,7 @@ mod imp_fallback {
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-pub use imp_fallback::{distance, distance_cosine, distance_l1, distance_l2, inner_product};
+pub use imp_fallback::{
+    distance, distance_cosine, distance_cosine_with_query_norm, distance_l1, distance_l2,
+    inner_product,
+};

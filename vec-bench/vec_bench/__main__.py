@@ -8,7 +8,7 @@ import sys
 
 from .backends import BACKEND_NAMES, make_backend
 from .datasets import DATASETS, dataset_dir_name, download
-from .runner import run, save_result
+from .runner import run, run_sweep, save_result
 
 log = logging.getLogger("vec_bench")
 
@@ -38,6 +38,18 @@ def _parse_json_params(raw: str | None, flag: str) -> dict:
     return parsed
 
 
+def _parse_json_search_list(raw: str | None, flag: str) -> list[dict] | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"{flag} is not valid JSON: {e}")
+    if not isinstance(parsed, list) or not all(isinstance(item, dict) for item in parsed):
+        raise SystemExit(f"{flag} must be a JSON array of objects")
+    return parsed
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     from .runner import ensure_downloaded
 
@@ -51,8 +63,28 @@ def cmd_run(args: argparse.Namespace) -> int:
             "search_params": _parse_json_params(args.search_params, "--search-params"),
         },
     )
+    sweep = _parse_json_search_list(args.sweep_search_params, "--sweep-search-params")
     try:
         ensure_downloaded(args.dataset, args.data_root)
+        if sweep is not None:
+            results = run_sweep(
+                backend,
+                args.dataset,
+                args.data_root,
+                sweep,
+                k=args.k,
+                max_queries=args.max_queries,
+                max_train=args.max_train,
+                insert_batch=args.insert_batch,
+                warmup=args.warmup,
+                drop_old=not args.keep,
+                bulk_load=args.bulk_load,
+            )
+            for result in results:
+                path = save_result(result, args.out)
+                log.info("result written to %s", path)
+                print(result)
+            return 0
         result = run(
             backend,
             args.dataset,
@@ -63,6 +95,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             insert_batch=args.insert_batch,
             warmup=args.warmup,
             drop_old=not args.keep,
+            bulk_load=args.bulk_load,
         )
     finally:
         close = getattr(backend, "close", None)
@@ -113,6 +146,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--search-params", default=None,
                        help="backend-specific query parameters as a JSON object, "
                             "e.g. '{\"ef_search\": 128}'")
+    p_run.add_argument("--sweep-search-params", default=None,
+                       help="insert once then time each query config: a JSON array of "
+                            "search-params objects, e.g. '[{}, {\"ef_search\": 128}]'")
+    p_run.add_argument("--bulk-load", action="store_true",
+                       help="simvec only: suppress background maintenance during inserts, "
+                            "then build once (insert timing excludes the build)")
     p_run.set_defaults(func=cmd_run)
     return parser
 

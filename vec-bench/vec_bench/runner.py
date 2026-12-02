@@ -102,6 +102,7 @@ def run(
     insert_batch: int = 1000,
     warmup: int = 50,
     drop_old: bool = True,
+    bulk_load: bool = False,
 ) -> dict:
     """Run the full insert -> optimize -> search benchmark for one backend."""
     ds_dir = ensure_downloaded(name, data_root)
@@ -110,11 +111,17 @@ def run(
 
     # ---- insert phase ----
     backend.setup(dim, metric, drop_old=drop_old)
+    if bulk_load:
+        backend.set_bulk_loading(True)
     inserted = 0
     t0 = time.perf_counter()
-    for ids, vecs in _iter_train_vectors(ds_dir, meta["file_count"], insert_batch,
-                                          max_train):
-        inserted += backend.insert(ids, vecs)
+    try:
+        for ids, vecs in _iter_train_vectors(ds_dir, meta["file_count"], insert_batch,
+                                              max_train):
+            inserted += backend.insert(ids, vecs)
+    finally:
+        if bulk_load:
+            backend.set_bulk_loading(False)
     insert_s = time.perf_counter() - t0
     log.info("inserted %d vectors in %.1fs (%.0f vec/s)",
              inserted, insert_s, inserted / insert_s if insert_s else 0.0)
@@ -150,6 +157,8 @@ def run(
         "metric": metric,
         "k": k,
         "max_train": max_train,
+        "bulk_load": bool(bulk_load or params.get("bulk_load", False)),
+        "insert_batch": insert_batch,
         "index_params": params.get("index", {}),
         "search_params": params.get("search", {}),
         **({"mode": params["mode"]} if "mode" in params else {}),
@@ -168,9 +177,99 @@ def run(
     }
 
 
+def run_sweep(
+    backend,
+    name: str,
+    data_root: pathlib.Path,
+    search_configs: list[dict],
+    *,
+    k: int = 100,
+    max_queries: int | None = None,
+    max_train: int | None = None,
+    insert_batch: int = 1000,
+    warmup: int = 50,
+    drop_old: bool = True,
+    bulk_load: bool = False,
+) -> list[dict]:
+    """Insert once, then time each query config in `search_configs`."""
+    ds_dir = ensure_downloaded(name, data_root)
+    meta = DATASETS[name]
+    dim, metric = meta["dim"], meta["metric"]
+
+    backend.setup(dim, metric, drop_old=drop_old)
+    if bulk_load:
+        backend.set_bulk_loading(True)
+    inserted = 0
+    t0 = time.perf_counter()
+    try:
+        for ids, vecs in _iter_train_vectors(ds_dir, meta["file_count"], insert_batch,
+                                              max_train):
+            inserted += backend.insert(ids, vecs)
+    finally:
+        if bulk_load:
+            backend.set_bulk_loading(False)
+    insert_s = time.perf_counter() - t0
+    log.info("sweep inserted %d vectors in %.1fs (%.0f vec/s)",
+             inserted, insert_s, inserted / insert_s if insert_s else 0.0)
+
+    t0 = time.perf_counter()
+    backend.optimize()
+    optimize_s = time.perf_counter() - t0
+
+    queries = read_queries(ds_dir)
+    if max_queries is not None:
+        queries = queries[:max_queries]
+    gt = read_ground_truth(ds_dir)
+
+    results: list[dict] = []
+    for sweep_index, search_params in enumerate(search_configs):
+        if hasattr(backend, "set_search_params"):
+            backend.set_search_params(search_params)
+        for q in queries[:warmup]:
+            backend.search(q, k)
+        recalls: list[float] = []
+        latencies: list[float] = []
+        t1 = time.perf_counter()
+        for qid, q in enumerate(queries):
+            tq = time.perf_counter()
+            result = backend.search(q, k)
+            latencies.append(time.perf_counter() - tq)
+            recalls.append(recall_at_k(result, gt.get(qid, []), k))
+        search_s = time.perf_counter() - t1
+        params = backend.params() if hasattr(backend, "params") else {}
+        results.append({
+            "backend": backend.name,
+            "dataset": name,
+            "metric": metric,
+            "k": k,
+            "max_train": max_train,
+            "bulk_load": bool(bulk_load or params.get("bulk_load", False)),
+            "insert_batch": insert_batch,
+            "index_params": params.get("index", {}),
+            "search_params": params.get("search", {}),
+            **({"mode": params["mode"]} if "mode" in params else {}),
+            "sweep_index": sweep_index,
+            "sweep_total": len(search_configs),
+            "num_queries": len(queries),
+            "inserted": inserted,
+            "insert_seconds": insert_s,
+            "insert_vec_per_s": inserted / insert_s if insert_s else 0.0,
+            "optimize_seconds": optimize_s,
+            "search_seconds": search_s,
+            "search_qps": len(queries) / search_s if search_s else 0.0,
+            "recall": {
+                "mean": float(np.mean(recalls)) if recalls else 0.0,
+                "min": float(np.min(recalls)) if recalls else 0.0,
+            },
+            "latency": summarize_latencies(latencies),
+        })
+    return results
+
+
 def save_result(result: dict, out_dir: pathlib.Path) -> pathlib.Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    path = out_dir / f"{result['backend']}-{result['dataset']}-{stamp}.json"
+    sweep = f"-sweep{result['sweep_index']}" if "sweep_index" in result else ""
+    path = out_dir / f"{result['backend']}-{result['dataset']}-{stamp}{sweep}.json"
     path.write_text(json.dumps(result, indent=2, ensure_ascii=False))
     return path

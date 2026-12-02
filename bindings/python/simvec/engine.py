@@ -175,6 +175,33 @@ class Engine:
             self._handle,
         )
 
+    def upsert_batch_raw(self, collection, ids, vectors):
+        import numpy as np
+
+        flat = np.ascontiguousarray(vectors, dtype=np.float32)
+        if flat.ndim == 1:
+            dim = int(flat.size) if len(ids) <= 1 else 0
+            flat = flat.ravel()
+        elif flat.ndim == 2:
+            dim = int(flat.shape[1])
+            flat = flat.ravel()
+        else:
+            raise ValueError("vectors must be a 1D or 2D float array")
+        if dim == 0 and len(ids) > 0:
+            raise ValueError("vectors must be a 2D float array with non-zero dim")
+        data, size = _vector_array(flat)
+        _check(
+            _lib.simvec_upsert_batch_raw(
+                self._handle,
+                _encode_str(collection),
+                _encode_json([str(i) for i in ids]),
+                data,
+                size,
+                dim,
+            ),
+            self._handle,
+        )
+
     def update_named_vectors(self, collection, point_id, vectors):
         _check(
             _lib.simvec_update_named_vectors(
@@ -488,6 +515,14 @@ class Engine:
     def drain_pending(self, collection):
         _check(
             _lib.simvec_drain_pending(self._handle, _encode_str(collection)),
+            self._handle,
+        )
+
+    def set_bulk_loading(self, collection, enabled):
+        _check(
+            _lib.simvec_set_bulk_loading(
+                self._handle, _encode_str(collection), int(bool(enabled))
+            ),
             self._handle,
         )
 

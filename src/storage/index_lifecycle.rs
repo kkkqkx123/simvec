@@ -427,7 +427,11 @@ impl CollectionStore {
                 // Before the first segment fills, the single growing graph
                 // still takes incremental inserts. Pending remains authoritative
                 // for search; a resident first segment materializes here so
-                // the insert runs on the heap graph.
+                // the insert runs on the heap graph. Bulk loads skip this
+                // incremental work and converge on the next explicit build.
+                if self.is_bulk_loading() {
+                    return;
+                }
                 if (slot as u64) < segment_slots as u64 {
                     let vsnap = files.vectors.snapshot();
                     let dtype = files.vectors.dtype_meta();
@@ -468,6 +472,9 @@ impl CollectionStore {
                 return;
             }
             self.pending.lock().push(slot);
+            if self.is_bulk_loading() {
+                return;
+            }
             if (slot as u64) < segment_slots as u64 {
                 let mut segments = (**ivf_segments).clone();
                 if let Some(target) = segments.iter_mut().find(|s| s.start == 0) {

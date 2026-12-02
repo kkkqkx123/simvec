@@ -36,3 +36,11 @@ class Backend(ABC):
     def params(self) -> dict:
         """Index/search parameters for this run; recorded into result JSON."""
         return {}
+
+    def set_bulk_loading(self, enabled: bool) -> None:
+        """Open or close the bulk-load window; no-op when unsupported."""
+        return None
+
+    def set_search_params(self, params: dict) -> None:
+        """Replace the query parameters for the next search pass."""
+        return None

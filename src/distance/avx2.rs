@@ -174,6 +174,59 @@ pub unsafe fn distance_cosine(a: &[f32], b: &[f32]) -> f32 {
     1.0 - (dot / denom).clamp(-1.0, 1.0)
 }
 
+/// Cosine distance with a precomputed query norm: dual-accumulator,
+/// 16-wide main loop accumulating only dot + candidate norm.
+///
+/// Equivalent to [`distance_cosine`] with `|q|` hoisted out of the loop
+/// (computed once per search via `naive::cosine_query_norm`). Saves one
+/// of the three accumulations per candidate with identical zero/non-finite
+/// semantics (no early return, `denom == 0.0` yields distance 1).
+///
+/// # Safety
+///
+/// Same preconditions as [`distance_cosine`].
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn distance_cosine_with_query_norm(a: &[f32], b: &[f32], query_norm: f32) -> f32 {
+    let mut acc_dot0 = _mm256_setzero_ps();
+    let mut acc_dot1 = _mm256_setzero_ps();
+    let mut acc_nb0 = _mm256_setzero_ps();
+    let mut acc_nb1 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 16 <= a.len() {
+        if i + 32 < a.len() {
+            _mm_prefetch(a.as_ptr().add(i + 32) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b.as_ptr().add(i + 32) as *const i8, _MM_HINT_T0);
+        }
+        let av0 = _mm256_loadu_ps(a.as_ptr().add(i));
+        let bv0 = _mm256_loadu_ps(b.as_ptr().add(i));
+        let av1 = _mm256_loadu_ps(a.as_ptr().add(i + 8));
+        let bv1 = _mm256_loadu_ps(b.as_ptr().add(i + 8));
+        acc_dot0 = _mm256_fmadd_ps(av0, bv0, acc_dot0);
+        acc_nb0 = _mm256_fmadd_ps(bv0, bv0, acc_nb0);
+        acc_dot1 = _mm256_fmadd_ps(av1, bv1, acc_dot1);
+        acc_nb1 = _mm256_fmadd_ps(bv1, bv1, acc_nb1);
+        i += 16;
+    }
+    let mut dot = horizontal_sum(_mm256_add_ps(acc_dot0, acc_dot1));
+    let mut norm_b = horizontal_sum(_mm256_add_ps(acc_nb0, acc_nb1));
+    if i + 8 <= a.len() {
+        let av = _mm256_loadu_ps(a.as_ptr().add(i));
+        let bv = _mm256_loadu_ps(b.as_ptr().add(i));
+        dot += horizontal_sum(_mm256_mul_ps(av, bv));
+        norm_b += horizontal_sum(_mm256_mul_ps(bv, bv));
+        i += 8;
+    }
+    for j in i..a.len() {
+        dot += a[j] * b[j];
+        norm_b += b[j] * b[j];
+    }
+    let denom = query_norm * norm_b.sqrt();
+    if denom == 0.0 {
+        return 1.0;
+    }
+    1.0 - (dot / denom).clamp(-1.0, 1.0)
+}
+
 /// Manhattan distance (dual-accumulator, 16-wide main loop).
 ///
 /// # Safety

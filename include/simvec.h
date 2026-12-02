@@ -431,6 +431,13 @@ int simvec_compact(struct simvec_engine_t *engine, const char *collection, uint6
 int simvec_drain_pending(struct simvec_engine_t *engine, const char *collection);
 
 /**
+ * Open or close the bulk-load window for a dense collection.
+ */
+int simvec_set_bulk_loading(struct simvec_engine_t *engine,
+                            const char *collection,
+                            int enabled);
+
+/**
  * Operational metrics snapshot as JSON.
  *
  * # Safety
@@ -674,6 +681,19 @@ int simvec_upsert(struct simvec_engine_t *engine,
 int simvec_upsert_batch(struct simvec_engine_t *engine,
                         const char *collection,
                         const char *points_json);
+
+/**
+ * Upsert dense vectors from a contiguous float buffer in one transaction.
+ *
+ * `ids_json` holds a JSON array of id strings with length `n`.
+ * `vectors` holds `n * dim` floats in row-major order.
+ */
+int simvec_upsert_batch_raw(struct simvec_engine_t *engine,
+                            const char *collection,
+                            const char *ids_json,
+                            const float *vectors,
+                            uintptr_t vectors_len,
+                            uintptr_t dim);
 
 /**
  * Delete one point by id; deleting a missing id is a no-op.

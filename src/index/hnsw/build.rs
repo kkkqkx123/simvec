@@ -276,7 +276,8 @@ impl HnswIndex {
             let Some(&start) = ep.first() else {
                 return;
             };
-            let best = self.greedy_step(vector, start, lc, access, segment_slots, None, slot_base);
+            let best =
+                self.greedy_step(vector, start, lc, access, segment_slots, None, slot_base, None);
             ep = vec![best];
             lc -= 1;
         }
@@ -295,6 +296,7 @@ impl HnswIndex {
                     slot_base,
                     filter_mask: None,
                     quant: None,
+                    query_norm: None,
                 },
             );
             let selected = self.select_neighbors(

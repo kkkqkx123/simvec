@@ -74,6 +74,18 @@ _lib.simvec_upsert.argtypes = [
 _lib.simvec_upsert.restype = ctypes.c_int
 _lib.simvec_upsert_batch.argtypes = [_engine_p, _c_str, _c_str]
 _lib.simvec_upsert_batch.restype = ctypes.c_int
+try:
+    _lib.simvec_upsert_batch_raw.argtypes = [
+        _engine_p,
+        _c_str,
+        _c_str,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+    ]
+    _lib.simvec_upsert_batch_raw.restype = ctypes.c_int
+except AttributeError:
+    pass
 _lib.simvec_delete.argtypes = [_engine_p, _c_str, _c_str]
 _lib.simvec_delete.restype = ctypes.c_int
 _lib.simvec_delete_batch.argtypes = [_engine_p, _c_str, _c_str]
@@ -195,6 +207,11 @@ _lib.simvec_compact.argtypes = [_engine_p, _c_str, ctypes.POINTER(ctypes.c_uint6
 _lib.simvec_compact.restype = ctypes.c_int
 _lib.simvec_drain_pending.argtypes = [_engine_p, _c_str]
 _lib.simvec_drain_pending.restype = ctypes.c_int
+try:
+    _lib.simvec_set_bulk_loading.argtypes = [_engine_p, _c_str, ctypes.c_int]
+    _lib.simvec_set_bulk_loading.restype = ctypes.c_int
+except AttributeError:
+    pass
 _lib.simvec_collection_metrics.argtypes = [_engine_p, _c_str, _c_out_str]
 _lib.simvec_collection_metrics.restype = ctypes.c_int
 _lib.simvec_maintenance_status.argtypes = [_engine_p, _c_str, _c_out_str]

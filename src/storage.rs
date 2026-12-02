@@ -598,6 +598,11 @@ pub struct CollectionStore {
     compact_mutex: Mutex<()>,
     /// Set while an index build is in flight (routes inserts to `pending`).
     building: AtomicBool,
+    /// Bulk-load window opened by the caller around a large insert run.
+    /// While set, fresh slots stay in `pending` without incremental graph
+    /// inserts and post-mutation maintenance scheduling is skipped; the
+    /// caller closes the window before draining and building.
+    bulk_loading: AtomicBool,
     /// Compaction invalidated a published index and a rebuild should be
     /// scheduled by the engine maintenance worker.
     needs_rebuild: AtomicBool,
@@ -650,6 +655,17 @@ impl CollectionStore {
     /// Directory holding the currently published generation's data files.
     pub fn data_dir(&self) -> PathBuf {
         self.data_arc().dir.clone()
+    }
+
+    /// Open or close the bulk-load window around a large insert run.
+    pub fn set_bulk_loading(&self, enabled: bool) {
+        self.bulk_loading
+            .store(enabled, AtomicOrdering::Relaxed);
+    }
+
+    /// Whether the bulk-load window is currently open.
+    pub fn is_bulk_loading(&self) -> bool {
+        self.bulk_loading.load(AtomicOrdering::Relaxed)
     }
 
     /// Copy the serving generation and every surviving WAL segment into

@@ -22,6 +22,10 @@ impl CollectionStore {
         let first = &snap.ivf_segments[0].index;
         let mut nprobe = first.clamp_nprobe(query.nprobe);
         let cap = first.max_probe_cap();
+        let query_norm = crate::distance::query_norm_for_search(
+            self.inner.read().meta.distance,
+            query.primary_vector(),
+        );
         loop {
             let mut candidates = Vec::new();
             for segment in snap.ivf_segments {
@@ -32,6 +36,7 @@ impl CollectionStore {
                     slot_base: segment.start,
                     filter_mask: snap.filter_mask,
                     dtype_meta: snap.dtype_meta,
+                    query_norm,
                 };
                 candidates.extend(segment.index.probe_candidates(
                     query.primary_vector(),
@@ -63,6 +68,10 @@ impl CollectionStore {
         snap: &SearchSnapshot<'_>,
         quant: Option<(&QuantQuery<'_>, usize)>,
     ) -> Result<Vec<(f32, u32)>> {
+        let query_norm = crate::distance::query_norm_for_search(
+            self.inner.read().meta.distance,
+            query.primary_vector(),
+        );
         let mut candidates = Vec::new();
         for segment in snap.hnsw_segments {
             let quant_ctx = match (quant, segment.quant.as_ref()) {
@@ -87,6 +96,7 @@ impl CollectionStore {
                 slot_base: segment.start,
                 filter_mask: snap.filter_mask,
                 quant: quant_ctx,
+                query_norm,
             };
             candidates.extend(segment.graph.probe_candidates_iterative(
                 query.primary_vector(),
@@ -109,6 +119,10 @@ impl CollectionStore {
         snap: &SearchSnapshot<'_>,
         quant: Option<(&QuantQuery<'_>, usize)>,
     ) -> Result<Vec<(f32, u32)>> {
+        let query_norm = crate::distance::query_norm_for_search(
+            self.inner.read().meta.distance,
+            query.primary_vector(),
+        );
         let mut candidates = Vec::new();
         for segment in snap.hnsw_segments {
             let quant_ctx = match (quant, segment.quant.as_ref()) {
@@ -133,6 +147,7 @@ impl CollectionStore {
                 slot_base: segment.start,
                 filter_mask: snap.filter_mask,
                 quant: quant_ctx,
+                query_norm,
             };
             candidates.extend(segment.graph.probe_candidates(
                 query.primary_vector(),
@@ -244,6 +259,7 @@ impl CollectionStore {
             return candidates;
         }
         let metric = self.inner.read().meta.distance;
+        let query_norm = crate::distance::query_norm_for_search(metric, query.primary_vector());
         candidates
             .into_iter()
             .filter_map(|(_, slot)| {
@@ -256,7 +272,12 @@ impl CollectionStore {
                 )
                 .ok()
                 .flatten()?;
-                let dist = crate::distance::distance(metric, query.primary_vector(), &v);
+                let dist = crate::distance::distance_with_query_norm(
+                    metric,
+                    query.primary_vector(),
+                    &v,
+                    query_norm,
+                );
                 Some((crate::distance::to_score(metric, dist), slot))
             })
             .collect()

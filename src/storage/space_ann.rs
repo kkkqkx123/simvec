@@ -554,8 +554,9 @@ impl SpaceAnn {
         ef: usize,
         k: usize,
         access: &dyn VectorAccess,
+        query_norm: Option<f32>,
     ) -> Result<Vec<(f32, u32)>> {
-        self.probe_impl(query, ef, k, access, true)
+        self.probe_impl(query, ef, k, access, true, query_norm)
     }
 
     /// Same as `probe` with quantized traversal disabled: the graph walk
@@ -568,8 +569,9 @@ impl SpaceAnn {
         ef: usize,
         k: usize,
         access: &dyn VectorAccess,
+        query_norm: Option<f32>,
     ) -> Result<Vec<(f32, u32)>> {
-        self.probe_impl(query, ef, k, access, false)
+        self.probe_impl(query, ef, k, access, false, query_norm)
     }
 
     fn probe_impl(
@@ -579,6 +581,7 @@ impl SpaceAnn {
         k: usize,
         access: &dyn VectorAccess,
         use_quant: bool,
+        query_norm: Option<f32>,
     ) -> Result<Vec<(f32, u32)>> {
         let guard = self.index.load_full();
         let Some(index) = guard.as_ref() else {
@@ -603,6 +606,7 @@ impl SpaceAnn {
                             snapshot: qctx.snapshot,
                             query: qctx.query,
                         }),
+                        query_norm,
                     };
                     index.probe_candidates(query, ef, k, &ctx)
                 })? {
@@ -617,6 +621,7 @@ impl SpaceAnn {
             slot_base: 0,
             filter_mask: None,
             quant: None,
+            query_norm,
         };
         index.probe_candidates(query, ef, k, &ctx)
     }
@@ -713,12 +718,12 @@ mod tests {
         assert!(!ann_dir.join("vectors.bin").exists());
         assert!(ann_dir.join("hnsw.bin").exists());
 
-        let hits = ann.probe(&[0.0, 0.0, 1.0], 32, 5, &access).unwrap();
+        let hits = ann.probe(&[0.0, 0.0, 1.0], 32, 5, &access, None).unwrap();
         assert!(!hits.is_empty());
 
         let reopened = SpaceAnn::open(&gen, "dense", DIM, DistanceMetric::Euclid, config, None, 40).unwrap();
         assert!(reopened.is_trained());
-        let hits2 = reopened.probe(&[0.0, 0.0, 1.0], 32, 5, &access).unwrap();
+        let hits2 = reopened.probe(&[0.0, 0.0, 1.0], 32, 5, &access, None).unwrap();
         assert!(!hits2.is_empty());
     }
 
@@ -741,13 +746,13 @@ mod tests {
         ann.insert_point(30, &owned[30].1, &access);
         assert!(ann.dirty(), "the topology outran its durable copy");
         assert!(!ann.needs_rebuild(31), "incremental inserts keep the graph current");
-        let hits = ann.probe(&[30.0, 0.0, 1.0], 64, 1, &access).unwrap();
+        let hits = ann.probe(&[30.0, 0.0, 1.0], 64, 1, &access, None).unwrap();
         assert!(hits.iter().any(|(_, slot)| *slot == 30), "inserted point must be reachable");
 
         // Persist + reload keeps the incrementally inserted point.
         ann.persist().unwrap();
         let reopened = SpaceAnn::open(&gen, "dense", DIM, DistanceMetric::Euclid, HnswConfig::default(), None, 40).unwrap();
-        let hits2 = reopened.probe(&[30.0, 0.0, 1.0], 64, 1, &access).unwrap();
+        let hits2 = reopened.probe(&[30.0, 0.0, 1.0], 64, 1, &access, None).unwrap();
         assert!(hits2.iter().any(|(_, slot)| *slot == 30), "persisted insert must survive reopen");
     }
 
@@ -778,7 +783,7 @@ mod tests {
 
         // Codes are usable and the probe routes through them.
         QUANTIZED_PROBES.store(0, Ordering::Relaxed);
-        let hits = ann.probe(&[0.0, 0.0, 1.0], 32, 5, &access).unwrap();
+        let hits = ann.probe(&[0.0, 0.0, 1.0], 32, 5, &access, None).unwrap();
         assert!(!hits.is_empty());
         assert!(
             QUANTIZED_PROBES.load(Ordering::Relaxed) > 0,
@@ -954,7 +959,7 @@ mod tests {
         for query in queries {
             let truth = brute_force(rows, query, k);
             let hits: Vec<u32> = ann
-                .probe(query, 200, k, access)
+                .probe(query, 200, k, access, None)
                 .unwrap()
                 .into_iter()
                 .map(|(_, slot)| slot)
@@ -1042,7 +1047,7 @@ mod tests {
         std::fs::create_dir_all(&new_dir).unwrap();
         let (new_segments, _) = mmap_source_dim(&new_dir, &kept_rows, RDIM);
         let new_access = MmapVectorAccess::new(&new_segments, 1 << 20, RDIM);
-        let hits = ann.probe(&kept_rows[3].1, 64, 5, &new_access).unwrap();
+        let hits = ann.probe(&kept_rows[3].1, 64, 5, &new_access, None).unwrap();
         assert!(!hits.is_empty());
         assert_eq!(hits[0].1, 3, "the exact-match row must come back first");
     }
@@ -1099,7 +1104,7 @@ mod tests {
         std::fs::create_dir_all(&new_dir).unwrap();
         let (new_segments, _) = mmap_source_dim(&new_dir, &kept_rows, RDIM);
         let new_access = MmapVectorAccess::new(&new_segments, 1 << 20, RDIM);
-        let hits = ann.probe(&kept_rows[11].1, 64, 5, &new_access).unwrap();
+        let hits = ann.probe(&kept_rows[11].1, 64, 5, &new_access, None).unwrap();
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|(_, slot)| (*slot as usize) < kept.len()));
         assert_eq!(hits[0].1, 11);

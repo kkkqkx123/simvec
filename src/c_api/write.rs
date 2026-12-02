@@ -139,6 +139,94 @@ pub unsafe extern "C" fn simvec_upsert_batch(
     })
 }
 
+/// Upsert dense vectors from a contiguous float buffer in one transaction.
+///
+/// `ids_json` holds a JSON array of id strings with length `n`.
+/// `vectors` holds `n * dim` floats in row-major order, so row `i` is
+/// `vectors[i * dim .. (i + 1) * dim]`. Payloads are not carried by this
+/// path; points that need a payload keep using the JSON batch entry point.
+/// An empty id array is a no-op that still validates the collection.
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `collection` and `ids_json` must be valid null-terminated UTF-8 strings.
+/// - `vectors` must point to `vectors_len` readable floats, unless
+///   `vectors_len` is zero.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_upsert_batch_raw(
+    engine: *mut simvec_engine_t,
+    collection: *const c_char,
+    ids_json: *const c_char,
+    vectors: *const f32,
+    vectors_len: usize,
+    dim: usize,
+) -> c_int {
+    guard(engine, |handle| {
+        let collection = match input_str(collection) {
+            Ok(collection) => collection,
+            Err(code) => return handle.fail_code(code, "invalid collection name".to_string()),
+        };
+        let raw = match input_str(ids_json) {
+            Ok(raw) => raw,
+            Err(code) => return handle.fail_code(code, "invalid ids string".to_string()),
+        };
+        let ids: Vec<String> = match parse_input_json(raw) {
+            Ok(ids) => ids,
+            Err(code) => return handle.fail_code(code, "invalid ids JSON".to_string()),
+        };
+        let count = ids.len();
+        if count == 0 {
+            if vectors_len != 0 {
+                return handle.fail_code(
+                    simvec_error_code_t::SIMVEC_MISUSE,
+                    "vectors must be empty for an empty id array".to_string(),
+                );
+            }
+            let empty: Vec<VectorPoint> = Vec::new();
+            return match handle.engine.upsert_batch(collection, &empty) {
+                Ok(()) => handle.ok(),
+                Err(err) => handle.fail(&err),
+            };
+        }
+        if dim == 0 {
+            return handle.fail_code(
+                simvec_error_code_t::SIMVEC_MISUSE,
+                "dim must be non-zero".to_string(),
+            );
+        }
+        if vectors_len != count.saturating_mul(dim) {
+            return handle.fail_code(
+                simvec_error_code_t::SIMVEC_MISUSE,
+                format!(
+                    "vectors length {} does not match {} ids of dim {}",
+                    vectors_len, count, dim
+                ),
+            );
+        }
+        let flat: &[f32] = if vectors_len == 0 {
+            &[]
+        } else {
+            if vectors.is_null() {
+                return handle.fail_code(
+                    simvec_error_code_t::SIMVEC_MISUSE,
+                    "null vector pointer".to_string(),
+                );
+            }
+            std::slice::from_raw_parts(vectors, vectors_len)
+        };
+        let mut points = Vec::with_capacity(count);
+        for (row, id) in ids.into_iter().enumerate() {
+            let start = row.saturating_mul(dim);
+            let row_vec = flat[start..start.saturating_add(dim)].to_vec();
+            points.push(VectorPoint::new(id, row_vec));
+        }
+        match handle.engine.upsert_batch(collection, &points) {
+            Ok(()) => handle.ok(),
+            Err(err) => handle.fail(&err),
+        }
+    })
+}
+
 /// Delete one point by id; deleting a missing id is a no-op.
 ///
 /// # Safety

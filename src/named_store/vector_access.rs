@@ -224,6 +224,39 @@ impl VectorAccess for NamedVectorAccess<'_> {
     /// and score within the same `with` closure so the borrowed slice never
     /// escapes. F32 stays zero-copy via `decode_vector`. This is the hot path
     /// for ANN probes, replacing `get()` + `distance()` per visited node.
+    fn distance_to_with_query_norm(
+        &self,
+        global_slot: u64,
+        query: &[f32],
+        query_norm: Option<f32>,
+        metric: crate::types::DistanceMetric,
+    ) -> Option<f32> {
+        if query_norm.is_none() {
+            return self.distance_to(global_slot, query, metric);
+        }
+        let bytes = self.slot_bytes(global_slot)?;
+        if self.dtype == VectorDataType::F32 {
+            let view = decode_vector(bytes)?;
+            return match view {
+                VectorView::Dense(values) => Some(crate::distance::distance_with_query_norm(
+                    metric, query, values, query_norm,
+                )),
+                _ => None,
+            };
+        }
+        SCORE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let view =
+                crate::storage::point_blobs::view_for_score(bytes, self.dtype, self.params, &mut scratch)?;
+            match view {
+                VectorView::Dense(values) => Some(crate::distance::distance_with_query_norm(
+                    metric, query, values, query_norm,
+                )),
+                _ => None,
+            }
+        })
+    }
+
     fn distance_to(
         &self,
         global_slot: u64,
