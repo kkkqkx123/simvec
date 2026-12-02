@@ -17,10 +17,7 @@ pub enum SearchMode {
     TopK(usize),
     /// HNSW-style kNN search; `ef_search` is the only recall knob remote
     /// (Qdrant) backends honor — `nprobe` is ignored there.
-    KNN {
-        k: usize,
-        ef_search: Option<usize>,
-    },
+    KNN { k: usize, ef_search: Option<usize> },
     Range {
         radius: f32,
         max_results: Option<usize>,

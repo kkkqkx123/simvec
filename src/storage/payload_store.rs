@@ -849,17 +849,13 @@ mod cow_tests {
         store.checkpoint().unwrap();
         assert!(store.pending_free.lock().is_empty());
         assert_eq!(store.bitmask.read().used_blocks(), 1);
-        assert_eq!(
-            store.get(0).unwrap().unwrap().get("k"),
-            Some(&json!("v"))
-        );
+        assert_eq!(store.get(0).unwrap().unwrap().get("k"), Some(&json!("v")));
     }
 
     #[test]
     fn test_cow_crash_between_tracker_and_bitmask_heals() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store =
-            PayloadStore::create(dir.path(), StoreConfig::default()).expect("create");
+        let store = PayloadStore::create(dir.path(), StoreConfig::default()).expect("create");
         let p = tiny();
         store.put(0, Some(&p)).unwrap();
         store.put(0, Some(&p)).unwrap();

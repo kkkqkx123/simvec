@@ -48,7 +48,10 @@ fn sparse_config() -> CollectionConfig {
 
 fn named_point(id: u64, tag: &str) -> VectorPoint {
     VectorPoint::with_named(id, "text", VectorData::dense(dense(id)))
-        .with_named_vector("keywords", VectorData::sparse(vec![(id % 8) as u32], vec![1.0]))
+        .with_named_vector(
+            "keywords",
+            VectorData::sparse(vec![(id % 8) as u32], vec![1.0]),
+        )
         .with_payload_kv("tag", serde_json::json!(tag))
 }
 
@@ -140,7 +143,12 @@ fn named_field_index_tracks_mutations() {
 
     // Payload field update via WAL-backed set_payload_field.
     engine
-        .set_payload_field("c", &PointId::from(4u64), "tag".into(), serde_json::json!("red"))
+        .set_payload_field(
+            "c",
+            &PointId::from(4u64),
+            "tag".into(),
+            serde_json::json!("red"),
+        )
         .unwrap();
     assert!(named_search(&engine, "red").contains("4"));
 
@@ -223,7 +231,12 @@ fn kind_field_index_tracks_mutations_reopen_and_compaction() {
     assert_eq!(red.len(), 3);
 
     engine
-        .set_payload_field("c", &PointId::from(5u64), "tag".into(), serde_json::json!("red"))
+        .set_payload_field(
+            "c",
+            &PointId::from(5u64),
+            "tag".into(),
+            serde_json::json!("red"),
+        )
         .unwrap();
     assert!(sparse_search(&engine, "red").contains("5"));
 
@@ -237,5 +250,9 @@ fn kind_field_index_tracks_mutations_reopen_and_compaction() {
     assert_eq!(sparse_search(&engine, "red"), expected, "reopen rebuild");
 
     engine.compact_collection("c").unwrap();
-    assert_eq!(sparse_search(&engine, "red"), expected, "compaction rebuild");
+    assert_eq!(
+        sparse_search(&engine, "red"),
+        expected,
+        "compaction rebuild"
+    );
 }

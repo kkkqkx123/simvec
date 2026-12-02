@@ -340,7 +340,9 @@ impl MmapBitmask {
     #[cfg(test)]
     pub(crate) fn used_blocks(&self) -> u64 {
         let inner = self.inner.read();
-        (0..inner.total_blocks).filter(|b| inner.is_used(*b)).count() as u64
+        (0..inner.total_blocks)
+            .filter(|b| inner.is_used(*b))
+            .count() as u64
     }
 
     fn read_file(file: &mut File) -> Result<BitmaskInner> {

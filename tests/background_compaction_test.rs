@@ -9,9 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use simvec::types::{
-    CollectionConfig, DistanceMetric, PointId, VectorData, VectorSpaceConfig,
-};
+use simvec::types::{CollectionConfig, DistanceMetric, PointId, VectorData, VectorSpaceConfig};
 use simvec::LocalVectorEngine;
 
 const DIM: usize = 4;
@@ -94,7 +92,10 @@ fn kind_needs_compaction_threshold_and_reclaim() {
     engine.delete_batch("c", &ids).unwrap();
 
     let store = engine.kind_store("c").unwrap().unwrap();
-    assert!(store.needs_compaction(), "kind garbage must trigger compaction");
+    assert!(
+        store.needs_compaction(),
+        "kind garbage must trigger compaction"
+    );
     assert_eq!(store.count(), 300);
     engine.compact_collection("c").unwrap();
     assert!(!store.needs_compaction());
@@ -112,11 +113,11 @@ fn sweep_schedules_without_breaking_queries() {
     make_garbage_named(&engine, 1500, 1200);
     engine.run_maintenance_sweep();
 
-    let query = simvec::types::SearchQuery::with_named(
-        "v",
-        VectorData::dense(vec![0.2; DIM]),
-        5,
-    );
+    let query = simvec::types::SearchQuery::with_named("v", VectorData::dense(vec![0.2; DIM]), 5);
     let results = engine.search("c", &query).unwrap();
-    assert_eq!(results.len(), 5, "queries remain functional after sweep enqueue");
+    assert_eq!(
+        results.len(),
+        5,
+        "queries remain functional after sweep enqueue"
+    );
 }

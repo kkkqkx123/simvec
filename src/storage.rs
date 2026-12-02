@@ -40,8 +40,8 @@ mod filter_bitmap;
 pub(crate) mod generation;
 mod index_lifecycle;
 mod keys;
-pub(crate) mod multi_arena;
 mod meta;
+pub(crate) mod multi_arena;
 mod payload_index;
 mod payload_key;
 pub(crate) mod payload_store;
@@ -53,12 +53,12 @@ mod search;
 mod segment_hnsw;
 mod segment_ivf;
 pub(crate) mod segment_payloads;
-pub(crate) mod segments;
 pub(crate) mod segmented_blobs;
+pub(crate) mod segments;
 pub(crate) mod snapshot;
-pub(crate) mod spaces_meta;
 pub(crate) mod space_ann;
 pub(crate) mod space_quant;
+pub(crate) mod spaces_meta;
 mod tombstones;
 pub(crate) mod vectors;
 mod wal;
@@ -322,8 +322,7 @@ impl StoreInner {
 
     /// Whether `id` is known live in either directory side.
     pub(super) fn contains_id(&self, id: &PointId) -> bool {
-        self.reverse.contains_key(id)
-            || self.cold.iter().any(|c| c.find_id(id).is_some())
+        self.reverse.contains_key(id) || self.cold.iter().any(|c| c.find_id(id).is_some())
     }
 
     /// Remove a live id, retiring its frozen entry when it lives in a cold
@@ -416,7 +415,11 @@ impl StoreInner {
                     if view.is_empty() {
                         continue;
                     }
-                    let position = self.cold.iter().position(|c| c.start > start).unwrap_or(self.cold.len());
+                    let position = self
+                        .cold
+                        .iter()
+                        .position(|c| c.start > start)
+                        .unwrap_or(self.cold.len());
                     self.cold.insert(position, view);
                 }
             }
@@ -659,8 +662,7 @@ impl CollectionStore {
 
     /// Open or close the bulk-load window around a large insert run.
     pub fn set_bulk_loading(&self, enabled: bool) {
-        self.bulk_loading
-            .store(enabled, AtomicOrdering::Relaxed);
+        self.bulk_loading.store(enabled, AtomicOrdering::Relaxed);
     }
 
     /// Whether the bulk-load window is currently open.

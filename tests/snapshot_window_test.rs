@@ -18,7 +18,9 @@ const SEGMENT_SLOTS: u32 = 64;
 fn point(id: u64) -> VectorPoint {
     VectorPoint::new(
         id,
-        (0..DIM).map(|i| ((id as usize + i) % 100) as f32 / 100.0).collect(),
+        (0..DIM)
+            .map(|i| ((id as usize + i) % 100) as f32 / 100.0)
+            .collect(),
     )
 }
 

@@ -29,7 +29,9 @@ pub(crate) fn apply_idf_weights(
         .zip(values.iter())
         .map(|(term, weight)| {
             let df = postings.document_frequency(*term) as f64;
-            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).max(f64::MIN_POSITIVE).ln();
+            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0)
+                .max(f64::MIN_POSITIVE)
+                .ln();
             *weight * idf as f32
         })
         .collect()
@@ -200,11 +202,13 @@ pub(crate) fn sparse_candidate_scores_pruned(
 
     // One cursor per term; each yields postings in ascending slot order and
     // knows the largest weight it still has to hand out.
-    let mut cursors: Vec<PostingCursor> = indices.iter().map(|term| postings.cursor(*term)).collect();
+    let mut cursors: Vec<PostingCursor> =
+        indices.iter().map(|term| postings.cursor(*term)).collect();
     // Min-heap of the retained top-K partial scores (higher-is-better).
     let mut heap: BinaryHeap<std::cmp::Reverse<ScoreKey>> = BinaryHeap::new();
     let mut scores: HashMap<u32, f32> = HashMap::new();
-    let mut current: Vec<Option<(u32, f32)>> = cursors.iter_mut().map(|cursor| cursor.next()).collect();
+    let mut current: Vec<Option<(u32, f32)>> =
+        cursors.iter_mut().map(|cursor| cursor.next()).collect();
     let mut failure: Option<VectorSearchError> = None;
 
     loop {
@@ -376,8 +380,8 @@ pub(crate) fn sparse_score_with_norm(
     match metric {
         Dot => dot,
         Cosine => {
-            let q_norm = query_norm
-                .unwrap_or_else(|| q_val.iter().map(|v| v * v).sum::<f32>().sqrt());
+            let q_norm =
+                query_norm.unwrap_or_else(|| q_val.iter().map(|v| v * v).sum::<f32>().sqrt());
             let d_norm = d_val.iter().map(|v| v * v).sum::<f32>().sqrt();
             let denom = q_norm * d_norm;
             if denom == 0.0 {
@@ -487,7 +491,10 @@ pub(crate) struct MultiQueryScorer {
 
 impl MultiQueryScorer {
     /// Preprocess the query: cache per-sub-vector norms for Cosine.
-    pub(crate) fn new(query: &crate::types::MultiVector, metric: crate::types::DistanceMetric) -> Self {
+    pub(crate) fn new(
+        query: &crate::types::MultiVector,
+        metric: crate::types::DistanceMetric,
+    ) -> Self {
         let q_norms = if metric == crate::types::DistanceMetric::Cosine {
             Some(
                 query
@@ -502,7 +509,12 @@ impl MultiQueryScorer {
     }
 
     /// Score one point's stored sub-vectors against the preprocessed query.
-    pub(crate) fn score(&self, query: &crate::types::MultiVector, stored: &[f32], dim: usize) -> f32 {
+    pub(crate) fn score(
+        &self,
+        query: &crate::types::MultiVector,
+        stored: &[f32],
+        dim: usize,
+    ) -> f32 {
         max_sim_with_norms(query, self.q_norms.as_deref(), stored, dim, self.metric)
     }
 }
@@ -530,13 +542,7 @@ mod tests {
     #[test]
     fn idf_none_keeps_weights_unchanged() {
         let p = postings_with(&[(1, 2)]);
-        let weights = apply_idf_weights(
-            SparseModifier::None,
-            &[1, 2],
-            &[0.5, 2.0],
-            &p,
-            100,
-        );
+        let weights = apply_idf_weights(SparseModifier::None, &[1, 2], &[0.5, 2.0], &p, 100);
         assert_eq!(weights, vec![0.5, 2.0]);
     }
 
@@ -544,13 +550,7 @@ mod tests {
     fn idf_upweights_rare_terms_and_downweights_common_terms() {
         // live=100: term 1 is rare (df=1), term 2 is common (df=90).
         let p = postings_with(&[(1, 1), (2, 90)]);
-        let weights = apply_idf_weights(
-            SparseModifier::Idf,
-            &[1, 2],
-            &[1.0, 1.0],
-            &p,
-            100,
-        );
+        let weights = apply_idf_weights(SparseModifier::Idf, &[1, 2], &[1.0, 1.0], &p, 100);
         // idf(rare) = ln((100-1+0.5)/(1+0.5)+1) = ln(67.33) ~ 4.2
         // idf(common) = ln((100-90+0.5)/(90+0.5)+1) = ln(1.116) ~ 0.11
         assert!(
@@ -607,10 +607,19 @@ mod tests {
         }
         p.flush(Some(1)).unwrap();
 
-        let exact = sparse_candidate_scores(&p, &HashMap::new(), &[7], &[1.0], DistanceMetric::Dot, None).unwrap();
+        let exact =
+            sparse_candidate_scores(&p, &HashMap::new(), &[7], &[1.0], DistanceMetric::Dot, None)
+                .unwrap();
         let pruned = sparse_candidate_scores_pruned(
-            &p, &HashMap::new(), &[7], &[1.0], DistanceMetric::Dot, 10, None,
-        ).unwrap();
+            &p,
+            &HashMap::new(),
+            &[7],
+            &[1.0],
+            DistanceMetric::Dot,
+            10,
+            None,
+        )
+        .unwrap();
         assert_eq!(sorted_top(exact, 10), sorted_top(pruned, 10));
     }
 
@@ -627,20 +636,46 @@ mod tests {
         }
         p.flush(Some(1)).unwrap();
         let exact_multi = sparse_candidate_scores(
-            &p, &HashMap::new(), &[3, 4], &[1.0, 1.0], DistanceMetric::Dot, None,
-        ).unwrap();
+            &p,
+            &HashMap::new(),
+            &[3, 4],
+            &[1.0, 1.0],
+            DistanceMetric::Dot,
+            None,
+        )
+        .unwrap();
         let via_pruned_multi = sparse_candidate_scores_pruned(
-            &p, &HashMap::new(), &[3, 4], &[1.0, 1.0], DistanceMetric::Dot, 5, None,
-        ).unwrap();
+            &p,
+            &HashMap::new(),
+            &[3, 4],
+            &[1.0, 1.0],
+            DistanceMetric::Dot,
+            5,
+            None,
+        )
+        .unwrap();
         assert_eq!(sorted_top(exact_multi, 5), sorted_top(via_pruned_multi, 5));
 
         // Negative query weight disables pruning: full candidate set returned.
         let exact_neg = sparse_candidate_scores(
-            &p, &HashMap::new(), &[3], &[-1.0], DistanceMetric::Dot, None,
-        ).unwrap();
+            &p,
+            &HashMap::new(),
+            &[3],
+            &[-1.0],
+            DistanceMetric::Dot,
+            None,
+        )
+        .unwrap();
         let via_pruned_neg = sparse_candidate_scores_pruned(
-            &p, &HashMap::new(), &[3], &[-1.0], DistanceMetric::Dot, 5, None,
-        ).unwrap();
+            &p,
+            &HashMap::new(),
+            &[3],
+            &[-1.0],
+            DistanceMetric::Dot,
+            5,
+            None,
+        )
+        .unwrap();
         assert_eq!(sorted_top(exact_neg, 20), sorted_top(via_pruned_neg, 20));
     }
 
@@ -668,11 +703,24 @@ mod tests {
         let query_indices = [1u32, 2];
         let query_values = [1.0f32, 0.5];
         let exact = sparse_candidate_scores(
-            &p, &HashMap::new(), &query_indices, &query_values, DistanceMetric::Dot, None,
-        ).unwrap();
+            &p,
+            &HashMap::new(),
+            &query_indices,
+            &query_values,
+            DistanceMetric::Dot,
+            None,
+        )
+        .unwrap();
         let pruned = sparse_candidate_scores_pruned(
-            &p, &HashMap::new(), &query_indices, &query_values, DistanceMetric::Dot, 8, None,
-        ).unwrap();
+            &p,
+            &HashMap::new(),
+            &query_indices,
+            &query_values,
+            DistanceMetric::Dot,
+            8,
+            None,
+        )
+        .unwrap();
         let exact_top = sorted_top(exact, 8);
         let pruned_top = sorted_top(pruned, 8);
         assert_eq!(exact_top.len(), 8);
@@ -693,12 +741,25 @@ mod tests {
         let keep_even = |slot: u32| -> Result<bool> { Ok(slot % 2 == 0) };
         let mut exact_accept = keep_even;
         let exact = sparse_candidate_scores(
-            &p, &HashMap::new(), &[5, 6], &[1.0, 1.0], DistanceMetric::Dot, Some(&mut exact_accept),
-        ).unwrap();
+            &p,
+            &HashMap::new(),
+            &[5, 6],
+            &[1.0, 1.0],
+            DistanceMetric::Dot,
+            Some(&mut exact_accept),
+        )
+        .unwrap();
         let mut pruned_accept = keep_even;
         let pruned = sparse_candidate_scores_pruned(
-            &p, &HashMap::new(), &[5, 6], &[1.0, 1.0], DistanceMetric::Dot, 5, Some(&mut pruned_accept),
-        ).unwrap();
+            &p,
+            &HashMap::new(),
+            &[5, 6],
+            &[1.0, 1.0],
+            DistanceMetric::Dot,
+            5,
+            Some(&mut pruned_accept),
+        )
+        .unwrap();
         let exact_top = sorted_top(exact, 5);
         assert_eq!(exact_top, sorted_top(pruned, 5));
         assert!(exact_top.iter().all(|(slot, _)| slot % 2 == 0));

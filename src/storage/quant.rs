@@ -339,8 +339,7 @@ impl QuantStore {
                 dtype,
             )
             .ok()
-            .flatten()
-            else {
+            .flatten() else {
                 continue;
             };
             let code = self.encode(&vector)?;

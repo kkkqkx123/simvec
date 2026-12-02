@@ -97,8 +97,8 @@ impl TombstoneBits {
             let bits = self.chunks.get(chunk)?;
             let chunk_end = (chunk + 1) * TOMBSTONE_CHUNK_BITS;
             let end = to.min(chunk_end);
-            if let Some(found) = bits.as_bitslice()[offset..(end - chunk * TOMBSTONE_CHUNK_BITS)]
-                .first_one()
+            if let Some(found) =
+                bits.as_bitslice()[offset..(end - chunk * TOMBSTONE_CHUNK_BITS)].first_one()
             {
                 return Some(slot + found);
             }

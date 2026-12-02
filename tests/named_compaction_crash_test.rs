@@ -28,10 +28,7 @@ const POINTS: u64 = 600;
 
 fn config() -> CollectionConfig {
     let space = VectorSpaceConfig::dense(4, DistanceMetric::Cosine);
-    CollectionConfig::with_named(std::collections::BTreeMap::from([(
-        "v".to_string(),
-        space,
-    )]))
+    CollectionConfig::with_named(std::collections::BTreeMap::from([("v".to_string(), space)]))
 }
 
 fn point(i: u64) -> VectorPoint {
@@ -106,7 +103,11 @@ fn named_compaction_crash_during_stage_keeps_old_generation() {
             .unwrap()
             .unwrap_or_else(|| panic!("p{i} vanished after the crash"));
         assert_eq!(
-            point.payload.as_ref().and_then(|p| p.get("bucket")).cloned(),
+            point
+                .payload
+                .as_ref()
+                .and_then(|p| p.get("bucket"))
+                .cloned(),
             Some(serde_json::json!(format!("b{}", i % 3)))
         );
     }
@@ -114,7 +115,10 @@ fn named_compaction_crash_during_stage_keeps_old_generation() {
     // And the collection remains compactable: the leftover staging directory is
     // ignored rather than treated as the serving generation.
     let reclaimed = engine.compact_collection(COLLECTION).unwrap();
-    assert_eq!(reclaimed, POINTS, "the retry reclaims the whole first generation");
+    assert_eq!(
+        reclaimed, POINTS,
+        "the retry reclaims the whole first generation"
+    );
     let status = engine.maintenance_status(COLLECTION).unwrap();
     assert!(status.by_space.get("v").unwrap().live_count == POINTS);
 }

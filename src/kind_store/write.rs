@@ -398,9 +398,7 @@ impl KindStore {
         }
         let mut inner = self.inner.lock();
         let capacity = inner.points.len();
-        inner
-            .payload_indexes
-            .declare(field, schema, capacity)?;
+        inner.payload_indexes.declare(field, schema, capacity)?;
         // Populate from live payloads.
         let slots: Vec<u32> = (0..inner.points.len() as u32)
             .filter(|slot| inner.points[*slot as usize].is_some())
@@ -442,7 +440,11 @@ impl KindStore {
         if inner.payload_indexes.is_empty() {
             return;
         }
-        let payload = inner.points.get(slot as usize).and_then(|p| p.as_ref()).and_then(|p| p.payload.as_ref());
+        let payload = inner
+            .points
+            .get(slot as usize)
+            .and_then(|p| p.as_ref())
+            .and_then(|p| p.payload.as_ref());
         inner.payload_indexes.register_slot(slot, payload);
     }
 

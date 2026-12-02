@@ -187,7 +187,11 @@ impl VectorSpaceConfig {
     }
 
     /// Dense space with an explicit element dtype.
-    pub fn dense_typed(vector_size: usize, distance: DistanceMetric, dtype: VectorDataType) -> Self {
+    pub fn dense_typed(
+        vector_size: usize,
+        distance: DistanceMetric,
+        dtype: VectorDataType,
+    ) -> Self {
         Self::Dense {
             vector_size,
             distance,
@@ -236,7 +240,10 @@ impl VectorSpaceConfig {
 
     /// Select the term-dictionary storage tier for a sparse space.
     pub fn with_sparse_index_type(mut self, index_type: SparseIndexType) -> Self {
-        if let Self::Sparse { index_type: slot, .. } = &mut self {
+        if let Self::Sparse {
+            index_type: slot, ..
+        } = &mut self
+        {
             *slot = index_type;
         }
         self
@@ -244,7 +251,10 @@ impl VectorSpaceConfig {
 
     /// Set the affine params for a `Uint8` sparse space.
     pub fn with_sparse_dtype_params(mut self, dtype_params: SparseDtypeParams) -> Self {
-        if let Self::Sparse { dtype_params: slot, .. } = &mut self {
+        if let Self::Sparse {
+            dtype_params: slot, ..
+        } = &mut self
+        {
             *slot = dtype_params;
         }
         self
@@ -512,7 +522,13 @@ mod tests {
         // Old configs that omit the new fields default to MutableRam + identity.
         let legacy: VectorSpaceConfig =
             serde_json::from_str(r#"{"kind":"Sparse","distance":"Dot"}"#).unwrap();
-        assert_eq!(legacy.sparse_index_type(), Some(SparseIndexType::MutableRam));
-        assert_eq!(legacy.sparse_dtype_params(), Some(SparseDtypeParams::default()));
+        assert_eq!(
+            legacy.sparse_index_type(),
+            Some(SparseIndexType::MutableRam)
+        );
+        assert_eq!(
+            legacy.sparse_dtype_params(),
+            Some(SparseDtypeParams::default())
+        );
     }
 }

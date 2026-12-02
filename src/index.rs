@@ -503,15 +503,10 @@ impl IvfIndex {
             if list == UNASSIGNED || list as usize >= self.centroids.len() {
                 continue;
             }
-            let Some(v) = Vectors::read_slot_cow(
-                vectors,
-                global as u64,
-                segment_slots,
-                self.dim,
-                dtype_meta,
-            )
-            .ok()
-            .flatten()
+            let Some(v) =
+                Vectors::read_slot_cow(vectors, global as u64, segment_slots, self.dim, dtype_meta)
+                    .ok()
+                    .flatten()
             else {
                 continue;
             };

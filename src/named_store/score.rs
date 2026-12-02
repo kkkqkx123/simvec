@@ -38,7 +38,5 @@ pub(crate) fn sparse_scores(
     top_k: usize,
     accept: Option<&mut dyn FnMut(u32) -> Result<bool>>,
 ) -> Result<Vec<(u32, f32)>> {
-    sparse_candidate_scores_pruned(
-        space_index, norms, indices, values, metric, top_k, accept,
-    )
+    sparse_candidate_scores_pruned(space_index, norms, indices, values, metric, top_k, accept)
 }

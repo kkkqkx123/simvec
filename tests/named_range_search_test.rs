@@ -88,7 +88,10 @@ fn ids(results: &[SearchResult]) -> Vec<String> {
 }
 
 fn as_pairs(results: Vec<SearchResult>) -> Vec<(String, f32)> {
-    results.into_iter().map(|r| (r.id.to_string(), r.score)).collect()
+    results
+        .into_iter()
+        .map(|r| (r.id.to_string(), r.score))
+        .collect()
 }
 
 /// Unlimited exact ranking of one named space — the oracle for `Range`.
@@ -142,7 +145,11 @@ fn range_returns_exactly_the_points_above_radius() {
 
     let probe = dense(7);
     let all = ranking(&engine, "c", "dense", VectorData::dense(probe.clone()));
-    assert_eq!(all.len(), N as usize, "the oracle must see every live point");
+    assert_eq!(
+        all.len(),
+        N as usize,
+        "the oracle must see every live point"
+    );
 
     let radius = split_radius(&all, 20);
     let uncapped: Vec<&(String, f32)> = all.iter().filter(|(_, s)| *s >= radius).collect();
@@ -179,10 +186,17 @@ fn range_max_results_caps_the_result_set() {
     let all = ranking(&engine, "c", "dense", VectorData::dense(probe.clone()));
     let radius = split_radius(&all, 20);
     let expected = expect_range(&all, radius, Some(3), 10);
-    assert_eq!(expected.len(), 3, "the oracle must have more than three to give");
+    assert_eq!(
+        expected.len(),
+        3,
+        "the oracle must have more than three to give"
+    );
     assert_eq!(
         expected,
-        all.iter().take(3).map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        all.iter()
+            .take(3)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>(),
         "the cap keeps the globally best three"
     );
 
@@ -217,7 +231,11 @@ fn range_without_max_results_falls_back_to_limit() {
     let dense_got = engine
         .search("d", &SearchQuery::new(probe, 5).with_range(radius, None))
         .unwrap();
-    assert_eq!(dense_got.len(), got.len(), "named and dense agree on the cap");
+    assert_eq!(
+        dense_got.len(),
+        got.len(),
+        "named and dense agree on the cap"
+    );
 }
 
 #[test]
@@ -293,7 +311,11 @@ fn range_respects_filter_and_offset() {
         .skip(3)
         .take(4)
         .collect();
-    assert_eq!(expected.len(), 4, "the page must be full for this assertion");
+    assert_eq!(
+        expected.len(),
+        4,
+        "the page must be full for this assertion"
+    );
 
     let query = SearchQuery::with_named("dense", VectorData::dense(probe), 4)
         .with_range(radius, Some(4))
@@ -427,7 +449,10 @@ fn range_is_allowed_on_kind_collections() {
     let expected = expect_range(&all, radius, None, 10);
     assert!(!expected.is_empty());
     let got = engine
-        .search("s", &SearchQuery::with_data(probe, 10).with_range(radius, None))
+        .search(
+            "s",
+            &SearchQuery::with_data(probe, 10).with_range(radius, None),
+        )
         .unwrap();
     assert_eq!(ids(&got), expected, "sparse kind collection honors Range");
 
@@ -451,7 +476,10 @@ fn range_is_allowed_on_kind_collections() {
     let radius = split_radius(&all, 20);
     let expected = expect_range(&all, radius, None, 10);
     let got = engine
-        .search("m", &SearchQuery::with_data(probe, 10).with_range(radius, None))
+        .search(
+            "m",
+            &SearchQuery::with_data(probe, 10).with_range(radius, None),
+        )
         .unwrap();
     assert_eq!(ids(&got), expected, "multi kind collection honors Range");
 

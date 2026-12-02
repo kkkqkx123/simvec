@@ -103,7 +103,9 @@ fn build(engine: &LocalVectorEngine, quantization: Option<QuantizationConfig>) -
     let config = config(quantization);
     engine.create_collection("c", &config).unwrap();
     engine.upsert_batch("c", &points()).unwrap();
-    engine.delete("c", &simvec::types::PointId::from(0u64)).unwrap();
+    engine
+        .delete("c", &simvec::types::PointId::from(0u64))
+        .unwrap();
     engine.compact_collection("c").unwrap();
     config
 }
@@ -155,7 +157,10 @@ fn quantized_named_space_keeps_scores_exact_and_recall_high() {
         .iter()
         .map(|result| result.id.to_string().parse().unwrap())
         .collect();
-    let hits = expected.iter().filter(|(id, _)| returned.contains(id)).count();
+    let hits = expected
+        .iter()
+        .filter(|(id, _)| returned.contains(id))
+        .count();
     assert!(
         hits >= 9,
         "recall@10 too low through quantized traversal: {hits}/10"
@@ -197,7 +202,10 @@ fn deleting_the_code_file_degrades_to_exact_traversal() {
     assert_eq!(after.len(), 5);
     let before_ids: Vec<String> = before.iter().map(|r| r.id.to_string()).collect();
     let after_ids: Vec<String> = after.iter().map(|r| r.id.to_string()).collect();
-    assert_eq!(before_ids, after_ids, "exact fallback returns the same hits");
+    assert_eq!(
+        before_ids, after_ids,
+        "exact fallback returns the same hits"
+    );
 }
 
 #[test]
@@ -214,7 +222,10 @@ fn corrupt_code_file_only_degrades_that_space() {
     let engine = LocalVectorEngine::open(dir.path()).unwrap();
     let status = engine.maintenance_status("c").unwrap();
     assert_eq!(status.by_space["v"].quantization, "partial");
-    assert!(status.healthy, "a corrupt derived file must not poison the store");
+    assert!(
+        status.healthy,
+        "a corrupt derived file must not poison the store"
+    );
 
     let results = engine
         .search(

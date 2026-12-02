@@ -406,8 +406,12 @@ impl CollectionStore {
         }
         self.write_payload_at(slot, point.payload.as_ref(), lsn)?;
         self.register_slot(slot, point.vector(), inner.meta.segment_slots);
-        inner.filter_bitmap.register_slot(slot, point.payload.as_ref());
-        inner.payload_indexes.register_slot(slot, point.payload.as_ref());
+        inner
+            .filter_bitmap
+            .register_slot(slot, point.payload.as_ref());
+        inner
+            .payload_indexes
+            .register_slot(slot, point.payload.as_ref());
         Ok(())
     }
 

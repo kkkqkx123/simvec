@@ -19,8 +19,8 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 
 use crate::error::Result;
-use crate::index::persist::{load_hnsw_at, save_hnsw_at};
 use crate::index::hnsw::{HnswQuantCtx, HnswSearchContext};
+use crate::index::persist::{load_hnsw_at, save_hnsw_at};
 use crate::index::VectorAccess;
 use crate::types::{DistanceMetric, HnswConfig, IndexConfig};
 
@@ -202,12 +202,12 @@ impl SpaceAnn {
             // dropped: keeping the store means the next checkpoint rebuilds
             // them, while dropping it would disable quantization for the whole
             // generation.
-            Some(config) => Some(Arc::new(match SpaceQuant::open(
-                gen_dir, space, dim, metric, config, capacity,
-            )? {
-                Some(open) => open,
-                None => SpaceQuant::create(gen_dir, space, dim, metric, config, capacity)?,
-            })),
+            Some(config) => Some(Arc::new(
+                match SpaceQuant::open(gen_dir, space, dim, metric, config, capacity)? {
+                    Some(open) => open,
+                    None => SpaceQuant::create(gen_dir, space, dim, metric, config, capacity)?,
+                },
+            )),
             None => None,
         };
         Ok(Self {
@@ -380,12 +380,7 @@ impl SpaceAnn {
     /// global slot; `vector`/`access` come from the authoritative column.
     /// Marks the topology dirty so checkpoint persists it. A no-op when the
     /// graph is not trained — checkpoint then performs a full build.
-    pub(crate) fn insert_point(
-        &self,
-        slot: u32,
-        vector: &[f32],
-        access: &dyn VectorAccess,
-    ) {
+    pub(crate) fn insert_point(&self, slot: u32, vector: &[f32], access: &dyn VectorAccess) {
         // Codes track the graph slot by slot, so a traversal never sees a code
         // that does not exist for a live node. Best effort: a write failure
         // only degrades recall, and `rebuild_quant_if_needed` repairs it at the
@@ -409,8 +404,7 @@ impl SpaceAnn {
         index.insert_with_access(slot, vector, access, u32::MAX, 0);
         // Advance the row hash by exactly this slot, so the checkpoint can see
         // that the graph already covers the new row and skip the rebuild.
-        self.graph_hash
-            .fetch_add(slot_hash(slot), Ordering::AcqRel);
+        self.graph_hash.fetch_add(slot_hash(slot), Ordering::AcqRel);
         self.inserted_since_build.fetch_add(1, Ordering::AcqRel);
         if self.graph_hash.load(Ordering::Acquire) == 0 {
             // Two additions cancelled out; treat the hash as unknown rather
@@ -423,12 +417,7 @@ impl SpaceAnn {
     /// its neighbours are rewired to the new vector, and the quantized code
     /// is rewritten. The row set is unchanged, so the graph hash is left
     /// untouched — a checkpoint can still publish this topology as current.
-    pub(crate) fn replace_point(
-        &self,
-        slot: u32,
-        vector: &[f32],
-        access: &dyn VectorAccess,
-    ) {
+    pub(crate) fn replace_point(&self, slot: u32, vector: &[f32], access: &dyn VectorAccess) {
         if let Some(quant) = self.quant.as_ref() {
             if quant.is_ready() {
                 if let Err(error) = quant.write_vector(slot, vector) {
@@ -460,8 +449,7 @@ impl SpaceAnn {
                 quant.note_deleted();
             }
         }
-        self.graph_hash
-            .fetch_sub(slot_hash(slot), Ordering::AcqRel);
+        self.graph_hash.fetch_sub(slot_hash(slot), Ordering::AcqRel);
     }
 
     /// Persist the current topology plus the row set it covers.
@@ -685,9 +673,8 @@ mod tests {
         }
         let path = dir.join("rows.bin");
         let mut f = std::fs::File::create(&path).unwrap();
-        let bytes = unsafe {
-            std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4)
-        };
+        let bytes =
+            unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
         f.write_all(bytes).unwrap();
         drop(f);
         let f = std::fs::File::open(&path).unwrap();
@@ -705,7 +692,15 @@ mod tests {
         let gen = dir.path().join("g");
         std::fs::create_dir_all(&gen).unwrap();
         let config = HnswConfig::default();
-        let ann = SpaceAnn::create(&gen, "dense", DIM, DistanceMetric::Euclid, config.clone(), None).unwrap();
+        let ann = SpaceAnn::create(
+            &gen,
+            "dense",
+            DIM,
+            DistanceMetric::Euclid,
+            config.clone(),
+            None,
+        )
+        .unwrap();
         let owned = rows(30);
         let (segments, _flat) = mmap_source(dir.path(), &owned);
         let access = MmapVectorAccess::new(&segments, 1 << 20, DIM);
@@ -721,9 +716,12 @@ mod tests {
         let hits = ann.probe(&[0.0, 0.0, 1.0], 32, 5, &access, None).unwrap();
         assert!(!hits.is_empty());
 
-        let reopened = SpaceAnn::open(&gen, "dense", DIM, DistanceMetric::Euclid, config, None, 40).unwrap();
+        let reopened =
+            SpaceAnn::open(&gen, "dense", DIM, DistanceMetric::Euclid, config, None, 40).unwrap();
         assert!(reopened.is_trained());
-        let hits2 = reopened.probe(&[0.0, 0.0, 1.0], 32, 5, &access, None).unwrap();
+        let hits2 = reopened
+            .probe(&[0.0, 0.0, 1.0], 32, 5, &access, None)
+            .unwrap();
         assert!(!hits2.is_empty());
     }
 
@@ -732,28 +730,59 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let gen = dir.path().join("g");
         std::fs::create_dir_all(&gen).unwrap();
-        let ann = SpaceAnn::create(&gen, "dense", DIM, DistanceMetric::Euclid, HnswConfig::default(), None).unwrap();
+        let ann = SpaceAnn::create(
+            &gen,
+            "dense",
+            DIM,
+            DistanceMetric::Euclid,
+            HnswConfig::default(),
+            None,
+        )
+        .unwrap();
         let owned = rows(40);
         let (segments, _flat) = mmap_source(dir.path(), &owned);
         let access = MmapVectorAccess::new(&segments, 1 << 20, DIM);
         let slots: Vec<u32> = owned.iter().map(|(s, _)| *s).collect();
         ann.rebuild_from_access(&slots[..30], &access).unwrap();
-        assert!(ann.graph_hash().is_some(), "a rebuild establishes the row hash");
+        assert!(
+            ann.graph_hash().is_some(),
+            "a rebuild establishes the row hash"
+        );
         assert!(!ann.dirty(), "a rebuild persists what it built");
 
         // Insert slot 30 incrementally: the graph covers the new row, so it is
         // dirty (not yet durable) but does not need a rebuild.
         ann.insert_point(30, &owned[30].1, &access);
         assert!(ann.dirty(), "the topology outran its durable copy");
-        assert!(!ann.needs_rebuild(31), "incremental inserts keep the graph current");
+        assert!(
+            !ann.needs_rebuild(31),
+            "incremental inserts keep the graph current"
+        );
         let hits = ann.probe(&[30.0, 0.0, 1.0], 64, 1, &access, None).unwrap();
-        assert!(hits.iter().any(|(_, slot)| *slot == 30), "inserted point must be reachable");
+        assert!(
+            hits.iter().any(|(_, slot)| *slot == 30),
+            "inserted point must be reachable"
+        );
 
         // Persist + reload keeps the incrementally inserted point.
         ann.persist().unwrap();
-        let reopened = SpaceAnn::open(&gen, "dense", DIM, DistanceMetric::Euclid, HnswConfig::default(), None, 40).unwrap();
-        let hits2 = reopened.probe(&[30.0, 0.0, 1.0], 64, 1, &access, None).unwrap();
-        assert!(hits2.iter().any(|(_, slot)| *slot == 30), "persisted insert must survive reopen");
+        let reopened = SpaceAnn::open(
+            &gen,
+            "dense",
+            DIM,
+            DistanceMetric::Euclid,
+            HnswConfig::default(),
+            None,
+            40,
+        )
+        .unwrap();
+        let hits2 = reopened
+            .probe(&[30.0, 0.0, 1.0], 64, 1, &access, None)
+            .unwrap();
+        assert!(
+            hits2.iter().any(|(_, slot)| *slot == 30),
+            "persisted insert must survive reopen"
+        );
     }
 
     #[test]
@@ -927,13 +956,24 @@ mod tests {
     /// Well-spread, collision-free rows so recall comparisons mean something.
     fn spread_rows(n: u32) -> Vec<(u32, Vec<f32>)> {
         (0..n)
-            .map(|i| (i, (0..RDIM).map(|d| noise(1_000_003 * i as u64 + d as u64)).collect()))
+            .map(|i| {
+                (
+                    i,
+                    (0..RDIM)
+                        .map(|d| noise(1_000_003 * i as u64 + d as u64))
+                        .collect(),
+                )
+            })
             .collect()
     }
 
     fn probes(n: u32) -> Vec<Vec<f32>> {
         (0..n)
-            .map(|i| (0..RDIM).map(|d| noise(7_777_777 * (i as u64 + 1) + d as u64)).collect())
+            .map(|i| {
+                (0..RDIM)
+                    .map(|d| noise(7_777_777 * (i as u64 + 1) + d as u64))
+                    .collect()
+            })
             .collect()
     }
 
@@ -941,7 +981,12 @@ mod tests {
     fn brute_force(rows: &[(u32, Vec<f32>)], query: &[f32], k: usize) -> Vec<u32> {
         let mut scored: Vec<(f32, u32)> = rows
             .iter()
-            .map(|(slot, v)| (crate::distance::distance(DistanceMetric::Cosine, query, v), *slot))
+            .map(|(slot, v)| {
+                (
+                    crate::distance::distance(DistanceMetric::Cosine, query, v),
+                    *slot,
+                )
+            })
             .collect();
         scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         scored.into_iter().take(k).map(|(_, slot)| slot).collect()
@@ -1047,7 +1092,9 @@ mod tests {
         std::fs::create_dir_all(&new_dir).unwrap();
         let (new_segments, _) = mmap_source_dim(&new_dir, &kept_rows, RDIM);
         let new_access = MmapVectorAccess::new(&new_segments, 1 << 20, RDIM);
-        let hits = ann.probe(&kept_rows[3].1, 64, 5, &new_access, None).unwrap();
+        let hits = ann
+            .probe(&kept_rows[3].1, 64, 5, &new_access, None)
+            .unwrap();
         assert!(!hits.is_empty());
         assert_eq!(hits[0].1, 3, "the exact-match row must come back first");
     }
@@ -1104,7 +1151,9 @@ mod tests {
         std::fs::create_dir_all(&new_dir).unwrap();
         let (new_segments, _) = mmap_source_dim(&new_dir, &kept_rows, RDIM);
         let new_access = MmapVectorAccess::new(&new_segments, 1 << 20, RDIM);
-        let hits = ann.probe(&kept_rows[11].1, 64, 5, &new_access, None).unwrap();
+        let hits = ann
+            .probe(&kept_rows[11].1, 64, 5, &new_access, None)
+            .unwrap();
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|(_, slot)| (*slot as usize) < kept.len()));
         assert_eq!(hits[0].1, 11);
@@ -1171,19 +1220,26 @@ mod tests {
         let all: Vec<u32> = owned.iter().map(|(slot, _)| *slot).collect();
 
         // An untrained space has nothing to migrate: the caller must rebuild.
-        assert!(ann.remap_into(&all, &vec![Some(0); all.len()], &access).is_none());
+        assert!(ann
+            .remap_into(&all, &vec![Some(0); all.len()], &access)
+            .is_none());
 
         ann.rebuild_from_access(&all, &access).unwrap();
         // Every slot reclaimed: no entry point survives, so no migration.
         assert!(
-            ann.remap_into(&all, &vec![None; all.len()], &access).is_none(),
+            ann.remap_into(&all, &vec![None; all.len()], &access)
+                .is_none(),
             "a fully reclaimed graph must decline instead of producing an empty one"
         );
         // A migration that does not cover the reported row set is refused too:
         // the row hash must never claim rows the graph does not hold.
         let truncated = &all[..10];
-        assert!(ann.remap_into(truncated, &vec![Some(0); all.len()], &access).is_none());
+        assert!(ann
+            .remap_into(truncated, &vec![Some(0); all.len()], &access)
+            .is_none());
         // And an empty request is a caller error, not an empty graph.
-        assert!(ann.remap_into(&[], &vec![None; all.len()], &access).is_none());
+        assert!(ann
+            .remap_into(&[], &vec![None; all.len()], &access)
+            .is_none());
     }
 }

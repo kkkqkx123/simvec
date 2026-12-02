@@ -459,7 +459,14 @@ fn kind_stale_posting_manifest_is_rebuilt() {
     }
     // Simulate the crash window: the manifest is gone, so it can no longer
     // vouch for the buckets.
-    std::fs::remove_file(data_dir(&dir).join("spaces").join("").join("postings").join("manifest.bin")).unwrap();
+    std::fs::remove_file(
+        data_dir(&dir)
+            .join("spaces")
+            .join("")
+            .join("postings")
+            .join("manifest.bin"),
+    )
+    .unwrap();
 
     let reopened = KindStore::open(&dir, &storage).unwrap();
     assert!(!reopened.postings_restored());
@@ -669,8 +676,14 @@ fn multi_updates_reuse_arena_capacity() {
         )
         .unwrap();
     let (second_len, second_slots) = store.multi_stats();
-    assert_eq!(second_len, first_len, "same sub-vector count must reuse capacity");
-    assert_eq!(second_slots, first_slots, "update must not allocate a new slot");
+    assert_eq!(
+        second_len, first_len,
+        "same sub-vector count must reuse capacity"
+    );
+    assert_eq!(
+        second_slots, first_slots,
+        "update must not allocate a new slot"
+    );
 
     let hits = engine
         .search(

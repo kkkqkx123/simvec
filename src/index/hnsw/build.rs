@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use crate::error::{Result, VectorSearchError};
 use crate::index::IndexBuildParams;
-use crate::metrics::timed_write_lock;
 use crate::index::{MmapVectorAccess, VectorAccess};
+use crate::metrics::timed_write_lock;
 use crate::types::HnswConfig;
 
 use super::*;
@@ -258,11 +258,9 @@ impl HnswIndex {
             return;
         };
 
-        let Some(entry_dist) = access.distance_to(
-            (entry.slot + slot_base) as u64,
-            vector,
-            self.metric,
-        ) else {
+        let Some(entry_dist) =
+            access.distance_to((entry.slot + slot_base) as u64, vector, self.metric)
+        else {
             return;
         };
         let mut ep = vec![Cand {
@@ -276,8 +274,16 @@ impl HnswIndex {
             let Some(&start) = ep.first() else {
                 return;
             };
-            let best =
-                self.greedy_step(vector, start, lc, access, segment_slots, None, slot_base, None);
+            let best = self.greedy_step(
+                vector,
+                start,
+                lc,
+                access,
+                segment_slots,
+                None,
+                slot_base,
+                None,
+            );
             ep = vec![best];
             lc -= 1;
         }
@@ -299,12 +305,8 @@ impl HnswIndex {
                     query_norm: None,
                 },
             );
-            let selected = self.select_neighbors(
-                &result.live,
-                self.layer_cap(layer),
-                access,
-                slot_base,
-            );
+            let selected =
+                self.select_neighbors(&result.live, self.layer_cap(layer), access, slot_base);
             let previous = {
                 let mut adjacency =
                     timed_write_lock(self.lock_metrics.as_deref(), node.layer(layer));
@@ -315,14 +317,7 @@ impl HnswIndex {
             let new: Vec<u32> = selected.iter().map(|c| c.slot).collect();
             self.record_neighbor_change(slot, layer, &previous, &new);
             for cand in &selected {
-                self.link_neighbor(
-                    cand.slot,
-                    slot,
-                    cand.dist,
-                    layer,
-                    access,
-                    slot_base,
-                );
+                self.link_neighbor(cand.slot, slot, cand.dist, layer, access, slot_base);
             }
             ep = result.live;
         }
@@ -505,11 +500,8 @@ impl HnswIndex {
             let HnswLinkScratch { pool, selected } = &mut *link;
             pool.clear();
             pool.extend(adj.iter().filter_map(|&s| {
-                let dist = access.distance_between(
-                    neighbor_slot,
-                    (s + slot_base) as u64,
-                    self.metric,
-                )?;
+                let dist =
+                    access.distance_between(neighbor_slot, (s + slot_base) as u64, self.metric)?;
                 Some(Cand { dist, slot: s })
             }));
             pool.push(Cand {

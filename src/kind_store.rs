@@ -32,17 +32,17 @@ mod tests;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 
 use crate::error::{Result, VectorSearchError};
 use crate::metrics::Metrics;
+use crate::storage::multi_arena::MultiArena;
 use crate::storage::point_blobs::BlobRef;
 use crate::storage::postings::Postings;
-use crate::storage::multi_arena::MultiArena;
 use crate::storage::segmented_blobs::SegmentedBlobs;
 use crate::storage::{CollectionLock, Generation, IdMap, Wal};
 use crate::types::{Payload, PointId, StorageConfig, VectorKind};
@@ -54,13 +54,13 @@ mod state;
 mod write;
 
 pub(crate) use self::score::apply_idf_weights;
-pub(crate) use self::score::MultiQueryScorer;
 pub(crate) use self::score::prefer_posting_scan;
 #[allow(unused_imports)]
 pub(crate) use self::score::score_view;
 pub(crate) use self::score::score_view_with_norm;
 pub(crate) use self::score::sparse_candidate_scores_pruned;
 pub(crate) use self::score::truncate_topk;
+pub(crate) use self::score::MultiQueryScorer;
 pub use self::write::kind_upsert_record;
 
 /// One live point of a Sparse/Multi collection.

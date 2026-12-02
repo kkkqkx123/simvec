@@ -367,7 +367,10 @@ fn maintenance_status_reports_segment_shape() {
 
         assert_eq!(status.get("healthy").and_then(|h| h.as_bool()), Some(true));
         assert!(
-            status.get("persisted_lsn").and_then(|v| v.as_u64()).is_some(),
+            status
+                .get("persisted_lsn")
+                .and_then(|v| v.as_u64())
+                .is_some(),
             "persisted_lsn must be a number: {status}"
         );
         assert!(
@@ -676,7 +679,14 @@ fn c_api_search_options_test() {
         for (id, v) in [("a", [1.0f32, 0.0]), ("b", [-0.25, 0.0]), ("c", [0.5, 0.0])] {
             let id_c = cstr(id);
             assert_eq!(
-                write::simvec_upsert(handle, name.as_ptr(), id_c.as_ptr(), v.as_ptr(), v.len(), ptr::null()),
+                write::simvec_upsert(
+                    handle,
+                    name.as_ptr(),
+                    id_c.as_ptr(),
+                    v.as_ptr(),
+                    v.len(),
+                    ptr::null()
+                ),
                 OK
             );
         }
@@ -706,7 +716,11 @@ fn c_api_search_options_test() {
             ..Default::default()
         };
         let all = run(&no_threshold);
-        assert_eq!(all.as_array().map(Vec::len), Some(3), "has=0 disables the bound");
+        assert_eq!(
+            all.as_array().map(Vec::len),
+            Some(3),
+            "has=0 disables the bound"
+        );
 
         // A negative threshold that actually excludes the -0.25 point.
         let with_threshold = simvec_search_options_t {

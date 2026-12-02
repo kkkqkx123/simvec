@@ -12,7 +12,6 @@ use crate::types::{
 
 use super::{score_pair_with_norm, sparse_scores, truncate_topk, NamedStore};
 
-
 impl NamedStore {
     /// Declared named-vector spaces.
     pub fn spaces(&self) -> BTreeMap<String, VectorSpaceConfig> {
@@ -141,7 +140,12 @@ impl NamedStore {
         directory
             + norms
             + postings
-            + self.blobs.load().values().map(|blobs| blobs.mapped_bytes()).sum::<u64>()
+            + self
+                .blobs
+                .load()
+                .values()
+                .map(|blobs| blobs.mapped_bytes())
+                .sum::<u64>()
             + arena
     }
 
@@ -155,14 +159,12 @@ impl NamedStore {
         arena_maps: &std::collections::HashMap<String, Arc<memmap2::Mmap>>,
     ) -> Option<crate::types::VectorData> {
         if let (Some(map), Some(meta)) = (arena_maps.get(space), self.spaces.get(space)) {
-            let flat = crate::storage::multi_arena::multi_slice(map, blob, meta.vector_size)?
-                .to_vec();
-            return Some(crate::types::VectorData::Multi(
-                crate::types::MultiVector {
-                    flat,
-                    dim: meta.vector_size,
-                },
-            ));
+            let flat =
+                crate::storage::multi_arena::multi_slice(map, blob, meta.vector_size)?.to_vec();
+            return Some(crate::types::VectorData::Multi(crate::types::MultiVector {
+                flat,
+                dim: meta.vector_size,
+            }));
         }
         let column = self.space_blobs(space);
         let reader = column.reader();
@@ -409,10 +411,7 @@ impl NamedStore {
                             .record_search_retry(crate::metrics::SearchRetry::EfDoubling);
                     }
                     if kept >= target_n {
-                        candidates = hits
-                            .into_iter()
-                            .map(|(_score, slot)| (slot, 0.0))
-                            .collect();
+                        candidates = hits.into_iter().map(|(_score, slot)| (slot, 0.0)).collect();
                         used_ann = true;
                     }
                     // else: too few filter-passing candidates even after
@@ -497,7 +496,10 @@ impl NamedStore {
                         continue;
                     };
                     let Some(view) = crate::storage::point_blobs::view_for_score(
-                        entry, dtype, params, &mut scratch,
+                        entry,
+                        dtype,
+                        params,
+                        &mut scratch,
                     ) else {
                         continue;
                     };

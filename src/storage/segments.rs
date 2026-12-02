@@ -345,9 +345,7 @@ pub(crate) fn read_one_tracker(
         return Ok(None);
     }
     let tracker = snapshot::read::<IdTracker>(&path)?.ok_or_else(|| {
-        VectorSearchError::CorruptData(format!(
-            "id tracker in segment {start} failed its checksum"
-        ))
+        VectorSearchError::CorruptData(format!("id tracker in segment {start} failed its checksum"))
     })?;
     if tracker.generation != generation {
         return Err(VectorSearchError::CorruptData(format!(
@@ -749,7 +747,12 @@ impl ColdIdTracker {
     /// registration without re-reading the payload files.
     pub(crate) fn live_slots(&self) -> Vec<u32> {
         let mut out = Vec::new();
-        for slot in self.numeric.iter().map(|(_, s)| s).chain(self.uuid.iter().map(|(_, s)| s)) {
+        for slot in self
+            .numeric
+            .iter()
+            .map(|(_, s)| s)
+            .chain(self.uuid.iter().map(|(_, s)| s))
+        {
             if !slot.free.load(Ordering::Relaxed) {
                 out.push(self.start + slot.offset);
             }
@@ -814,9 +817,12 @@ mod tests {
     #[test]
     fn entries_split_slots_and_report_garbage() {
         let tomb = [false, true, false, false, true, true, false, false];
-        let entries = derive_entries(8, 4, |s| tomb[s], |index| {
-            (9 + index as u64, 8 + index as u64)
-        });
+        let entries = derive_entries(
+            8,
+            4,
+            |s| tomb[s],
+            |index| (9 + index as u64, 8 + index as u64),
+        );
         assert_eq!(entries.len(), 2);
         assert_eq!((entries[0].start, entries[0].end), (0, 4));
         assert_eq!(entries[0].capacity, 4);
@@ -893,10 +899,7 @@ mod tests {
         assert_eq!(cold.find_id(&num), Some(100));
         assert_eq!(cold.find("deleted"), None);
         assert_eq!(cold.find_id(&gone), None);
-        assert_eq!(
-            cold.find("0193f3c2-0000-4000-8000-000000000000"),
-            Some(103)
-        );
+        assert_eq!(cold.find("0193f3c2-0000-4000-8000-000000000000"), Some(103));
         assert_eq!(cold.find_id(&uuid), Some(103));
         assert_eq!(cold.find("missing"), None);
         assert_eq!(cold.find_id(&missing), None);

@@ -198,10 +198,7 @@ impl SegmentedBlobs {
                 len: 0,
             });
         }
-        let len = segments
-            .last()
-            .map(|seg| seg.start + seg.len)
-            .unwrap_or(0);
+        let len = segments.last().map(|seg| seg.start + seg.len).unwrap_or(0);
         Ok(Self {
             dir: dir.to_path_buf(),
             file_name,
@@ -340,7 +337,6 @@ impl SegmentedBlobsReader<'_> {
     pub(crate) fn to_data(&self, blob: BlobRef) -> Option<VectorData> {
         self.view(blob).map(|view| view.to_data())
     }
-
 }
 
 fn open_blob_file(path: &Path, create: bool) -> Result<std::fs::File> {

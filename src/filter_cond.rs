@@ -17,7 +17,16 @@ pub type PayloadValue = serde_json::Value;
 
 /// Point identifier: numeric or UUID-shaped string.
 #[derive(
-    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize, utoipa::ToSchema,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    utoipa::ToSchema,
 )]
 #[serde(untagged)]
 pub enum PointId {

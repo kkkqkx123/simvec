@@ -128,20 +128,20 @@ impl SpaceQuant {
     /// newly written slot so a checkpoint can tell whether a full re-encode is
     /// needed without walking the codes.
     pub(crate) fn note_written(&self) {
-        let _ = self.covered_rows.try_update(
-            Ordering::AcqRel,
-            Ordering::Acquire,
-            |rows| (rows != u64::MAX).then(|| rows.saturating_add(1)),
-        );
+        let _ = self
+            .covered_rows
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |rows| {
+                (rows != u64::MAX).then(|| rows.saturating_add(1))
+            });
     }
 
     /// Record that a coded slot stopped being live.
     pub(crate) fn note_deleted(&self) {
-        let _ = self.covered_rows.try_update(
-            Ordering::AcqRel,
-            Ordering::Acquire,
-            |rows| (rows != u64::MAX && rows > 0).then(|| rows - 1),
-        );
+        let _ = self
+            .covered_rows
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |rows| {
+                (rows != u64::MAX && rows > 0).then(|| rows - 1)
+            });
     }
 
     /// Whether the codes can be used for traversal right now.
@@ -171,7 +171,8 @@ impl SpaceQuant {
         self.covered_rows.store(u64::MAX, Ordering::Release);
         self.store
             .rebuild_from_access(slots, access, self.dim, &stopped)?;
-        self.covered_rows.store(slots.len() as u64, Ordering::Release);
+        self.covered_rows
+            .store(slots.len() as u64, Ordering::Release);
         Ok(())
     }
 
@@ -182,7 +183,9 @@ impl SpaceQuant {
         let capacity = self.store.meta_snapshot().slot_capacity;
         if u64::from(slot) >= capacity {
             // Grow with headroom so a write burst does not fsync per point.
-            let target = u64::from(slot).saturating_add(1).max(capacity.saturating_mul(2));
+            let target = u64::from(slot)
+                .saturating_add(1)
+                .max(capacity.saturating_mul(2));
             self.store.grow_to(target)?;
         }
         self.store.write_slot(u64::from(slot), vector)?;
@@ -283,9 +286,16 @@ mod tests {
         assert!(quant.covers(20));
         assert_eq!(quant.state(), "ready");
 
-        let reopened = SpaceQuant::open(&gen, "v", DIM, DistanceMetric::Euclid, &QuantizationConfig::scalar(0.99), 32)
-            .unwrap()
-            .expect("codes survive a reopen");
+        let reopened = SpaceQuant::open(
+            &gen,
+            "v",
+            DIM,
+            DistanceMetric::Euclid,
+            &QuantizationConfig::scalar(0.99),
+            32,
+        )
+        .unwrap()
+        .expect("codes survive a reopen");
         assert!(reopened.is_ready());
     }
 
@@ -295,26 +305,37 @@ mod tests {
         let gen = dir.path().join("g");
         std::fs::create_dir_all(&gen).unwrap();
         // No codes yet: opening is a soft miss, never an error.
-        assert!(
-            SpaceQuant::open(&gen, "v", DIM, DistanceMetric::Cosine, &QuantizationConfig::binary(), 8)
-                .unwrap()
-                .is_none()
-        );
+        assert!(SpaceQuant::open(
+            &gen,
+            "v",
+            DIM,
+            DistanceMetric::Cosine,
+            &QuantizationConfig::binary(),
+            8
+        )
+        .unwrap()
+        .is_none());
 
         let owned = rows(4);
         let (segments, _flat) = mmap_source(dir.path(), &owned);
         let access = MmapVectorAccess::new(&segments, 1 << 20, DIM);
         let slots: Vec<u32> = owned.iter().map(|(slot, _)| *slot).collect();
         let config = QuantizationConfig::binary();
-        let quant =
-            SpaceQuant::create(&gen, "v", DIM, DistanceMetric::Cosine, &config, 8).unwrap();
+        let quant = SpaceQuant::create(&gen, "v", DIM, DistanceMetric::Cosine, &config, 8).unwrap();
         quant.rebuild(&slots, &access).unwrap();
         assert!(quant.is_ready());
 
         // A truncated code file must degrade to "no codes" instead of failing.
         let path = SpaceQuant::quant_dir(&gen, "v").join("quant.bin");
         std::fs::write(&path, vec![0u8; 3]).unwrap();
-        let reopened = SpaceQuant::open(&gen, "v", DIM, DistanceMetric::Cosine, &QuantizationConfig::binary(), 8);
+        let reopened = SpaceQuant::open(
+            &gen,
+            "v",
+            DIM,
+            DistanceMetric::Cosine,
+            &QuantizationConfig::binary(),
+            8,
+        );
         assert!(reopened.is_ok());
         if let Ok(Some(store)) = reopened {
             assert!(!store.is_ready(), "a corrupt code file is not ready");
@@ -323,8 +344,7 @@ mod tests {
 
     #[test]
     fn product_quantization_is_not_supported_for_named_spaces() {
-        let product =
-            QuantizationConfig::product(crate::types::CompressionRatio::X4);
+        let product = QuantizationConfig::product(crate::types::CompressionRatio::X4);
         assert!(!SpaceQuant::supports(&product));
         assert!(SpaceQuant::supports(&QuantizationConfig::scalar(0.99)));
     }

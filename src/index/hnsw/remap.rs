@@ -107,11 +107,7 @@ impl HnswIndex {
                 let source = node.layer(layer).read();
                 let mut kept: Vec<u32> = Vec::with_capacity(source.len());
                 for &neighbor in source.iter() {
-                    let Some(mapped) = new_of_old
-                        .get(neighbor as usize)
-                        .copied()
-                        .flatten()
-                    else {
+                    let Some(mapped) = new_of_old.get(neighbor as usize).copied().flatten() else {
                         if layer == 0 {
                             lost_ground_edge = true;
                         }
@@ -161,9 +157,7 @@ impl HnswIndex {
                 .read()
                 .iter()
                 .enumerate()
-                .filter_map(|(slot, node)| {
-                    node.as_ref().map(|node| (slot as u32, node.level))
-                })
+                .filter_map(|(slot, node)| node.as_ref().map(|node| (slot as u32, node.level)))
                 .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
         });
         let Some((entry_slot, entry_level)) = entry else {
@@ -215,7 +209,12 @@ impl HnswIndex {
                             if two_hop as u32 == old {
                                 continue;
                             }
-                            if new_of_old.get(two_hop as usize).copied().flatten().is_none() {
+                            if new_of_old
+                                .get(two_hop as usize)
+                                .copied()
+                                .flatten()
+                                .is_none()
+                            {
                                 continue;
                             }
                             if seen.contains(&two_hop) {
@@ -264,10 +263,7 @@ impl HnswIndex {
         index
             .healed_edges
             .store(healed_edges, std::sync::atomic::Ordering::Relaxed);
-        Ok(Some(RemappedGraph {
-            index,
-            orphaned,
-        }))
+        Ok(Some(RemappedGraph { index, orphaned }))
     }
 
     /// Configuration sufficient to construct an equivalent instance.

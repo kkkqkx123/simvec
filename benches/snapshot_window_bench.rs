@@ -188,7 +188,10 @@ fn main() {
 
     println!("\nsnapshot window (live={live}, writers={writers}, dim={DIM})");
     println!("snapshot: {snap_bytes} bytes in {snap_ms:.1} ms");
-    println!("baseline per-op apply: p50 {base_p50} us, max {base_max} us (n={})", base.len());
+    println!(
+        "baseline per-op apply: p50 {base_p50} us, max {base_max} us (n={})",
+        base.len()
+    );
     println!(
         "in-window per-op apply: p50 {window_p50} us, max {window_max} us (n={}), window/snapshot overlap on every op above",
         window.len()

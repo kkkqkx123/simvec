@@ -64,12 +64,7 @@ fn points(ids: impl Iterator<Item = u64>) -> Vec<VectorPoint> {
 
 fn queries(n: u64) -> Vec<Vec<f32>> {
     (0..n)
-        .map(|i| {
-            vector(i * 31 + 7)
-                .into_iter()
-                .map(|x| x + 0.013)
-                .collect()
-        })
+        .map(|i| vector(i * 31 + 7).into_iter().map(|x| x + 0.013).collect())
         .collect()
 }
 
@@ -87,11 +82,8 @@ fn recall(
             .map(|id| (cosine_distance(probe, &vector(*id)), *id))
             .collect();
         truth.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let expected: HashSet<String> = truth
-            .iter()
-            .take(k)
-            .map(|(_, id)| id.to_string())
-            .collect();
+        let expected: HashSet<String> =
+            truth.iter().take(k).map(|(_, id)| id.to_string()).collect();
         let query = SearchQuery::with_named("v", VectorData::dense(probe.clone()), k);
         let got: HashSet<String> = engine
             .search(collection, &query)
@@ -109,9 +101,7 @@ fn compaction_preserves_ann_recall_and_reload() {
     let dir = tempfile::tempdir().unwrap();
     let engine = LocalVectorEngine::open(dir.path()).unwrap();
     engine.create_collection("c", &config()).unwrap();
-    engine
-        .upsert_batch("c", &points(0..POINTS))
-        .unwrap();
+    engine.upsert_batch("c", &points(0..POINTS)).unwrap();
     // Publish the graph (a checkpoint does that for a named dense space).
     engine.compact_collection("c").unwrap();
 

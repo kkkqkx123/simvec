@@ -326,8 +326,14 @@ pub fn view_for_score<'a>(
         return None;
     }
     let dim = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
-    crate::distance::dtype::decode_typed_into(dtype, dim, &bytes[VECTOR_HEADER_BYTES..], params, scratch)
-        .ok()?;
+    crate::distance::dtype::decode_typed_into(
+        dtype,
+        dim,
+        &bytes[VECTOR_HEADER_BYTES..],
+        params,
+        scratch,
+    )
+    .ok()?;
     Some(VectorView::Dense(scratch))
 }
 
@@ -454,12 +460,22 @@ mod tests {
         vectors.insert("b".to_string(), sparse());
         let entries = vectors
             .iter()
-            .map(|(name, data)| (order.get(name).copied().unwrap_or(u16::MAX), encode_vector(data)))
+            .map(|(name, data)| {
+                (
+                    order.get(name).copied().unwrap_or(u16::MAX),
+                    encode_vector(data),
+                )
+            })
             .collect();
         let bytes = pack_named(entries);
         let view_at = |blob: &[u8], space: u16| {
             named_entries(blob)
-                .and_then(|entries| entries.into_iter().find(|(idx, _)| *idx == space).map(|(_, b)| b))
+                .and_then(|entries| {
+                    entries
+                        .into_iter()
+                        .find(|(idx, _)| *idx == space)
+                        .map(|(_, b)| b)
+                })
                 .and_then(decode_vector)
                 .map(|v| v.to_data())
         };
@@ -515,7 +531,8 @@ mod tests {
         assert_eq!(legacy, typed_f32);
         assert_eq!(vector_dtype(&legacy), Some(VectorDataType::F32));
         assert_eq!(
-            decode_vector_typed(&typed_f32, crate::distance::dtype::QuantParams::default()).unwrap(),
+            decode_vector_typed(&typed_f32, crate::distance::dtype::QuantParams::default())
+                .unwrap(),
             data
         );
     }
@@ -539,8 +556,7 @@ mod tests {
             assert_eq!(vector_dtype(&bytes), Some(dtype));
             // Zero-copy decoder must refuse typed bodies.
             assert!(decode_vector(&bytes).is_none());
-            let decoded =
-                decode_vector_typed(&bytes, used_params).unwrap();
+            let decoded = decode_vector_typed(&bytes, used_params).unwrap();
             let VectorData::Dense(decoded_values) = decoded else {
                 panic!("expected dense");
             };

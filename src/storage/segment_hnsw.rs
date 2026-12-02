@@ -196,14 +196,7 @@ impl SegmentGraph {
         let Ok(index) = self.ensure_materialized(metrics) else {
             return;
         };
-        index.heal_deleted_with_dtype(
-            slot,
-            vectors,
-            segment_slots,
-            slot_base,
-            deleted,
-            dtype,
-        );
+        index.heal_deleted_with_dtype(slot, vectors, segment_slots, slot_base, deleted, dtype);
     }
 
     pub(super) fn probe_candidates(
@@ -229,9 +222,14 @@ impl SegmentGraph {
         ctx: &crate::index::hnsw::HnswSearchContext<'_>,
     ) -> Result<Vec<(f32, u32)>> {
         match self {
-            SegmentGraph::Resident { frozen, .. } => {
-                frozen.probe_candidates_iterative(query, ef, k, max_iterations, max_scan_tuples, ctx)
-            }
+            SegmentGraph::Resident { frozen, .. } => frozen.probe_candidates_iterative(
+                query,
+                ef,
+                k,
+                max_iterations,
+                max_scan_tuples,
+                ctx,
+            ),
             SegmentGraph::Materialized { index } => {
                 index.probe_candidates_iterative(query, ef, k, max_iterations, max_scan_tuples, ctx)
             }

@@ -132,9 +132,7 @@ impl StorageConfig {
                 "maintenance_tick_secs must be within [1, 3600]".to_string(),
             ));
         }
-        if self.maintenance_checkpoint_workers == 0
-            || self.maintenance_checkpoint_workers > 8
-        {
+        if self.maintenance_checkpoint_workers == 0 || self.maintenance_checkpoint_workers > 8 {
             return Err(VectorSearchError::InvalidConfig(
                 "maintenance_checkpoint_workers must be within [1, 8]".to_string(),
             ));

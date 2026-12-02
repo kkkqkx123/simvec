@@ -1,7 +1,7 @@
 use super::*;
 use crate::error::{Result, VectorSearchError};
-use std::sync::atomic::Ordering;
 use crate::types::{CollectionConfig, DistanceMetric, VectorPoint};
+use std::sync::atomic::Ordering;
 
 fn config(dim: usize) -> CollectionConfig {
     CollectionConfig::new(dim, DistanceMetric::Cosine)
@@ -630,7 +630,8 @@ fn test_snapshot_rejects_existing_target() {
     std::fs::create_dir_all(&restore_dir).unwrap();
     std::fs::write(restore_dir.join("keep.txt"), b"not ours").unwrap();
 
-    let err = restore_snapshot(&snap_dir, &restore_dir).expect_err("must refuse an existing target");
+    let err =
+        restore_snapshot(&snap_dir, &restore_dir).expect_err("must refuse an existing target");
     assert!(err.to_string().contains("already exists"), "{err}");
     // The existing directory is left untouched.
     assert_eq!(
@@ -716,11 +717,18 @@ fn slot_bytes(store: &CollectionStore, slot: u32) -> Vec<u8> {
     let meta = store.meta();
     let vectors = store.data_arc();
     let snapshot = vectors.vectors.snapshot();
-    let values =
-        super::vectors::Vectors::read_slot(&snapshot, slot as u64, meta.segment_slots, meta.vector_size)
-            .expect("slot readable")
-            .to_vec();
-    values.iter().flat_map(|value| value.to_le_bytes()).collect()
+    let values = super::vectors::Vectors::read_slot(
+        &snapshot,
+        slot as u64,
+        meta.segment_slots,
+        meta.vector_size,
+    )
+    .expect("slot readable")
+    .to_vec();
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
 }
 
 /// An upsert of an id that is already live appends a new slot and tombstones
@@ -815,12 +823,7 @@ fn test_overwrite_never_rewrites_a_complete_segment() {
     let segment = store.data_dir().join("segments").join(format!("{:010}", 0));
     let before: Vec<(String, Vec<u8>)> = ["vectors.bin", "keys.bin", "tombstones.bin"]
         .iter()
-        .map(|name| {
-            (
-                name.to_string(),
-                std::fs::read(segment.join(name)).unwrap(),
-            )
-        })
+        .map(|name| (name.to_string(), std::fs::read(segment.join(name)).unwrap()))
         .collect();
 
     upsert_logged(&store, &VectorPoint::new(2u64, vec![5.0; 4]));
@@ -846,8 +849,8 @@ fn test_overwrite_never_rewrites_a_complete_segment() {
 fn test_frozen_segment_slots_are_never_reclaimed() {
     let dir = tempfile::tempdir().unwrap();
     let store_dir = dir.path().join("col_frozen");
-    let store =
-        CollectionStore::create_with_segment_slots(&store_dir, "col_frozen", &config(4), 4).unwrap();
+    let store = CollectionStore::create_with_segment_slots(&store_dir, "col_frozen", &config(4), 4)
+        .unwrap();
     for id in 1..=8u64 {
         upsert_logged(&store, &point(id, 4));
     }
@@ -1763,14 +1766,10 @@ fn test_dense_snapshot_restores_id_directory() {
 
     let data = data_dir(&store_dir);
     let generation = super::Generation::open(&store_dir).unwrap();
-    let (tracked, versions) = super::segments::read_id_trackers(
-        &data,
-        generation.id(),
-        4,
-        store.meta().slot_capacity,
-    )
-    .unwrap()
-    .unwrap();
+    let (tracked, versions) =
+        super::segments::read_id_trackers(&data, generation.id(), 4, store.meta().slot_capacity)
+            .unwrap()
+            .unwrap();
     assert_eq!(tracked.len(), 1);
     assert_eq!(versions.len(), 2);
 
@@ -2225,23 +2224,27 @@ fn test_f16_dtype_is_applied_and_persisted() {
 
     // A value f16 cannot represent exactly (0.1 -> 0.0999755859...).
     let original = [0.1f32, 0.2, 0.3];
-    upsert_logged(
-        &store,
-        &VectorPoint::new(1u64, original.to_vec()),
-    );
+    upsert_logged(&store, &VectorPoint::new(1u64, original.to_vec()));
     store.checkpoint().unwrap();
 
     // The dtype header is present in the segment directory.
     let data = data_dir(&store_dir);
     let header = super::segments::segment_dir(&data, 0).join(super::vectors::VECTOR_DTYPE_FILE);
     assert!(header.exists(), "segment dtype header must be persisted");
-    let meta: super::vectors::VectorDtypeMeta = super::snapshot::read_strict(&header).unwrap().unwrap();
+    let meta: super::vectors::VectorDtypeMeta =
+        super::snapshot::read_strict(&header).unwrap().unwrap();
     assert_eq!(meta.dtype, VectorDataType::F16);
-    assert_eq!(store.data_arc().vectors.dtype_meta().dtype, VectorDataType::F16);
+    assert_eq!(
+        store.data_arc().vectors.dtype_meta().dtype,
+        VectorDataType::F16
+    );
     drop(store);
 
     let reopened = CollectionStore::open(&store_dir).unwrap();
-    assert_eq!(reopened.data_arc().vectors.dtype_meta().dtype, VectorDataType::F16);
+    assert_eq!(
+        reopened.data_arc().vectors.dtype_meta().dtype,
+        VectorDataType::F16
+    );
     let got = reopened.get(&PointId::from(1u64)).unwrap().unwrap();
     let stored = got.vector();
     // The stored value differs from the f32 original (quantized) but matches
@@ -2251,8 +2254,14 @@ fn test_f16_dtype_is_applied_and_persisted() {
         "f16 write must lose f32 precision; got {}",
         stored[0]
     );
-    let expected = crate::distance::dtype::f16_to_f32(crate::distance::dtype::f32_to_f16(original[0]));
-    assert!((stored[0] - expected).abs() < 1e-7, "stored {} != f16 {}", stored[0], expected);
+    let expected =
+        crate::distance::dtype::f16_to_f32(crate::distance::dtype::f32_to_f16(original[0]));
+    assert!(
+        (stored[0] - expected).abs() < 1e-7,
+        "stored {} != f16 {}",
+        stored[0],
+        expected
+    );
 }
 
 /// A corrupt dtype header on a published generation is CorruptData, never a
@@ -2300,9 +2309,8 @@ fn test_frozen_segments_serve_resident_after_reload() {
     let query = SearchQuery::new(vec![0.0, 1.0], 9);
     let before: Vec<(u32, String)>;
     {
-        let store =
-            CollectionStore::create_with_segment_slots(&store_dir, "col_resident", &cfg, 4)
-                .unwrap();
+        let store = CollectionStore::create_with_segment_slots(&store_dir, "col_resident", &cfg, 4)
+            .unwrap();
         for id in 0..9u64 {
             upsert_logged(&store, &VectorPoint::new(id, vec![id as f32 * 0.01, 1.0]));
         }

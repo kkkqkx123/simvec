@@ -7,9 +7,9 @@ use parking_lot::Mutex;
 
 use crate::error::{Result, VectorSearchError};
 use crate::metrics::Metrics;
+use crate::storage::multi_arena::MultiArena;
 use crate::storage::point_blobs::BlobRef;
 use crate::storage::postings::Postings;
-use crate::storage::multi_arena::MultiArena;
 use crate::storage::segmented_blobs::{SegmentedBlobs, DEFAULT_SEGMENT_BYTES};
 use crate::storage::spaces_meta::{
     self, DtypeParams, SpaceMeta, SpacesManifest, DEFAULT_SEGMENT_SLOTS,
@@ -107,7 +107,14 @@ impl KindStore {
         );
         spaces_meta::write(
             &data_dir,
-            &SpacesManifest::new(name, generation.id(), generation.lsn(), spaces, BTreeMap::from([(KIND_SPACE.to_string(), 0u16)]), config.max_points),
+            &SpacesManifest::new(
+                name,
+                generation.id(),
+                generation.lsn(),
+                spaces,
+                BTreeMap::from([(KIND_SPACE.to_string(), 0u16)]),
+                config.max_points,
+            ),
         )?;
         let seg_root = spaces_meta::segment_dir(&data_dir, KIND_SPACE, 0)
             .parent()
@@ -314,11 +321,7 @@ impl KindStore {
         // and lsn. If it is missing or stale, rebuild from live payloads.
         let gen = self.generation.read();
         let restored = crate::storage::PayloadIndexManager::load(&gen.path(), gen.id(), gen.lsn())
-            .is_some_and(|data| {
-                inner
-                    .payload_indexes
-                    .restore(data, gen.id(), gen.lsn())
-            });
+            .is_some_and(|data| inner.payload_indexes.restore(data, gen.id(), gen.lsn()));
         drop(gen);
         if restored {
             // WAL replay after the checkpoint may have touched slots; fold
@@ -374,7 +377,10 @@ impl KindStore {
                                 point.slot
                             ))
                         })?;
-                    self.check_view(&crate::types::VectorView::Multi { flat, dim: self.dim })?;
+                    self.check_view(&crate::types::VectorView::Multi {
+                        flat,
+                        dim: self.dim,
+                    })?;
                 } else {
                     let blobs_guard = self.blobs.load();
                     let reader = blobs_guard.reader();
@@ -421,8 +427,10 @@ impl KindStore {
         self.ensure_not_poisoned()?;
         let started = std::time::Instant::now();
         let _gate = self.gate.lock();
-        self.checkpoint_gate_wait_us
-            .store(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.checkpoint_gate_wait_us.store(
+            started.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let mut inner = self.inner.lock();
         self.checkpoint_from_locked(&mut inner)
     }
@@ -477,7 +485,10 @@ impl KindStore {
         self.checkpoint_payloads(inner)?;
         let snapshot = KindSnapshot {
             lsn,
-            blobs_len: self.multi().as_ref().map_or_else(|| self.blobs.load().len(), |arena| arena.len()),
+            blobs_len: self
+                .multi()
+                .as_ref()
+                .map_or_else(|| self.blobs.load().len(), |arena| arena.len()),
             arena_slots: self.multi().as_ref().map_or(0, |arena| arena.slots()),
             payloads_len: self.payloads.load().len(),
             points: inner
@@ -527,12 +538,21 @@ impl KindStore {
         );
         spaces_meta::write(
             &gen_dir,
-            &SpacesManifest::new(&self.name, self.generation.read().id(), lsn, spaces, BTreeMap::from([(KIND_SPACE.to_string(), 0u16)]), self.max_points),
+            &SpacesManifest::new(
+                &self.name,
+                self.generation.read().id(),
+                lsn,
+                spaces,
+                BTreeMap::from([(KIND_SPACE.to_string(), 0u16)]),
+                self.max_points,
+            ),
         )?;
         // Persist derived field-index contents bound to this generation+lsn.
         // `field_indexes.bin` is acceleration only: a stale/missing file is
         // ignored on open and rebuilt from the authoritative payloads.
-        inner.payload_indexes.save(&gen_dir, self.generation.read().id(), lsn)?;
+        inner
+            .payload_indexes
+            .save(&gen_dir, self.generation.read().id(), lsn)?;
         // Bind the WAL watermark to this generation before it can be advanced.
         self.generation.write().set_lsn(lsn)?;
         // Everything up to `lsn` is durable in the snapshot, so whole segments
@@ -572,13 +592,23 @@ impl KindStore {
             .expect("segment dir has a parent")
             .to_path_buf();
         let blobs = SegmentedBlobs::open(
-            &staged_seg_root, BLOBS_FILE, DEFAULT_SEGMENT_BYTES, staged_state.blobs_len,
+            &staged_seg_root,
+            BLOBS_FILE,
+            DEFAULT_SEGMENT_BYTES,
+            staged_state.blobs_len,
         )?;
         let payloads = SegmentedBlobs::open(
-            &staged_seg_root, PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES, staged_state.payloads_len,
+            &staged_seg_root,
+            PAYLOADS_FILE,
+            DEFAULT_SEGMENT_BYTES,
+            staged_state.payloads_len,
         )?;
         let postings = Postings::open_with_index_type(
-            &staged.path().join("spaces").join(KIND_SPACE).join(POSTINGS_DIR),
+            &staged
+                .path()
+                .join("spaces")
+                .join(KIND_SPACE)
+                .join(POSTINGS_DIR),
             Some(lsn),
             self.sparse_datatype,
             self.sparse_dtype_params.into(),
@@ -606,7 +636,10 @@ impl KindStore {
             .expect("segment dir has a parent")
             .to_path_buf();
         self.blobs.store(Arc::new(SegmentedBlobs::open(
-            &seg_root, BLOBS_FILE, DEFAULT_SEGMENT_BYTES, staged_state.blobs_len,
+            &seg_root,
+            BLOBS_FILE,
+            DEFAULT_SEGMENT_BYTES,
+            staged_state.blobs_len,
         )?));
         if self.multi().is_some() {
             self.multi.store(Arc::new(Some(Arc::new(MultiArena::open(
@@ -616,7 +649,10 @@ impl KindStore {
             )?))));
         }
         self.payloads.store(Arc::new(SegmentedBlobs::open(
-            &seg_root, PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES, staged_state.payloads_len,
+            &seg_root,
+            PAYLOADS_FILE,
+            DEFAULT_SEGMENT_BYTES,
+            staged_state.payloads_len,
         )?));
         self.postings.store(Arc::new(Postings::open_with_index_type(
             &data_dir.join("spaces").join(KIND_SPACE).join(POSTINGS_DIR),
@@ -631,7 +667,9 @@ impl KindStore {
         inner.reverse = staged_state.reverse;
         inner.norms = staged_state.norms;
         self.rebuild_payload_indexes_in(&mut inner);
-        inner.payload_indexes.save(&data_dir, next_generation_id, lsn)?;
+        inner
+            .payload_indexes
+            .save(&data_dir, next_generation_id, lsn)?;
 
         // The published generation owns its snapshot; replay from its lsn even
         // if the checkpoint crash window leaves old WAL segments behind.
@@ -655,8 +693,10 @@ impl KindStore {
             .parent()
             .expect("segment dir has a parent")
             .to_path_buf();
-        let staging_blobs = SegmentedBlobs::create(&staging_seg_root, BLOBS_FILE, DEFAULT_SEGMENT_BYTES)?;
-        let staging_payloads = SegmentedBlobs::create(&staging_seg_root, PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES)?;
+        let staging_blobs =
+            SegmentedBlobs::create(&staging_seg_root, BLOBS_FILE, DEFAULT_SEGMENT_BYTES)?;
+        let staging_payloads =
+            SegmentedBlobs::create(&staging_seg_root, PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES)?;
         let staging_arena = if self.multi().is_some() {
             Some(MultiArena::create(&arena_root(dir))?)
         } else {
@@ -691,10 +731,12 @@ impl KindStore {
                 }
                 let blob = if let (Some(arena), Some(map)) = (&staging_arena, &old_map) {
                     let flat = crate::storage::multi_arena::multi_slice(map, point.blob, self.dim)
-                        .ok_or_else(|| VectorSearchError::CorruptData(format!(
-                            "point {} references a missing multi vector during compaction",
-                            point.id
-                        )))?;
+                        .ok_or_else(|| {
+                            VectorSearchError::CorruptData(format!(
+                                "point {} references a missing multi vector during compaction",
+                                point.id
+                            ))
+                        })?;
                     arena.put(slot, self.dim, flat)?
                 } else {
                     staging_blobs.append(bytes)?
@@ -729,7 +771,9 @@ impl KindStore {
 
         let snapshot = KindSnapshot {
             lsn,
-            blobs_len: staging_arena.as_ref().map_or_else(|| staging_blobs.len(), |arena| arena.len()),
+            blobs_len: staging_arena
+                .as_ref()
+                .map_or_else(|| staging_blobs.len(), |arena| arena.len()),
             arena_slots: staging_arena.as_ref().map_or(0, |arena| arena.slots()),
             payloads_len: staging_payloads.len(),
             points: points
@@ -755,7 +799,9 @@ impl KindStore {
                 distance: self.distance,
                 dim: self.dim,
                 multi_config: if self.kind == crate::types::VectorKind::Multi {
-                    Some(crate::types::MultiConfig::new(self.max_vectors_per_point.max(1)))
+                    Some(crate::types::MultiConfig::new(
+                        self.max_vectors_per_point.max(1),
+                    ))
                 } else {
                     None
                 },
@@ -772,7 +818,14 @@ impl KindStore {
         );
         spaces_meta::write(
             &dir,
-            &SpacesManifest::new(&self.name, staged.id(), lsn, spaces, BTreeMap::from([(KIND_SPACE.to_string(), 0u16)]), self.max_points),
+            &SpacesManifest::new(
+                &self.name,
+                staged.id(),
+                lsn,
+                spaces,
+                BTreeMap::from([(KIND_SPACE.to_string(), 0u16)]),
+                self.max_points,
+            ),
         )?;
         Ok(StagedKindState {
             points,
@@ -927,9 +980,8 @@ impl KindStore {
         let blob = if let (Some(arena), VectorData::Multi(multi)) = (self.multi(), &data) {
             arena.put(slot, self.dim, &multi.flat)?
         } else {
-            let (encoded, _) = crate::storage::point_blobs::encode_vector_typed(
-                &data, self.dtype, params,
-            )?;
+            let (encoded, _) =
+                crate::storage::point_blobs::encode_vector_typed(&data, self.dtype, params)?;
             self.blobs.load().append(&encoded)?
         };
         if let VectorData::Sparse { indices, values } = &data {

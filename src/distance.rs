@@ -428,12 +428,7 @@ mod tests {
                 }
                 // Top-level dispatch with the cached norm matches the
                 // uncached dispatch within the same tolerance.
-                let got = super::distance_with_query_norm(
-                    DistanceMetric::Cosine,
-                    &a,
-                    &b,
-                    Some(qn),
-                );
+                let got = super::distance_with_query_norm(DistanceMetric::Cosine, &a, &b, Some(qn));
                 assert_kernels_close(DistanceMetric::Cosine, dim, expected, got);
             }
         }
@@ -453,7 +448,11 @@ mod tests {
         // Non-Cosine metrics ignore the norm and stay exact.
         let a = [0.1f32, 0.2, 0.3, 0.4];
         let b = [0.5f32, 0.6, 0.7, 0.8];
-        for metric in [DistanceMetric::Euclid, DistanceMetric::Dot, DistanceMetric::Manhattan] {
+        for metric in [
+            DistanceMetric::Euclid,
+            DistanceMetric::Dot,
+            DistanceMetric::Manhattan,
+        ] {
             let expected = naive::distance(metric, &a, &b);
             for k in &kernels {
                 let got = k.distance_with_query_norm(metric, &a, &b, Some(1.0));

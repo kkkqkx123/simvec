@@ -432,7 +432,11 @@ fn wal_segments_roll_over_and_a_checkpoint_unlinks_them() {
     // retained tail (its upsert records still reference it). Shards of fully
     // unlinked segments are removed with those segments.
     assert_eq!(remaining.len(), 4, "unexpected files: {remaining:?}");
-    assert_eq!(blob_shards(), 1, "only the retained tail's shard may remain");
+    assert_eq!(
+        blob_shards(),
+        1,
+        "only the retained tail's shard may remain"
+    );
 
     // Appending after the checkpoint reuses the marker tail segment and
     // replays cleanly.

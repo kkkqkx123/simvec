@@ -236,8 +236,15 @@ fn named_store_upsert_record_requires_named_payload() {
 #[test]
 fn named_store_full_replacement_drops_postings() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let store =
-        NamedStore::create(dir.path(), "c", &spaces(), None, &IndexConfig::Flat, &Default::default()).expect("create");
+    let store = NamedStore::create(
+        dir.path(),
+        "c",
+        &spaces(),
+        None,
+        &IndexConfig::Flat,
+        &Default::default(),
+    )
+    .expect("create");
     store
         .upsert_batch(&[point("p1", vec![1.0, 0.0, 0.0, 0.0], vec![(5, 2.0)])])
         .expect("upsert");
@@ -504,7 +511,9 @@ fn named_restart_loads_the_posting_dictionaries() {
     let storage = crate::types::StorageConfig::default();
     let (blob_bytes, posting_bytes);
     {
-        let store = NamedStore::create(&dir, "named", &spaces(), None, &IndexConfig::Flat, &storage).unwrap();
+        let store =
+            NamedStore::create(&dir, "named", &spaces(), None, &IndexConfig::Flat, &storage)
+                .unwrap();
         let points: Vec<VectorPoint> = (0..20u32)
             .map(|i| {
                 point(
@@ -547,7 +556,8 @@ fn named_patch_reallocates_the_point_and_its_postings() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("named");
     let storage = crate::types::StorageConfig::default();
-    let store = NamedStore::create(&dir, "named", &spaces(), None, &IndexConfig::Flat, &storage).unwrap();
+    let store =
+        NamedStore::create(&dir, "named", &spaces(), None, &IndexConfig::Flat, &storage).unwrap();
     store
         .upsert_batch(&[point(
             "p1",
@@ -616,7 +626,8 @@ fn named_compaction_reclaims_blob_bytes() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("named");
     let storage = crate::types::StorageConfig::default();
-    let store = NamedStore::create(&dir, "named", &spaces(), None, &IndexConfig::Flat, &storage).unwrap();
+    let store =
+        NamedStore::create(&dir, "named", &spaces(), None, &IndexConfig::Flat, &storage).unwrap();
     let points: Vec<VectorPoint> = (0..10u32)
         .map(|i| point(&format!("p{i}"), vec![1.0, 0.0, 0.0, 0.0], vec![(1, 1.0)]))
         .collect();
@@ -654,7 +665,9 @@ fn named_payloads_are_blobbed_outside_the_snapshot() {
     let big = marker.repeat(48);
     let id = PointId::from("p1");
     {
-        let store = NamedStore::create(&dir, "named", &spaces(), None, &IndexConfig::Flat, &storage).unwrap();
+        let store =
+            NamedStore::create(&dir, "named", &spaces(), None, &IndexConfig::Flat, &storage)
+                .unwrap();
         let point = point("p1", vec![1.0, 0.0, 0.0, 0.0], vec![(1, 1.0)]).with_payload(
             [("note".to_string(), serde_json::json!(big))]
                 .into_iter()
@@ -693,10 +706,17 @@ fn named_dense_space_builds_and_uses_ann_after_checkpoint() {
     // ANN applies only to all-dense collections (a mixed sparse space stays
     // exact by design).
     let dense_spaces = BTreeMap::from([
-        ("text".to_string(), VectorSpaceConfig::dense(4, DistanceMetric::Cosine)),
-        ("image".to_string(), VectorSpaceConfig::dense(4, DistanceMetric::Dot)),
+        (
+            "text".to_string(),
+            VectorSpaceConfig::dense(4, DistanceMetric::Cosine),
+        ),
+        (
+            "image".to_string(),
+            VectorSpaceConfig::dense(4, DistanceMetric::Dot),
+        ),
     ]);
-    let store = NamedStore::create(&dir, "named_ann", &dense_spaces, None, &hnsw, &storage).unwrap();
+    let store =
+        NamedStore::create(&dir, "named_ann", &dense_spaces, None, &hnsw, &storage).unwrap();
     let points: Vec<VectorPoint> = (0..64u32)
         .map(|i| {
             VectorPoint::with_named(
@@ -704,10 +724,7 @@ fn named_dense_space_builds_and_uses_ann_after_checkpoint() {
                 "text",
                 VectorData::dense(vec![i as f32, (i % 7) as f32, 1.0, 0.0]),
             )
-            .with_named_vector(
-                "image",
-                VectorData::dense(vec![i as f32, 0.0, 0.0, 1.0]),
-            )
+            .with_named_vector("image", VectorData::dense(vec![i as f32, 0.0, 0.0, 1.0]))
         })
         .collect();
     store.upsert_batch(&points).unwrap();
@@ -718,12 +735,21 @@ fn named_dense_space_builds_and_uses_ann_after_checkpoint() {
     let reopened = NamedStore::open(&dir, &storage).unwrap();
     let ann = reopened.ann.load();
     let dense_ann = ann.get("text").expect("dense space has an ANN index");
-    assert!(dense_ann.is_trained(), "checkpoint must publish a trained graph");
-    assert!(ann.contains_key("image"), "second dense space also has an ANN");
+    assert!(
+        dense_ann.is_trained(),
+        "checkpoint must publish a trained graph"
+    );
+    assert!(
+        ann.contains_key("image"),
+        "second dense space also has an ANN"
+    );
     drop(ann);
 
     let hits = reopened
-        .search(&named_query("text", VectorData::dense(vec![3.0, 3.0 % 7.0, 1.0, 0.0])))
+        .search(&named_query(
+            "text",
+            VectorData::dense(vec![3.0, 3.0 % 7.0, 1.0, 0.0]),
+        ))
         .unwrap();
     assert!(!hits.is_empty());
     // Top hit must be the exact nearest neighbour (ANN narrows candidates,
@@ -739,8 +765,14 @@ fn named_dense_space_incremental_ann_without_checkpoint() {
     let hnsw = IndexConfig::Hnsw(crate::types::HnswConfig::default());
     // Both spaces dense so the ANN tier is active (a sparse space stays exact).
     let dense_spaces = BTreeMap::from([
-        ("text".to_string(), VectorSpaceConfig::dense(4, DistanceMetric::Cosine)),
-        ("image".to_string(), VectorSpaceConfig::dense(4, DistanceMetric::Dot)),
+        (
+            "text".to_string(),
+            VectorSpaceConfig::dense(4, DistanceMetric::Cosine),
+        ),
+        (
+            "image".to_string(),
+            VectorSpaceConfig::dense(4, DistanceMetric::Dot),
+        ),
     ]);
     let store = NamedStore::create(
         &dir,
@@ -768,7 +800,9 @@ fn named_dense_space_incremental_ann_without_checkpoint() {
     {
         let ann = store.ann.load();
         assert!(
-            ann.get("text").expect("dense space has an ANN index").is_trained(),
+            ann.get("text")
+                .expect("dense space has an ANN index")
+                .is_trained(),
             "checkpoint must publish a trained graph"
         );
     }
@@ -777,14 +811,12 @@ fn named_dense_space_incremental_ann_without_checkpoint() {
     // Insert a fresh point WITHOUT a checkpoint. The graph must
     // grow by one node and the point must be reachable through the ANN probe.
     store
-        .upsert_batch(&[
-            VectorPoint::with_named(
-                "fresh",
-                "text",
-                VectorData::dense(vec![1000.0, 0.0, 0.0, 0.0]),
-            )
-            .with_named_vector("image", VectorData::dense(vec![1000.0, 0.0, 0.0, 0.0])),
-        ])
+        .upsert_batch(&[VectorPoint::with_named(
+            "fresh",
+            "text",
+            VectorData::dense(vec![1000.0, 0.0, 0.0, 0.0]),
+        )
+        .with_named_vector("image", VectorData::dense(vec![1000.0, 0.0, 0.0, 0.0]))])
         .unwrap();
     assert_eq!(
         store.ann.load().get("text").unwrap().node_count(),
@@ -833,8 +865,15 @@ fn typed_f16_dense_space_builds_and_probes_ann() {
         "text".to_string(),
         VectorSpaceConfig::dense_typed(4, DistanceMetric::Cosine, VectorDataType::F16),
     )]);
-    let store =
-        NamedStore::create(&dir, "named_typed_ann", &dense_spaces, None, &hnsw, &storage).unwrap();
+    let store = NamedStore::create(
+        &dir,
+        "named_typed_ann",
+        &dense_spaces,
+        None,
+        &hnsw,
+        &storage,
+    )
+    .unwrap();
     let points: Vec<VectorPoint> = (0..64u32)
         .map(|i| {
             VectorPoint::with_named(
@@ -849,7 +888,9 @@ fn typed_f16_dense_space_builds_and_probes_ann() {
     {
         let ann = store.ann.load();
         assert!(
-            ann.get("text").expect("dense space has an ANN index").is_trained(),
+            ann.get("text")
+                .expect("dense space has an ANN index")
+                .is_trained(),
             "typed dense space must publish a trained graph"
         );
     }
@@ -857,7 +898,10 @@ fn typed_f16_dense_space_builds_and_probes_ann() {
     // Query exactly at p3's vector; the ANN path must return p3 as top hit,
     // proving typed decode + distance produce the same ordering as exact scan.
     let hits = store
-        .search(&named_query("text", VectorData::dense(vec![3.0, 3.0 % 7.0, 1.0, 0.0])))
+        .search(&named_query(
+            "text",
+            VectorData::dense(vec![3.0, 3.0 % 7.0, 1.0, 0.0]),
+        ))
         .unwrap();
     assert!(!hits.is_empty());
     assert_eq!(hits[0].id, PointId::from("p3"));
@@ -878,9 +922,15 @@ fn typed_f16_dense_space_builds_and_probes_ann() {
     .unwrap();
     flat.upsert_batch(&points).unwrap();
     let flat_hits = flat
-        .search(&named_query("text", VectorData::dense(vec![3.0, 3.0 % 7.0, 1.0, 0.0])))
+        .search(&named_query(
+            "text",
+            VectorData::dense(vec![3.0, 3.0 % 7.0, 1.0, 0.0]),
+        ))
         .unwrap();
-    assert_eq!(flat_hits[0].id, hits[0].id, "ANN and exact top hits must agree");
+    assert_eq!(
+        flat_hits[0].id, hits[0].id,
+        "ANN and exact top hits must agree"
+    );
 }
 
 #[test]
@@ -953,11 +1003,8 @@ fn partial_upsert_preserves_undeclared_spaces() {
         .with_named_vector("image", VectorData::dense(vec![0.0, 1.0, 0.0, 0.0]));
     engine.upsert("named", original).unwrap();
 
-    let partial = VectorPoint::with_named(
-        "p1",
-        "text",
-        VectorData::dense(vec![0.0, 1.0, 0.0, 0.0]),
-    );
+    let partial =
+        VectorPoint::with_named("p1", "text", VectorData::dense(vec![0.0, 1.0, 0.0, 0.0]));
     engine.upsert("named", partial).unwrap();
 
     let fetched = engine.get("named", &PointId::from("p1")).unwrap().unwrap();
@@ -1036,9 +1083,15 @@ fn named_multi_space_uses_arena_and_reuses_capacity() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("named");
     let storage = crate::types::StorageConfig::default();
-    let store =
-        NamedStore::create(&dir, "named", &multi_spaces(), None, &IndexConfig::Flat, &storage)
-            .unwrap();
+    let store = NamedStore::create(
+        &dir,
+        "named",
+        &multi_spaces(),
+        None,
+        &IndexConfig::Flat,
+        &storage,
+    )
+    .unwrap();
     // A Multi space must own an arena; dense/sparse spaces must not.
     assert!(store.multi_of("late").is_some());
     assert!(store.multi_of("text").is_none());
@@ -1056,7 +1109,10 @@ fn named_multi_space_uses_arena_and_reuses_capacity() {
     store
         .upsert_batch(&[multi_point("p1", vec![vec![9.0, 8.0], vec![7.0, 6.0]])])
         .unwrap();
-    assert_eq!(store.multi_stats("late"), (len_after_first, slots_after_first));
+    assert_eq!(
+        store.multi_stats("late"),
+        (len_after_first, slots_after_first)
+    );
 
     // Growing to three sub-vectors appends a larger region but keeps one slot.
     store
@@ -1083,9 +1139,15 @@ fn named_multi_space_survives_checkpoint_reopen_and_compaction() {
     let dir = tmp.path().join("named");
     let storage = crate::types::StorageConfig::default();
     {
-        let store =
-            NamedStore::create(&dir, "named", &multi_spaces(), None, &IndexConfig::Flat, &storage)
-                .unwrap();
+        let store = NamedStore::create(
+            &dir,
+            "named",
+            &multi_spaces(),
+            None,
+            &IndexConfig::Flat,
+            &storage,
+        )
+        .unwrap();
         let points: Vec<_> = (0..6u32)
             .map(|i| multi_point(&format!("p{i}"), vec![vec![i as f32, 0.0], vec![0.0, 1.0]]))
             .collect();
@@ -1104,12 +1166,18 @@ fn named_multi_space_survives_checkpoint_reopen_and_compaction() {
     // Compaction replaces every point's sub-vectors from the arena snapshot:
     // p0 was overwritten to [9,0] and must be the top MaxSim hit.
     let hits = reopened
-        .search(&named_query("late", VectorData::multi(vec![vec![9.0, 0.0]])))
+        .search(&named_query(
+            "late",
+            VectorData::multi(vec![vec![9.0, 0.0]]),
+        ))
         .unwrap();
     assert_eq!(hits.len(), 6);
     assert_eq!(hits[0].id, PointId::from("p0"));
     for i in 1..6u32 {
-        let fetched = reopened.get(&PointId::from(format!("p{i}"))).unwrap().unwrap();
+        let fetched = reopened
+            .get(&PointId::from(format!("p{i}")))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             fetched.vectors["late"],
             VectorData::multi(vec![vec![i as f32, 0.0], vec![0.0, 1.0]])
@@ -1122,9 +1190,15 @@ fn named_multi_space_partial_upsert_keeps_undeclared_arena_space() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("named");
     let storage = crate::types::StorageConfig::default();
-    let store =
-        NamedStore::create(&dir, "named", &multi_spaces(), None, &IndexConfig::Flat, &storage)
-            .unwrap();
+    let store = NamedStore::create(
+        &dir,
+        "named",
+        &multi_spaces(),
+        None,
+        &IndexConfig::Flat,
+        &storage,
+    )
+    .unwrap();
     store
         .upsert_batch(&[multi_point("p1", vec![vec![1.0, 0.0], vec![0.0, 1.0]])])
         .unwrap();
@@ -1132,11 +1206,8 @@ fn named_multi_space_partial_upsert_keeps_undeclared_arena_space() {
 
     // Partial upsert only declares `text`; the Multi space must keep its arena
     // blob and stable slot, not be re-encoded into a column.
-    let partial = VectorPoint::with_named(
-        "p1",
-        "text",
-        VectorData::dense(vec![0.0, 1.0, 0.0, 0.0]),
-    );
+    let partial =
+        VectorPoint::with_named("p1", "text", VectorData::dense(vec![0.0, 1.0, 0.0, 0.0]));
     store.upsert_batch(&[partial]).unwrap();
     assert_eq!(store.multi_stats("late"), before);
 
@@ -1158,9 +1229,15 @@ fn named_multi_space_wal_replay_without_checkpoint() {
     let dir = tmp.path().join("named");
     let storage = crate::types::StorageConfig::default();
     {
-        let store =
-            NamedStore::create(&dir, "named", &multi_spaces(), None, &IndexConfig::Flat, &storage)
-                .unwrap();
+        let store = NamedStore::create(
+            &dir,
+            "named",
+            &multi_spaces(),
+            None,
+            &IndexConfig::Flat,
+            &storage,
+        )
+        .unwrap();
         // No checkpoint: both upserts live only in the WAL and must re-apply
         // through the arena on open, reusing the same arena slot.
         store
@@ -1171,14 +1248,21 @@ fn named_multi_space_wal_replay_without_checkpoint() {
             .unwrap();
     }
     let reopened = NamedStore::open(&dir, &storage).unwrap();
-    assert_eq!(reopened.multi_stats("late").1, 1, "WAL replay reuses one slot");
+    assert_eq!(
+        reopened.multi_stats("late").1,
+        1,
+        "WAL replay reuses one slot"
+    );
     let fetched = reopened.get(&PointId::from("p1")).unwrap().unwrap();
     assert_eq!(
         fetched.vectors["late"],
         VectorData::multi(vec![vec![3.0, 0.0], vec![0.0, 3.0]])
     );
     let hits = reopened
-        .search(&named_query("late", VectorData::multi(vec![vec![3.0, 0.0]])))
+        .search(&named_query(
+            "late",
+            VectorData::multi(vec![vec![3.0, 0.0]]),
+        ))
         .unwrap();
     assert_eq!(hits.len(), 1);
 }
@@ -1234,8 +1318,9 @@ fn distance_between_matches_materialized_distance() {
         let (space_idx, dim, dt, params) = store.vector_access_params("text").unwrap();
         let column = store.blobs.load().get("text").cloned().unwrap();
         let reader = column.reader();
-        let access =
-            super::vector_access::NamedVectorAccess::new(&inner, reader, space_idx, dim, dt, params);
+        let access = super::vector_access::NamedVectorAccess::new(
+            &inner, reader, space_idx, dim, dt, params,
+        );
 
         let mut compared = 0u32;
         for a in 0..points.len() as u64 {
@@ -1262,7 +1347,9 @@ fn distance_between_matches_materialized_distance() {
         }
         assert!(compared >= 32 * 32);
         // Absent slots report `None` instead of panicking or fabricating.
-        assert!(access.distance_between(0, 10_000, DistanceMetric::Cosine).is_none());
+        assert!(access
+            .distance_between(0, 10_000, DistanceMetric::Cosine)
+            .is_none());
     }
 }
 
@@ -1325,7 +1412,10 @@ fn typed_build_decode_count_is_linear_in_nodes() {
     // Sanity: the graph is real and queries still work after the change.
     // Query exactly at p6's vector: the typed graph must return it first.
     let hits = store
-        .search(&named_query("text", VectorData::dense(vec![7.0, 6.0, 1.5, 1.0])))
+        .search(&named_query(
+            "text",
+            VectorData::dense(vec![7.0, 6.0, 1.5, 1.0]),
+        ))
         .unwrap();
     assert_eq!(hits[0].id, PointId::from("p6"));
 }
@@ -1381,7 +1471,10 @@ fn typed_heal_decodes_once_per_peer() {
         gets <= 2,
         "heal must not decode per peer or per candidate, decoded {gets}"
     );
-    assert!(pairs > 0, "heal must score node pairs through distance_between");
+    assert!(
+        pairs > 0,
+        "heal must score node pairs through distance_between"
+    );
 
     // The repaired graph still serves the deleted point's neighborhood.
     let hits = store
@@ -1456,16 +1549,16 @@ fn compaction_remaps_graph_instead_of_rebuilding() {
 
     let ann = store.ann.load();
     let index = ann.get("text").unwrap();
-    assert!(index.is_trained(), "the migrated graph must still be trained");
+    assert!(
+        index.is_trained(),
+        "the migrated graph must still be trained"
+    );
     assert_eq!(
         index.node_count() as u64,
         live,
         "the migrated graph must cover exactly the compacted rows"
     );
-    assert!(
-        !index.dirty(),
-        "a migration persists what it adopts"
-    );
+    assert!(!index.dirty(), "a migration persists what it adopts");
     assert!(
         !index.needs_rebuild(live),
         "the migrated row hash must match the new row set"
@@ -1475,10 +1568,7 @@ fn compaction_remaps_graph_instead_of_rebuilding() {
 
     // The compiled-in graph remains usable through the public search path and
     // survives a reopen (it was written as an ordinary `hnsw.bin`).
-    let query = named_query(
-        "text",
-        VectorData::dense(vec![101.0, 3.0, 2.5, 1.0]),
-    );
+    let query = named_query("text", VectorData::dense(vec![101.0, 3.0, 2.5, 1.0]));
     let hits = store.search(&query).unwrap();
     assert!(!hits.is_empty());
     drop(store);
@@ -1513,8 +1603,7 @@ fn compaction_rebuilds_a_space_without_a_trained_graph() {
         "text".to_string(),
         VectorSpaceConfig::dense(4, DistanceMetric::Cosine),
     )]);
-    let store =
-        NamedStore::create(&dir, "named_untrained", &dense, None, &hnsw, &storage).unwrap();
+    let store = NamedStore::create(&dir, "named_untrained", &dense, None, &hnsw, &storage).unwrap();
     let points: Vec<VectorPoint> = (0..64u32)
         .map(|i| {
             VectorPoint::with_named(
@@ -1728,7 +1817,11 @@ fn compaction_publish_is_short() {
         staging_seen,
         "the staging window closed before it could be observed; increase the row count"
     );
-    eprintln!("compaction split: staging {:?}, publish {:?}", total - publish, publish);
+    eprintln!(
+        "compaction split: staging {:?}, publish {:?}",
+        total - publish,
+        publish
+    );
     // Publish is the generation commit: a manifest fsync, the handle swap, the
     // WAL truncate and deleting the old generation. It is a fixed cost — what
     // must never land here again is a per-row pass. The structural proof is
@@ -1930,7 +2023,11 @@ fn concurrent_reads_and_writes_during_compaction_stay_consistent() {
         reader.join().unwrap();
     }
 
-    assert_eq!(errors.load(Ordering::Relaxed), 0, "no read or write may fail");
+    assert_eq!(
+        errors.load(Ordering::Relaxed),
+        0,
+        "no read or write may fail"
+    );
     assert!(reads.load(Ordering::Relaxed) > 0);
     assert!(writes.load(Ordering::Relaxed) > 0);
 
@@ -1971,7 +2068,10 @@ fn concurrent_reads_and_writes_during_compaction_stay_consistent() {
             name.contains("staging") || name.contains("rebuild") || name.starts_with(".old-")
         })
         .collect();
-    assert!(leftovers.is_empty(), "scratch dirs left behind: {leftovers:?}");
+    assert!(
+        leftovers.is_empty(),
+        "scratch dirs left behind: {leftovers:?}"
+    );
 }
 
 // K-3b: in-place patch keeps slots stable ------------------------------
@@ -2005,11 +2105,8 @@ fn patch_keeps_slot_live_count_and_updates_postings() {
         &crate::types::StorageConfig::default(),
     )
     .unwrap();
-    let mut point = VectorPoint::with_named(
-        "p",
-        "text",
-        VectorData::dense(vec![1.0, 0.0, 0.0, 0.0]),
-    );
+    let mut point =
+        VectorPoint::with_named("p", "text", VectorData::dense(vec![1.0, 0.0, 0.0, 0.0]));
     for i in 0..5 {
         point = point.with_named_vector(
             &format!("s{i}"),
@@ -2058,10 +2155,7 @@ fn patch_keeps_slot_live_count_and_updates_postings() {
     // Untouched space still has its original terms.
     assert_eq!(
         store
-            .search(&named_query(
-                "s1",
-                VectorData::sparse(vec![1], vec![1.0])
-            ))
+            .search(&named_query("s1", VectorData::sparse(vec![1], vec![1.0])))
             .unwrap()
             .len(),
         1
@@ -2083,11 +2177,8 @@ fn patch_does_not_reinvert_untouched_spaces() {
         &crate::types::StorageConfig::default(),
     )
     .unwrap();
-    let mut point = VectorPoint::with_named(
-        "p",
-        "text",
-        VectorData::dense(vec![1.0, 0.0, 0.0, 0.0]),
-    );
+    let mut point =
+        VectorPoint::with_named("p", "text", VectorData::dense(vec![1.0, 0.0, 0.0, 0.0]));
     for i in 0..5 {
         point = point.with_named_vector(
             &format!("s{i}"),
@@ -2099,31 +2190,32 @@ fn patch_does_not_reinvert_untouched_spaces() {
 
     // Snapshot term 10..14 document frequencies for every space.
     let df_before: Vec<usize> = (0..5)
-        .map(|i| store.postings_of(&format!("s{i}")).unwrap().document_frequency(10 + i as u32))
+        .map(|i| {
+            store
+                .postings_of(&format!("s{i}"))
+                .unwrap()
+                .document_frequency(10 + i as u32)
+        })
         .collect();
 
     store
         .patch_named(
             &PointId::from("p"),
-            BTreeMap::from([(
-                "s2".to_string(),
-                VectorData::sparse(vec![99], vec![1.0]),
-            )]),
+            BTreeMap::from([("s2".to_string(), VectorData::sparse(vec![99], vec![1.0]))]),
         )
         .unwrap();
 
     // Only s2 changed: its old term is gone, new term present.
-    assert!(store
-        .postings_of("s2")
-        .unwrap()
-        .document_frequency(12)
-        == 0);
+    assert!(store.postings_of("s2").unwrap().document_frequency(12) == 0);
     assert_eq!(store.postings_of("s2").unwrap().document_frequency(99), 1);
     // The other four spaces' postings are untouched — identical df and the
     // original term still answers.
     for i in [0usize, 1, 3, 4] {
         assert_eq!(
-            store.postings_of(&format!("s{i}")).unwrap().document_frequency(10 + i as u32),
+            store
+                .postings_of(&format!("s{i}"))
+                .unwrap()
+                .document_frequency(10 + i as u32),
             df_before[i],
             "space s{i} must not be re-inverted"
         );
@@ -2212,17 +2304,12 @@ fn patch_replay_is_deterministic() {
             &crate::types::StorageConfig::default(),
         )
         .unwrap();
-        let mut point = VectorPoint::with_named(
-            "p",
-            "text",
-            VectorData::dense(vec![1.0, 0.0, 0.0, 0.0]),
-        )
-        .with_named_vector("s0", VectorData::sparse(vec![1, 2], vec![1.0, 1.0]));
+        let mut point =
+            VectorPoint::with_named("p", "text", VectorData::dense(vec![1.0, 0.0, 0.0, 0.0]))
+                .with_named_vector("s0", VectorData::sparse(vec![1, 2], vec![1.0, 1.0]));
         for i in 1..5 {
-            point = point.with_named_vector(
-                &format!("s{i}"),
-                VectorData::sparse(vec![1], vec![1.0]),
-            );
+            point =
+                point.with_named_vector(&format!("s{i}"), VectorData::sparse(vec![1], vec![1.0]));
         }
         store.upsert_batch(&[point]).unwrap();
         store
@@ -2247,13 +2334,19 @@ fn patch_replay_is_deterministic() {
 
     for term in [1u32, 2, 3] {
         let a = online
-            .search(&named_query("s0", VectorData::sparse(vec![term], vec![1.0])))
+            .search(&named_query(
+                "s0",
+                VectorData::sparse(vec![term], vec![1.0]),
+            ))
             .unwrap()
             .iter()
             .map(|h| h.id.clone())
             .collect::<Vec<_>>();
         let b = replay
-            .search(&named_query("s0", VectorData::sparse(vec![term], vec![1.0])))
+            .search(&named_query(
+                "s0",
+                VectorData::sparse(vec![term], vec![1.0]),
+            ))
             .unwrap()
             .iter()
             .map(|h| h.id.clone())
@@ -2273,8 +2366,8 @@ fn named_sparse_mmap_tier_search_and_reopen() {
     let sparse_mmap = VectorSpaceConfig::sparse(DistanceMetric::Dot)
         .with_sparse_index_type(crate::types::SparseIndexType::Mmap);
     let spaces = BTreeMap::from([("kw".to_string(), sparse_mmap.clone())]);
-    let store = NamedStore::create(&dir, "named", &spaces, None, &IndexConfig::Flat, &storage)
-        .unwrap();
+    let store =
+        NamedStore::create(&dir, "named", &spaces, None, &IndexConfig::Flat, &storage).unwrap();
 
     let point = VectorPoint::with_named(
         "p1",
@@ -2338,16 +2431,16 @@ fn named_dense_ann_honors_per_query_quantization_override() {
     {
         let ann = store.ann.load();
         let index = ann.get("text").expect("dense space has an ANN index");
-        assert!(index.is_trained(), "checkpoint must publish a trained graph");
+        assert!(
+            index.is_trained(),
+            "checkpoint must publish a trained graph"
+        );
         assert_eq!(index.quantization_state(), "ready");
     }
 
     // Full-coverage probe widths make the candidate set deterministic, so the
     // quantized, exact and widened traversals must agree bit-for-bit.
-    let mut base = named_query(
-        "text",
-        VectorData::dense(vec![3.0, 3.0 % 7.0, 1.0, 0.0]),
-    );
+    let mut base = named_query("text", VectorData::dense(vec![3.0, 3.0 % 7.0, 1.0, 0.0]));
     base.search_mode = Some(crate::types::SearchMode::KNN {
         k: 10,
         ef_search: Some(256),
@@ -2360,9 +2453,8 @@ fn named_dense_ann_honors_per_query_quantization_override() {
         query.quantization = Some(params);
         query
     };
-    let ids = |hits: &[crate::types::SearchResult]| {
-        hits.iter().map(|r| r.id.clone()).collect::<Vec<_>>()
-    };
+    let ids =
+        |hits: &[crate::types::SearchResult]| hits.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
     let bits = |hits: &[crate::types::SearchResult]| {
         hits.iter().map(|r| r.score.to_bits()).collect::<Vec<_>>()
     };
@@ -2391,16 +2483,14 @@ fn named_dense_ann_honors_per_query_quantization_override() {
     assert_eq!(ids(&plain), ids(&via_oversample));
 
     // rescore:false can never be honored here: always rescoring is structural.
-    assert!(
-        store
-            .search(&quantized(QuantizationSearchParams {
-                ignore: false,
-                exact: false,
-                rescore: Some(false),
-                oversampling: None,
-            }))
-            .is_err()
-    );
+    assert!(store
+        .search(&quantized(QuantizationSearchParams {
+            ignore: false,
+            exact: false,
+            rescore: Some(false),
+            oversampling: None,
+        }))
+        .is_err());
 
     // Exact-scan targets keep rejecting the override.
     let mut sparse = named_query("keywords", VectorData::sparse(vec![1], vec![1.0]));

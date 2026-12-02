@@ -254,7 +254,11 @@ impl NamedStore {
                         // point actually carries it; stop at the first hit.
                         let space_idx = self.order_of(name);
                         u64::from(match space_idx {
-                            Some(idx) => inner.points.iter().flatten().any(|p| p.blobs.contains_key(&idx)),
+                            Some(idx) => inner
+                                .points
+                                .iter()
+                                .flatten()
+                                .any(|p| p.blobs.contains_key(&idx)),
                             None => false,
                         })
                     };
@@ -265,13 +269,7 @@ impl NamedStore {
             let postings_source = match meta.kind {
                 crate::types::VectorKind::Sparse => postings
                     .get(name)
-                    .map(|p| {
-                        if p.was_restored() {
-                            "disk"
-                        } else {
-                            "rebuilt"
-                        }
-                    })
+                    .map(|p| if p.was_restored() { "disk" } else { "rebuilt" })
                     .unwrap_or("none")
                     .to_string(),
                 _ => "none".to_string(),
@@ -383,7 +381,8 @@ impl NamedStore {
     /// diagnostics and tests.
     #[allow(dead_code)]
     pub(crate) fn multi_stats(&self, space: &str) -> (u64, u64) {
-        self.multi_of(space).map_or((0, 0), |arena| (arena.len(), arena.slots()))
+        self.multi_of(space)
+            .map_or((0, 0), |arena| (arena.len(), arena.slots()))
     }
 
     /// One current mapping per Multi space, for a whole query/restore pass.

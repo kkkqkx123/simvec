@@ -234,8 +234,9 @@ pub unsafe extern "C" fn simvec_search_vector_ex(
             let visible = declared.min(full);
             macro_rules! take {
                 ($field:ident) => {
-                    if visible >= std::mem::offset_of!(simvec_search_options_t, $field)
-                        + std::mem::size_of_val(&opts.$field)
+                    if visible
+                        >= std::mem::offset_of!(simvec_search_options_t, $field)
+                            + std::mem::size_of_val(&opts.$field)
                     {
                         opts.$field = (*options).$field;
                     }
@@ -289,11 +290,7 @@ pub unsafe extern "C" fn simvec_search_vector_ex(
             // A Range with no threshold still needs a finite radius (the
             // store rejects non-finite bounds). Use the smallest finite score
             // so the cap behaves like plain TopK when no bound was supplied.
-            let radius = if radius.is_finite() {
-                radius
-            } else {
-                f32::MIN
-            };
+            let radius = if radius.is_finite() { radius } else { f32::MIN };
             query.search_mode = Some(SearchMode::Range {
                 radius,
                 max_results: Some(opts.max_results as usize),

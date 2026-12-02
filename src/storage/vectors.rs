@@ -92,7 +92,14 @@ impl VectorSegment {
         let len = segment_bytes(dim, slots, dtype);
         file.set_len(len)?;
         file.sync_all()?;
-        Ok(Self::from_file(file, path.to_path_buf(), dim, slots, dtype, len)?)
+        Ok(Self::from_file(
+            file,
+            path.to_path_buf(),
+            dim,
+            slots,
+            dtype,
+            len,
+        )?)
     }
 
     fn open(path: &Path, dim: usize, slots: u32, dtype: VectorDtypeMeta) -> Result<Self> {
@@ -280,12 +287,7 @@ impl Vectors {
         let index = self.segments.read().len() as u32;
         let seg_dir = segment_dir(&self.dir, index * self.segment_slots);
         let path = seg_dir.join("vectors.bin");
-        let segment = VectorSegment::create(
-            &path,
-            self.dim,
-            self.segment_slots,
-            self.dtype_meta,
-        )?;
+        let segment = VectorSegment::create(&path, self.dim, self.segment_slots, self.dtype_meta)?;
         snapshot::write(&seg_dir.join(VECTOR_DTYPE_FILE), &self.dtype_meta)?;
         self.segments.write().push(Arc::new(segment));
         Ok(())
@@ -363,7 +365,13 @@ impl Vectors {
             })));
         }
         let mut scratch = Vec::with_capacity(dim);
-        crate::distance::dtype::decode_typed_into(dtype.dtype, dim, bytes, dtype.params(), &mut scratch)?;
+        crate::distance::dtype::decode_typed_into(
+            dtype.dtype,
+            dim,
+            bytes,
+            dtype.params(),
+            &mut scratch,
+        )?;
         Ok(Some(Cow::Owned(scratch)))
     }
 

@@ -246,8 +246,12 @@ impl VectorAccess for NamedVectorAccess<'_> {
         }
         SCORE_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            let view =
-                crate::storage::point_blobs::view_for_score(bytes, self.dtype, self.params, &mut scratch)?;
+            let view = crate::storage::point_blobs::view_for_score(
+                bytes,
+                self.dtype,
+                self.params,
+                &mut scratch,
+            )?;
             match view {
                 VectorView::Dense(values) => Some(crate::distance::distance_with_query_norm(
                     metric, query, values, query_norm,
@@ -273,8 +277,12 @@ impl VectorAccess for NamedVectorAccess<'_> {
         } else {
             SCORE_SCRATCH.with(|cell| {
                 let mut scratch = cell.borrow_mut();
-                let view =
-                    crate::storage::point_blobs::view_for_score(bytes, self.dtype, self.params, &mut scratch)?;
+                let view = crate::storage::point_blobs::view_for_score(
+                    bytes,
+                    self.dtype,
+                    self.params,
+                    &mut scratch,
+                )?;
                 match view {
                     VectorView::Dense(values) => {
                         Some(crate::distance::distance(metric, query, values))

@@ -133,9 +133,7 @@ fn ann_space_reports_rebuild_and_dirty_state() {
         .unwrap();
 
     let points: Vec<VectorPoint> = (0..200)
-        .map(|i| {
-            VectorPoint::with_named(i, "v", VectorData::dense(vec![0.01 * i as f32; DIM]))
-        })
+        .map(|i| VectorPoint::with_named(i, "v", VectorData::dense(vec![0.01 * i as f32; DIM])))
         .collect();
     engine.upsert_batch("c", &points).unwrap();
     // Compaction is the deterministic "checkpoint + rebuild" trigger: it
@@ -152,7 +150,10 @@ fn ann_space_reports_rebuild_and_dirty_state() {
     // A single upsert is applied incrementally: the graph already covers the
     // new row, so it must be re-persisted (dirty) but not rebuilt.
     engine
-        .upsert("c", VectorPoint::with_named(999, "v", VectorData::dense(vec![0.5; DIM])))
+        .upsert(
+            "c",
+            VectorPoint::with_named(999, "v", VectorData::dense(vec![0.5; DIM])),
+        )
         .unwrap();
     let status = engine.maintenance_status("c").unwrap();
     let space = &status.by_space["v"];

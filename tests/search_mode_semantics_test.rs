@@ -60,7 +60,12 @@ fn seed_named(engine: &LocalVectorEngine, name: &str) {
 
 /// A query that only sets `search_mode` — exactly what JSON deserialization
 /// produces — leaving `score_threshold`/`limit` at their structural defaults.
-fn range_from_json(data: VectorData, radius: f32, max_results: Option<usize>, limit: usize) -> SearchQuery {
+fn range_from_json(
+    data: VectorData,
+    radius: f32,
+    max_results: Option<usize>,
+    limit: usize,
+) -> SearchQuery {
     let mut q = match data {
         VectorData::Dense(v) => SearchQuery::new(v, limit),
         other => SearchQuery::with_data(other, limit),
@@ -86,7 +91,10 @@ fn dense_range_from_json_matches_with_range() {
     let b = engine.search("d", &from_json).unwrap();
     assert_eq!(ids(&a), ids(&b), "builder and JSON paths must agree on ids");
     for (x, y) in a.iter().zip(b.iter()) {
-        assert!((x.score - y.score).abs() <= 1e-6, "scores must be bit-equal");
+        assert!(
+            (x.score - y.score).abs() <= 1e-6,
+            "scores must be bit-equal"
+        );
     }
     assert_eq!(a.len(), 3, "max_results caps the result set");
     assert!(a.iter().all(|r| r.score >= 0.5), "threshold is applied");

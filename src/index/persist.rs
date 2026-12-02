@@ -618,8 +618,7 @@ impl MmapHnswLinks {
                 "trailing bytes in hnsw links".to_string(),
             ));
         }
-        let slots: std::collections::HashSet<u32> =
-            disk.nodes.iter().map(|n| n.slot).collect();
+        let slots: std::collections::HashSet<u32> = disk.nodes.iter().map(|n| n.slot).collect();
         if let Some((slot, level)) = disk.entry {
             let held = disk
                 .nodes

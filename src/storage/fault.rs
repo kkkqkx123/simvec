@@ -33,22 +33,23 @@ const FAULT_ENV: &str = "SIMVEC_FAULT";
 static ARMED: OnceLock<Option<Vec<String>>> = OnceLock::new();
 
 fn armed() -> Option<&'static [String]> {
-    ARMED.get_or_init(|| {
-        let raw = std::env::var(FAULT_ENV).ok()?;
-        let points: Vec<String> = raw
-            .split(',')
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_ascii_lowercase)
-            .collect();
-        if points.is_empty() {
-            None
-        } else {
-            tracing::warn!(points = ?points, "fault injection armed");
-            Some(points)
-        }
-    })
-    .as_deref()
+    ARMED
+        .get_or_init(|| {
+            let raw = std::env::var(FAULT_ENV).ok()?;
+            let points: Vec<String> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect();
+            if points.is_empty() {
+                None
+            } else {
+                tracing::warn!(points = ?points, "fault injection armed");
+                Some(points)
+            }
+        })
+        .as_deref()
 }
 
 /// Abort the process when `name` is armed in `SIMVEC_FAULT`.

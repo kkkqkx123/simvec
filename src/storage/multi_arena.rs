@@ -139,7 +139,11 @@ impl MultiArena {
         }
         // Queries may run before the first checkpoint, so keep the mapping
         // current on growth rather than only in `sync()`.
-        if state.map.as_ref().map_or(true, |map| (map.len() as u64) < state.vec_len) {
+        if state
+            .map
+            .as_ref()
+            .map_or(true, |map| (map.len() as u64) < state.vec_len)
+        {
             state.map = map_all(&self.vectors, state.vec_len)?;
         }
         let mut record = Vec::with_capacity(OFFSET_RECORD_BYTES);
@@ -155,10 +159,7 @@ impl MultiArena {
             self.garbage.fetch_add(abandoned, Ordering::Relaxed);
         }
         self.dirty.store(true, Ordering::Relaxed);
-        Ok(BlobRef {
-            off,
-            len: count,
-        })
+        Ok(BlobRef { off, len: count })
     }
 
     /// Load the current mapping. The caller keeps the `Arc` alive while it
@@ -222,11 +223,7 @@ impl MultiArena {
 /// point outgrew the reserved capacity, so `mapped − Σ capacity` is the exact
 /// garbage at open time. Saturates at 0 for a truncated or partially written
 /// file instead of reporting a bogus negative.
-fn garbage_from_offsets(
-    offsets: &std::fs::File,
-    slots: u64,
-    vec_len: u64,
-) -> Result<u64> {
+fn garbage_from_offsets(offsets: &std::fs::File, slots: u64, vec_len: u64) -> Result<u64> {
     let mut live_capacity: u64 = 0;
     for slot in 0..slots {
         let mut raw = [0u8; OFFSET_RECORD_BYTES];
@@ -334,7 +331,10 @@ mod tests {
         let arena = MultiArena::open(&root, 40, 1).unwrap();
         assert_eq!(arena.slots(), 1);
         let map = arena.map().unwrap();
-        assert_eq!(multi_slice(&map, c, 2).unwrap(), &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0]);
+        assert_eq!(
+            multi_slice(&map, c, 2).unwrap(),
+            &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0]
+        );
     }
 
     #[test]

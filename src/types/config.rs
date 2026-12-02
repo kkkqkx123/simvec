@@ -120,7 +120,10 @@ impl CollectionConfig {
     /// only tunes the convenience fields is unaffected.
     pub fn validate_element_types(&self) -> Result<()> {
         for (name, space) in &self.vectors {
-            if let VectorSpaceConfig::Dense { distance, dtype, .. } = space {
+            if let VectorSpaceConfig::Dense {
+                distance, dtype, ..
+            } = space
+            {
                 dtype.validate_metric(*distance).map_err(|e| {
                     VectorSearchError::InvalidConfig(format!("space {name:?}: {e}"))
                 })?;
@@ -202,11 +205,11 @@ impl CollectionConfig {
             // Per-space settings override the collection tier. This lets a
             // mixed collection keep a sparse space on Flat while a dense
             // space still owns an ANN graph.
-            let ann = !matches!(
-                space.index().unwrap_or(&self.index),
-                IndexConfig::Flat
-            );
-            let quantized = space.quantization().or(self.quantization_config.as_ref()).is_some();
+            let ann = !matches!(space.index().unwrap_or(&self.index), IndexConfig::Flat);
+            let quantized = space
+                .quantization()
+                .or(self.quantization_config.as_ref())
+                .is_some();
             if space.kind() != VectorKind::Dense && ann {
                 return Err(VectorSearchError::InvalidConfig(format!(
                     "space {name:?} is {} and does not support ANN indexes; use IndexConfig::Flat",

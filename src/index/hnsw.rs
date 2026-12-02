@@ -479,7 +479,10 @@ impl HnswIndex {
         let Some(entry) = *self.entry.read() else {
             return Some("no entry point".to_string());
         };
-        match nodes.get(entry.slot as usize).and_then(|node| node.as_ref()) {
+        match nodes
+            .get(entry.slot as usize)
+            .and_then(|node| node.as_ref())
+        {
             None => Some(format!("entry slot {} is absent", entry.slot)),
             Some(node) if node.level != entry.level => Some(format!(
                 "entry level {} does not match node level {}",

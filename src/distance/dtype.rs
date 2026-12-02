@@ -142,9 +142,9 @@ pub fn decode_typed_into(
         }
         VectorDataType::F16 => {
             out.extend(
-                bytes
-                    .chunks_exact(2)
-                    .map(|chunk| f16_to_f32(u16::from_le_bytes(chunk.try_into().expect("2 bytes")))),
+                bytes.chunks_exact(2).map(|chunk| {
+                    f16_to_f32(u16::from_le_bytes(chunk.try_into().expect("2 bytes")))
+                }),
             );
         }
         VectorDataType::Uint8 => {
@@ -184,11 +184,7 @@ pub fn decode_typed(
 
 /// Encode f32 values into `dtype` bytes. Quantized types are lossy on purpose;
 /// the affine parameters live in `params` (stored in the enclosing header).
-pub fn encode_typed(
-    values: &[f32],
-    dtype: VectorDataType,
-    params: QuantParams,
-) -> Result<Vec<u8>> {
+pub fn encode_typed(values: &[f32], dtype: VectorDataType, params: QuantParams) -> Result<Vec<u8>> {
     match dtype {
         VectorDataType::F32 => {
             let mut out = Vec::with_capacity(values.len() * 4);
@@ -269,7 +265,13 @@ mod tests {
             .iter()
             .flat_map(|v| f32_to_f16(*v).to_le_bytes())
             .collect();
-        let decoded = decode_typed(VectorDataType::F16, values.len(), &encoded, QuantParams::default()).unwrap();
+        let decoded = decode_typed(
+            VectorDataType::F16,
+            values.len(),
+            &encoded,
+            QuantParams::default(),
+        )
+        .unwrap();
         for (a, b) in values.iter().zip(decoded.iter()) {
             assert_close(*a, *b, 1e-3);
         }
@@ -317,7 +319,8 @@ mod tests {
     fn binary_decodes_to_signs() {
         // dim=10, packed bits: bits 0..9 set to 1,1,0,1,0,1,1,0,1,1
         let bits = [0b1101_0011u8, 0b0000_0110u8];
-        let decoded = decode_typed(VectorDataType::Binary, 10, &bits, QuantParams::default()).unwrap();
+        let decoded =
+            decode_typed(VectorDataType::Binary, 10, &bits, QuantParams::default()).unwrap();
         assert_eq!(decoded[0], 1.0);
         assert_eq!(decoded[2], -1.0);
         assert_eq!(decoded[9], 1.0);
@@ -409,19 +412,10 @@ mod tests {
         let dim = 4;
         let q_flat = vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         let d_flat = vec![0.9, 0.1, 0.0, 0.0, 0.0, 0.8, 0.2, 0.0];
-        let q = MultiVector {
-            flat: q_flat,
-            dim,
-        };
-        let d = MultiVector {
-            flat: d_flat,
-            dim,
-        };
+        let q = MultiVector { flat: q_flat, dim };
+        let d = MultiVector { flat: d_flat, dim };
         let query = VectorData::Multi(q.clone());
-        let stored = VectorView::Multi {
-            flat: &d.flat,
-            dim,
-        };
+        let stored = VectorView::Multi { flat: &d.flat, dim };
         // Independent exact MaxSim: for each query sub-vector take the best
         // dot product against all stored sub-vectors, then sum.
         let exact: f32 = q
@@ -463,7 +457,10 @@ mod tests {
             decode_typed_into(dtype, dim, &encoded, params, &mut scratch).unwrap();
             assert_eq!(scratch.len(), dim, "scratch must be trimmed to dim");
             assert!(
-                scratch.iter().zip(owned.iter()).all(|(x, y)| x.to_bits() == y.to_bits()),
+                scratch
+                    .iter()
+                    .zip(owned.iter())
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
                 "{dtype:?}: decode_typed_into diverged from decode_typed"
             );
             assert!(

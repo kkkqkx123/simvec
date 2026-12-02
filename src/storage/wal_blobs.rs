@@ -183,20 +183,18 @@ impl WalBlobs {
         use std::os::unix::fs::FileExt;
         let file = self.cached(reference.shard)?;
         let mut head = [0u8; HEADER_LEN];
-        file.read_exact_at(&mut head, reference.offset).map_err(|_| {
-            VectorSearchError::CorruptData(format!(
-                "blob shard {} at offset {} is missing or truncated",
-                reference.shard, reference.offset
-            ))
-        })?;
+        file.read_exact_at(&mut head, reference.offset)
+            .map_err(|_| {
+                VectorSearchError::CorruptData(format!(
+                    "blob shard {} at offset {} is missing or truncated",
+                    reference.shard, reference.offset
+                ))
+            })?;
         let stored_crc = u32::from_le_bytes(head[0..4].try_into().unwrap());
         let length = u32::from_le_bytes(head[4..8].try_into().unwrap());
         let version = u64::from_le_bytes(head[8..16].try_into().unwrap());
         let kind = head[16];
-        if length != reference.length
-            || version != reference.version
-            || kind != reference.kind
-        {
+        if length != reference.length || version != reference.version || kind != reference.kind {
             return Err(VectorSearchError::CorruptData(format!(
                 "blob shard {} at offset {} has a mismatched header",
                 reference.shard, reference.offset
@@ -210,12 +208,13 @@ impl WalBlobs {
             )));
         }
         let mut framed = vec![0u8; total as usize];
-        file.read_exact_at(&mut framed, reference.offset).map_err(|_| {
-            VectorSearchError::CorruptData(format!(
-                "blob shard {} at offset {} is unreadable",
-                reference.shard, reference.offset
-            ))
-        })?;
+        file.read_exact_at(&mut framed, reference.offset)
+            .map_err(|_| {
+                VectorSearchError::CorruptData(format!(
+                    "blob shard {} at offset {} is unreadable",
+                    reference.shard, reference.offset
+                ))
+            })?;
         if crate::checksum::hash(&framed[4..]) != stored_crc || stored_crc != reference.crc32c {
             return Err(VectorSearchError::CorruptData(format!(
                 "blob shard {} at offset {} failed its checksum",

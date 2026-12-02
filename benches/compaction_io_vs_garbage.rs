@@ -144,9 +144,7 @@ fn main() {
     // see whether the write cost follows the garbage column.
     let ratios = [0.1, 0.3, 0.5];
 
-    println!(
-        "\ncompaction I/O vs garbage (live={live}, dim={DIM}, segment_slots={SEGMENT_SLOTS})"
-    );
+    println!("\ncompaction I/O vs garbage (live={live}, dim={DIM}, segment_slots={SEGMENT_SLOTS})");
     println!(
         "{:>8} {:>10} {:>12} {:>12} {:>9} {:>10}",
         "garbage", "live_bytes", "bytes_written", "write/live", "ms", "MB/s"

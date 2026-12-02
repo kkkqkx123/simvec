@@ -313,7 +313,10 @@ impl LocalVectorEngine {
             return;
         }
         guard.insert(key.clone());
-        if jobs.send(MaintenanceJob::Checkpoint(name.to_string())).is_err() {
+        if jobs
+            .send(MaintenanceJob::Checkpoint(name.to_string()))
+            .is_err()
+        {
             guard.remove(&key);
         }
     }
@@ -351,7 +354,10 @@ impl LocalVectorEngine {
             return;
         }
         guard.insert(key.clone());
-        if jobs.send(MaintenanceJob::Compact(name.to_string())).is_err() {
+        if jobs
+            .send(MaintenanceJob::Compact(name.to_string()))
+            .is_err()
+        {
             guard.remove(&key);
         }
     }
@@ -433,7 +439,11 @@ fn run_job(
                     tracing::debug!(collection = %name, live, "maintenance compaction done")
                 }
                 Err(e) => {
-                    LocalVectorEngine::record_space_maintenance_error(stores, &name, &e.to_string());
+                    LocalVectorEngine::record_space_maintenance_error(
+                        stores,
+                        &name,
+                        &e.to_string(),
+                    );
                     tracing::warn!(collection = %name, error = %e, "maintenance compaction failed")
                 }
             }
@@ -456,7 +466,11 @@ fn run_job(
                     tracing::debug!(collection = %name, live, "maintenance wal checkpoint done")
                 }
                 Err(e) => {
-                    LocalVectorEngine::record_space_maintenance_error(stores, &name, &e.to_string());
+                    LocalVectorEngine::record_space_maintenance_error(
+                        stores,
+                        &name,
+                        &e.to_string(),
+                    );
                     tracing::warn!(collection = %name, error = %e, "maintenance wal checkpoint failed")
                 }
             }

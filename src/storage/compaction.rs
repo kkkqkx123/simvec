@@ -266,7 +266,8 @@ fn stage_hnsw_segments(
             .with_slot_base(start),
             config,
         )?;
-        persist::save_hnsw_at(&segment_hnsw::file_path(dir, start), &index.to_persisted())?;        let quant = {
+        persist::save_hnsw_at(&segment_hnsw::file_path(dir, start), &index.to_persisted())?;
+        let quant = {
             let data = store.data_arc();
             let guard = data.quant.read();
             match guard.as_ref() {
@@ -300,10 +301,8 @@ fn stage_hnsw_segments(
         };
         // Serve the staged file from its resident view, matching the live
         // rebuild path; the heap graph above only existed to run the build.
-        let Some(frozen) = crate::index::hnsw::FrozenHnsw::open(
-            &segment_hnsw::file_path(dir, start),
-            config,
-        )?
+        let Some(frozen) =
+            crate::index::hnsw::FrozenHnsw::open(&segment_hnsw::file_path(dir, start), config)?
         else {
             continue;
         };
@@ -408,7 +407,12 @@ impl CollectionStore {
                     return Ok(inner.meta.live_count);
                 }
                 let tombstones = self.data_arc().tombstones.load();
-                build_plan(&inner.meta, self.data_arc().vectors.dtype_meta(), &tombstones, &inner)
+                build_plan(
+                    &inner.meta,
+                    self.data_arc().vectors.dtype_meta(),
+                    &tombstones,
+                    &inner,
+                )
             };
             let version = self.mutations.load(AtomicOrdering::Relaxed);
             let staged = self.generation.read().stage()?;
@@ -455,7 +459,12 @@ impl CollectionStore {
                 return Ok(inner.meta.live_count);
             }
             let tombstones = self.data_arc().tombstones.load();
-            build_plan(&inner.meta, self.data_arc().vectors.dtype_meta(), &tombstones, &inner)
+            build_plan(
+                &inner.meta,
+                self.data_arc().vectors.dtype_meta(),
+                &tombstones,
+                &inner,
+            )
         };
         let staged = self.generation.read().stage()?;
         let remapped = match self.stage_generation(&plan, &staged) {
@@ -726,14 +735,13 @@ impl CollectionStore {
 
         // Validate the staged files before publication: a failure here leaves
         // the old generation serving and the staging directory unpublished.
-        let staged_files =
-            DataFiles::open(
-                staged.path(),
-                &meta,
-                &self.storage,
-                meta.last_applied_txn,
-                staged.id(),
-            )?;
+        let staged_files = DataFiles::open(
+            staged.path(),
+            &meta,
+            &self.storage,
+            meta.last_applied_txn,
+            staged.id(),
+        )?;
         drop(staged_files);
         let old_files_view = self.data_arc();
         let had_index = !old_files_view.hnsw_segments.load().is_empty()
@@ -780,10 +788,7 @@ impl CollectionStore {
         inner.reverse.clear();
         inner.cold.clear();
         {
-            let frozen_end = super::segments::immutable_end(
-                plan.live_count,
-                plan.segment_slots,
-            );
+            let frozen_end = super::segments::immutable_end(plan.live_count, plan.segment_slots);
             let files = self.data_arc();
             let keys_view = files.keys.snapshot();
             for slot in 0..plan.live_count as usize {

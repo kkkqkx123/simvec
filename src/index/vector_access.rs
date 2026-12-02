@@ -208,10 +208,7 @@ impl VectorAccess for MmapVectorAccess<'_> {
             let mut pair = cell.borrow_mut();
             self.decode_into(global_slot, &mut pair.0)?;
             Some(crate::distance::distance_with_query_norm(
-                metric,
-                query,
-                &pair.0,
-                query_norm,
+                metric, query, &pair.0, query_norm,
             ))
         })
     }

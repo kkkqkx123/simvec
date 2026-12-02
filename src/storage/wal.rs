@@ -543,24 +543,24 @@ impl Wal {
                             postcard::to_stdvec(point)?,
                         )?,
                     },
-                    WalRecord::SetPayload { point_id, payload } => {
-                        WalRecordOnDisk::SetPayloadRef {
-                            point_id: point_id.clone(),
-                            blob: stage(
-                                super::wal_blobs::kind::PAYLOAD_SET,
-                                postcard::to_stdvec(payload)?,
-                            )?,
-                        }
-                    }
-                    WalRecord::UpsertVectors { id, vectors, payload } => {
-                        WalRecordOnDisk::UpsertVectorsRef {
-                            id: id.clone(),
-                            blob: stage(
-                                super::wal_blobs::kind::VECTORS_UPSERT,
-                                postcard::to_stdvec(&(vectors, payload))?,
-                            )?,
-                        }
-                    }
+                    WalRecord::SetPayload { point_id, payload } => WalRecordOnDisk::SetPayloadRef {
+                        point_id: point_id.clone(),
+                        blob: stage(
+                            super::wal_blobs::kind::PAYLOAD_SET,
+                            postcard::to_stdvec(payload)?,
+                        )?,
+                    },
+                    WalRecord::UpsertVectors {
+                        id,
+                        vectors,
+                        payload,
+                    } => WalRecordOnDisk::UpsertVectorsRef {
+                        id: id.clone(),
+                        blob: stage(
+                            super::wal_blobs::kind::VECTORS_UPSERT,
+                            postcard::to_stdvec(&(vectors, payload))?,
+                        )?,
+                    },
                     WalRecord::PatchNamedVectors { id, vectors } => {
                         WalRecordOnDisk::PatchNamedVectorsRef {
                             id: id.clone(),
@@ -584,13 +584,15 @@ impl Wal {
                             keys: keys.clone(),
                         }
                     }
-                    WalRecord::SetPayloadField { point_id, key, value } => {
-                        WalRecordOnDisk::SetPayloadField {
-                            point_id: point_id.clone(),
-                            key: key.clone(),
-                            value: value.clone(),
-                        }
-                    }
+                    WalRecord::SetPayloadField {
+                        point_id,
+                        key,
+                        value,
+                    } => WalRecordOnDisk::SetPayloadField {
+                        point_id: point_id.clone(),
+                        key: key.clone(),
+                        value: value.clone(),
+                    },
                 };
                 disk_ops.push(disk);
             }
@@ -666,7 +668,9 @@ impl Wal {
             };
             *slot = blob_ref;
         }
-        for (((txn_id, _), (_, bytes)), ops) in batch.iter().zip(encoded.iter_mut()).zip(staged.iter()) {
+        for (((txn_id, _), (_, bytes)), ops) in
+            batch.iter().zip(encoded.iter_mut()).zip(staged.iter())
+        {
             let final_bytes = postcard::to_stdvec(&WalTxnOnDisk {
                 txn_id: *txn_id,
                 ops: ops.clone(),
@@ -828,8 +832,15 @@ impl Wal {
             let path = segment_path(&self.dir, *name);
             let mapped = map_segment(&path)?;
             let bytes: &[u8] = mapped.as_deref().unwrap_or(&[]);
-            let (segment_last_txn, segment_valid_len, segment_crc) =
-                read_segment_bytes(bytes, last_segment, after, &path, *name, &mut restore, last_txn)?;
+            let (segment_last_txn, segment_valid_len, segment_crc) = read_segment_bytes(
+                bytes,
+                last_segment,
+                after,
+                &path,
+                *name,
+                &mut restore,
+                last_txn,
+            )?;
             // Segment names are lower bounds on their first transaction. A
             // closed segment must end exactly before the next one starts:
             // a gap means a segment was lost, an overlap means a name was
@@ -1207,19 +1218,19 @@ fn restore_txn(blobs: &WalBlobs, disk: &WalTxnOnDisk) -> Result<WalTxn> {
             },
             WalRecordOnDisk::Compact => WalRecord::Compact,
             WalRecordOnDisk::Quantize => WalRecord::Quantize,
-            WalRecordOnDisk::DeletePayloadKeys { point_id, keys } => {
-                WalRecord::DeletePayloadKeys {
-                    point_id: point_id.clone(),
-                    keys: keys.clone(),
-                }
-            }
-            WalRecordOnDisk::SetPayloadField { point_id, key, value } => {
-                WalRecord::SetPayloadField {
-                    point_id: point_id.clone(),
-                    key: key.clone(),
-                    value: value.clone(),
-                }
-            }
+            WalRecordOnDisk::DeletePayloadKeys { point_id, keys } => WalRecord::DeletePayloadKeys {
+                point_id: point_id.clone(),
+                keys: keys.clone(),
+            },
+            WalRecordOnDisk::SetPayloadField {
+                point_id,
+                key,
+                value,
+            } => WalRecord::SetPayloadField {
+                point_id: point_id.clone(),
+                key: key.clone(),
+                value: value.clone(),
+            },
         };
         ops.push(op);
     }

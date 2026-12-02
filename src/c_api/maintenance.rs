@@ -245,10 +245,7 @@ pub unsafe extern "C" fn simvec_set_bulk_loading(
             Ok(collection) => collection,
             Err(code) => return handle.fail_code(code, "invalid collection name".to_string()),
         };
-        match handle
-            .engine
-            .set_bulk_loading(collection, enabled != 0)
-        {
+        match handle.engine.set_bulk_loading(collection, enabled != 0) {
             Ok(()) => handle.ok(),
             Err(err) => handle.fail(&err),
         }

@@ -128,10 +128,7 @@ impl HnswIndex {
                         (other + slot_base) as u64,
                         self.metric,
                     ) {
-                        candidates.push(Cand {
-                            dist,
-                            slot: other,
-                        });
+                        candidates.push(Cand { dist, slot: other });
                     }
                 }
                 candidates.sort_unstable_by(|a, b| a.dist.total_cmp(&b.dist));

@@ -453,9 +453,7 @@ impl NamedStore {
         let _gate = self.gate.lock();
         let mut inner = self.inner.lock();
         let capacity = inner.points.len();
-        inner
-            .payload_indexes
-            .declare(field, schema, capacity)?;
+        inner.payload_indexes.declare(field, schema, capacity)?;
         let slots: Vec<u32> = (0..inner.points.len() as u32)
             .filter(|slot| inner.points[*slot as usize].is_some())
             .collect();

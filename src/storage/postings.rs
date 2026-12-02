@@ -170,9 +170,9 @@ impl WeightEncoding {
     fn encode_weight(self, value: f32, params: &WeightParams, out: &mut Vec<u8>) {
         match self {
             Self::F32 => out.extend_from_slice(&value.to_le_bytes()),
-            Self::F16 => out.extend_from_slice(
-                &crate::distance::dtype::f32_to_f16(value).to_le_bytes(),
-            ),
+            Self::F16 => {
+                out.extend_from_slice(&crate::distance::dtype::f32_to_f16(value).to_le_bytes())
+            }
             Self::Uint8 => {
                 // Affine quantisation: q = round(value / scale + zero_point),
                 // clamped to a byte. `value = (q - zero_point) * scale` on read,
@@ -411,7 +411,10 @@ impl DictMap {
             )));
         }
         let map = unsafe { MmapOptions::new().map(&file)? };
-        Ok(Self { map, len: len as usize })
+        Ok(Self {
+            map,
+            len: len as usize,
+        })
     }
 
     /// Binary search for `term`, returning its chain when present.
@@ -507,7 +510,13 @@ impl Postings {
         datatype: VectorDataType,
         params: WeightParams,
     ) -> Result<Self> {
-        Self::open_with_index_type(dir, snapshot_lsn, datatype, params, SparseIndexType::MutableRam)
+        Self::open_with_index_type(
+            dir,
+            snapshot_lsn,
+            datatype,
+            params,
+            SparseIndexType::MutableRam,
+        )
     }
 
     /// Full constructor: datatype, affine params and term-dictionary tier.
@@ -608,8 +617,7 @@ impl Postings {
     /// per-collection layout) and bucket files inside a segment directory
     /// that its loaded dictionary does not mention.
     fn prune_unlisted(&self) -> Result<()> {
-        let known: std::collections::BTreeSet<u32> =
-            self.segments.lock().keys().copied().collect();
+        let known: std::collections::BTreeSet<u32> = self.segments.lock().keys().copied().collect();
         // The top level now holds only the manifest and `seg-*` directories.
         // Remove legacy flat buckets and any segment directory not in the
         // loaded manifest (a discard rebuilds everything from the snapshot).
@@ -640,7 +648,9 @@ impl Postings {
                 state.lens.keys().map(|bucket| *bucket as u64).collect()
             };
             let dir = self.seg_dir(*seg_id);
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
             for entry in entries {
                 let entry = entry?;
                 let name = entry.file_name();
@@ -669,7 +679,11 @@ impl Postings {
         self.ensure_segment(seg_id)?;
         let flush = {
             let segments = self.segments.lock();
-            let mut state = segments.get(&seg_id).expect("segment ensured above").state.lock();
+            let mut state = segments
+                .get(&seg_id)
+                .expect("segment ensured above")
+                .state
+                .lock();
             for (index, value) in indices.iter().zip(values.iter()) {
                 state.pending.entry(*index).or_default().push(Posting {
                     slot,
@@ -915,11 +929,7 @@ impl Postings {
         self.flush_inner(Some(lsn), Some(&is_live))
     }
 
-    fn flush_inner(
-        &self,
-        lsn: Option<u64>,
-        is_live: Option<&dyn Fn(u32) -> bool>,
-    ) -> Result<()> {
+    fn flush_inner(&self, lsn: Option<u64>, is_live: Option<&dyn Fn(u32) -> bool>) -> Result<()> {
         let seg_ids: Vec<u32> = self.segments.lock().keys().copied().collect();
         for seg_id in &seg_ids {
             let dir = self.seg_dir(*seg_id);
@@ -962,13 +972,7 @@ impl Postings {
             }
             snapshot.push((*seg_id, state_to_meta(&state), state.encoding.tag()));
         }
-        write_manifest(
-            &self.dir,
-            lsn,
-            self.encoding,
-            self.segment_slots,
-            snapshot,
-        )
+        write_manifest(&self.dir, lsn, self.encoding, self.segment_slots, snapshot)
     }
 
     /// Bytes the postings occupy on disk plus the pending window.
@@ -1611,7 +1615,12 @@ fn load_segments(
             params,
             index_type,
         )?;
-        segments.insert(*seg_id, Segment { state: Mutex::new(state) });
+        segments.insert(
+            *seg_id,
+            Segment {
+                state: Mutex::new(state),
+            },
+        );
     }
     Ok(segments)
 }
@@ -1672,9 +1681,9 @@ fn unpack_deltas(bytes: &[u8], n: usize, bits: u8) -> Result<Vec<u32>> {
     if bits == 0 {
         return Ok(vec![0u32; n]);
     }
-    let total_bits = n.checked_mul(bits as usize).ok_or_else(|| {
-        VectorSearchError::CorruptData("posting block bit count overflow".into())
-    })?;
+    let total_bits = n
+        .checked_mul(bits as usize)
+        .ok_or_else(|| VectorSearchError::CorruptData("posting block bit count overflow".into()))?;
     let needed = (total_bits + 7) / 8;
     if bytes.len() < needed {
         return Err(VectorSearchError::CorruptData(format!(
@@ -1739,7 +1748,9 @@ fn decode_record(bytes: &[u8], params: &WeightParams, f: &mut impl FnMut(u32, f3
     #[cfg(test)]
     BODY_READS.with(|cell| cell.set(cell.get() + 1));
     if bytes.len() < RECORD_HEADER + 4 {
-        return Err(VectorSearchError::CorruptData("short posting record".into()));
+        return Err(VectorSearchError::CorruptData(
+            "short posting record".into(),
+        ));
     }
     let (body, crc_bytes) = bytes.split_at(bytes.len() - 4);
     let expected = u32::from_le_bytes(
@@ -1748,7 +1759,9 @@ fn decode_record(bytes: &[u8], params: &WeightParams, f: &mut impl FnMut(u32, f3
             .map_err(|_| VectorSearchError::CorruptData("short posting crc".into()))?,
     );
     if crate::checksum::hash(body) != expected {
-        return Err(VectorSearchError::CorruptData("posting crc mismatch".into()));
+        return Err(VectorSearchError::CorruptData(
+            "posting crc mismatch".into(),
+        ));
     }
 
     let count = u32::from_le_bytes(
@@ -1762,7 +1775,9 @@ fn decode_record(bytes: &[u8], params: &WeightParams, f: &mut impl FnMut(u32, f3
     let mut slot = 0u32;
     while seen < count {
         if pos + 3 > body.len() {
-            return Err(VectorSearchError::CorruptData("short posting block header".into()));
+            return Err(VectorSearchError::CorruptData(
+                "short posting block header".into(),
+            ));
         }
         let block_len = u16::from_le_bytes(
             body[pos..pos + 2]
@@ -1782,7 +1797,9 @@ fn decode_record(bytes: &[u8], params: &WeightParams, f: &mut impl FnMut(u32, f3
         }
         let packed_len = (block_len * bits as usize + 7) / 8;
         if pos + packed_len > body.len() {
-            return Err(VectorSearchError::CorruptData("short bitpacked block".into()));
+            return Err(VectorSearchError::CorruptData(
+                "short bitpacked block".into(),
+            ));
         }
         let deltas = unpack_deltas(&body[pos..pos + packed_len], block_len, bits)?;
         pos += packed_len;
@@ -1790,7 +1807,10 @@ fn decode_record(bytes: &[u8], params: &WeightParams, f: &mut impl FnMut(u32, f3
         if pos + weight_bytes > body.len() {
             return Err(VectorSearchError::CorruptData("short weight block".into()));
         }
-        for (delta, chunk) in deltas.iter().zip(body[pos..pos + weight_bytes].chunks_exact(encoding.size())) {
+        for (delta, chunk) in deltas
+            .iter()
+            .zip(body[pos..pos + weight_bytes].chunks_exact(encoding.size()))
+        {
             slot = slot
                 .checked_add(*delta)
                 .ok_or_else(|| VectorSearchError::CorruptData("posting slot overflow".into()))?;
@@ -2003,11 +2023,13 @@ mod tests {
     fn f16_weights_roundtrip_within_tolerance() {
         let dir = tempfile::tempdir().unwrap();
         {
-            let postings = Postings::open_with_datatype(dir.path(), None, VectorDataType::F16).unwrap();
+            let postings =
+                Postings::open_with_datatype(dir.path(), None, VectorDataType::F16).unwrap();
             postings.index(0, &[1, 2], &[0.25, 1.75]).unwrap();
             postings.flush(Some(3)).unwrap();
         }
-        let reopened = Postings::open_with_datatype(dir.path(), Some(3), VectorDataType::F16).unwrap();
+        let reopened =
+            Postings::open_with_datatype(dir.path(), Some(3), VectorDataType::F16).unwrap();
         let got = collect(&reopened, 1);
         assert_eq!(got.len(), 1);
         assert!((got[0].1 - 0.25).abs() < 1e-3, "f16 weight: {:?}", got[0]);
@@ -2022,13 +2044,18 @@ mod tests {
         postings.index(8, &[3], &[3.0]).unwrap();
 
         // Replace slot 7's postings: term 1 dropped, term 2 changed, term 4 new.
-        postings.update_slot(7, &[1, 2], &[2, 4], &[2.5, 4.0]).unwrap();
+        postings
+            .update_slot(7, &[1, 2], &[2, 4], &[2.5, 4.0])
+            .unwrap();
 
         let t1 = collect(&postings, 1);
         let t2 = collect(&postings, 2);
         let t3 = collect(&postings, 3);
         let t4 = collect(&postings, 4);
-        assert!(t1.iter().all(|(s, _)| *s != 7), "term 1 no longer has slot 7");
+        assert!(
+            t1.iter().all(|(s, _)| *s != 7),
+            "term 1 no longer has slot 7"
+        );
         assert_eq!(t2, vec![(7, 2.5)], "term 2 updated in place");
         assert_eq!(t3, vec![(8, 3.0)], "untouched slot/term survives");
         assert_eq!(t4, vec![(7, 4.0)], "new term indexed");
@@ -2061,7 +2088,11 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert!((got[0].1 - 12.0).abs() < 1e-6, "exact byte: {:?}", got[0]);
         let got2 = collect(&reopened, 2);
-        assert!((got2[0].1 - 200.0).abs() <= 0.5, "rounded byte: {:?}", got2[0]);
+        assert!(
+            (got2[0].1 - 200.0).abs() <= 0.5,
+            "rounded byte: {:?}",
+            got2[0]
+        );
     }
 
     #[test]
@@ -2076,7 +2107,8 @@ mod tests {
         };
         {
             let postings =
-                Postings::open_with_params(dir.path(), None, VectorDataType::Uint8, params).unwrap();
+                Postings::open_with_params(dir.path(), None, VectorDataType::Uint8, params)
+                    .unwrap();
             postings.index(0, &[1, 2], &[0.731, 0.005]).unwrap();
             postings.flush(Some(7)).unwrap();
         }
@@ -2228,11 +2260,7 @@ mod tests {
         assert!(reopened.mapped_bytes() > 0);
         assert_eq!(reopened.term_count(), 100);
         BODY_READS.with(|cell| {
-            assert_eq!(
-                cell.get(),
-                0,
-                "cold open must not read posting bodies"
-            );
+            assert_eq!(cell.get(), 0, "cold open must not read posting bodies");
         });
     }
 

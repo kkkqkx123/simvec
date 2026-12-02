@@ -35,9 +35,7 @@ impl KindStore {
             return crate::storage::point_blobs::decode_vector(bytes)
                 .map(|view| view.to_data())
                 .ok_or_else(|| {
-                    crate::error::VectorSearchError::CorruptData(
-                        "bad f32 vector blob".to_string(),
-                    )
+                    crate::error::VectorSearchError::CorruptData("bad f32 vector blob".to_string())
                 });
         }
         let params = crate::distance::dtype::QuantParams {
@@ -237,18 +235,18 @@ impl KindStore {
                 inner.live_count,
                 filter_cardinality_max,
             );
-                if !full_scan {
-                    let top_k = offset.saturating_add(limit);
-                    candidates = sparse_candidate_scores_pruned(
-                        &self.postings.load(),
-                        &inner.norms,
-                        indices,
-                        values,
-                        self.distance,
-                        top_k,
-                        Some(&mut accept),
-                    )?;
-                }
+            if !full_scan {
+                let top_k = offset.saturating_add(limit);
+                candidates = sparse_candidate_scores_pruned(
+                    &self.postings.load(),
+                    &inner.norms,
+                    indices,
+                    values,
+                    self.distance,
+                    top_k,
+                    Some(&mut accept),
+                )?;
+            }
         }
         if full_scan || !matches!(owned, VectorData::Sparse { .. }) {
             candidates = (0..inner.points.len() as u32)
@@ -271,7 +269,9 @@ impl KindStore {
         // Preprocess the Multi query once (Cosine sub-vector norms) so
         // MaxSim does not recompute |q| for every candidate pair.
         let multi_scorer = match &owned {
-            VectorData::Multi(mv) => Some(crate::kind_store::MultiQueryScorer::new(mv, self.distance)),
+            VectorData::Multi(mv) => {
+                Some(crate::kind_store::MultiQueryScorer::new(mv, self.distance))
+            }
             _ => None,
         };
         let params = crate::distance::dtype::QuantParams {
@@ -293,14 +293,14 @@ impl KindStore {
                 // Multi path: score with the preprocessed query (norm cached
                 // once per query). Fetch the stored sub-vectors from the arena.
                 let map = arena_map.as_ref().ok_or_else(|| {
-                    VectorSearchError::CorruptData(
-                        "multi vector point has no arena".to_string(),
-                    )
+                    VectorSearchError::CorruptData("multi vector point has no arena".to_string())
                 })?;
                 let flat = crate::storage::multi_arena::multi_slice(map, point.blob, self.dim)
-                    .ok_or_else(|| VectorSearchError::CorruptData(
-                        "multi vector references an invalid arena range".to_string(),
-                    ))?;
+                    .ok_or_else(|| {
+                        VectorSearchError::CorruptData(
+                            "multi vector references an invalid arena range".to_string(),
+                        )
+                    })?;
                 scorer.score(mv, flat, self.dim)
             } else {
                 let view = {
@@ -310,7 +310,10 @@ impl KindStore {
                         )
                     })?;
                     crate::storage::point_blobs::view_for_score(
-                        bytes, self.dtype, params, &mut scratch,
+                        bytes,
+                        self.dtype,
+                        params,
+                        &mut scratch,
                     )
                     .ok_or_else(|| {
                         VectorSearchError::CorruptData("undecodable vector blob".to_string())
@@ -372,14 +375,11 @@ impl KindStore {
         arena_map: Option<&memmap2::Mmap>,
     ) -> Option<crate::types::VectorData> {
         if let Some(map) = arena_map {
-            let flat =
-                crate::storage::multi_arena::multi_slice(map, blob, self.dim)?.to_vec();
-            return Some(crate::types::VectorData::Multi(
-                crate::types::MultiVector {
-                    flat,
-                    dim: self.dim,
-                },
-            ));
+            let flat = crate::storage::multi_arena::multi_slice(map, blob, self.dim)?.to_vec();
+            return Some(crate::types::VectorData::Multi(crate::types::MultiVector {
+                flat,
+                dim: self.dim,
+            }));
         }
         self.blobs.load().reader().to_data(blob)
     }

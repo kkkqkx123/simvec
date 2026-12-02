@@ -101,23 +101,19 @@ fn search_tail(c: &mut Criterion) {
         for with_payload in [false, true] {
             for with_vector in [false, true] {
                 let name = format!("k{k}_payload{with_payload}_vector{with_vector}");
-                group.bench_with_input(
-                    BenchmarkId::from_parameter(name),
-                    &(),
-                    |b, _| {
-                        b.iter(|| {
-                            let out = engine
-                                .search(
-                                    "tail",
-                                    &SearchQuery::new(query.clone(), k)
-                                        .with_payload(with_payload)
-                                        .with_vector(with_vector),
-                                )
-                                .unwrap();
-                            black_box(out.len());
-                        })
-                    },
-                );
+                group.bench_with_input(BenchmarkId::from_parameter(name), &(), |b, _| {
+                    b.iter(|| {
+                        let out = engine
+                            .search(
+                                "tail",
+                                &SearchQuery::new(query.clone(), k)
+                                    .with_payload(with_payload)
+                                    .with_vector(with_vector),
+                            )
+                            .unwrap();
+                        black_box(out.len());
+                    })
+                });
             }
         }
     }

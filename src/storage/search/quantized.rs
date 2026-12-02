@@ -156,8 +156,7 @@ impl CollectionStore {
                     snap.dtype_meta,
                 )
                 .ok()
-                .flatten()
-                else {
+                .flatten() else {
                     continue;
                 };
                 let dist = crate::distance::distance_with_query_norm(

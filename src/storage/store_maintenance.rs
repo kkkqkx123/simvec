@@ -203,8 +203,10 @@ impl CollectionStore {
         let collection = inner.meta.collection.clone();
         drop(inner);
         drop(_gate);
-        self.last_gate_wait_us
-            .store(gate_started.elapsed().as_micros() as u64, AtomicOrdering::Relaxed);
+        self.last_gate_wait_us.store(
+            gate_started.elapsed().as_micros() as u64,
+            AtomicOrdering::Relaxed,
+        );
         if effective != 0 || watermark == 0 {
             self.wal.truncate_through(effective)?;
         }
@@ -384,7 +386,8 @@ impl CollectionStore {
         if segments.is_empty() {
             // No published graph: nothing can be stale, so the backlog that
             // triggers the next sweep stays empty as well.
-            self.hnsw_tombstones_pending.store(0, AtomicOrdering::Relaxed);
+            self.hnsw_tombstones_pending
+                .store(0, AtomicOrdering::Relaxed);
             return Ok(0);
         }
         let (dim, metric, segment_slots, name, config) = {
@@ -457,15 +460,15 @@ impl CollectionStore {
         // The sweep consumed every tombstone that existed when it started.
         // Deletes applied while it ran re-increment the counter, so the next
         // batch is still detected.
-        self.hnsw_tombstones_pending.store(0, AtomicOrdering::Relaxed);
+        self.hnsw_tombstones_pending
+            .store(0, AtomicOrdering::Relaxed);
         Ok(repaired)
     }
 
     /// Whether enough deletes accumulated to justify a whole-store graph
     /// repair. Cheap: one relaxed load, no locks.
     pub(crate) fn hnsw_repair_due(&self) -> bool {
-        self.hnsw_tombstones_pending.load(AtomicOrdering::Relaxed)
-            >= HNSW_REPAIR_TOMBSTONE_BATCH
+        self.hnsw_tombstones_pending.load(AtomicOrdering::Relaxed) >= HNSW_REPAIR_TOMBSTONE_BATCH
     }
 
     /// Grow storage to accommodate `needed_slots` slots (0-indexed high water).

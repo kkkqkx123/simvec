@@ -64,9 +64,7 @@ impl Clone for FrozenHnsw {
             ef_search: self.ef_search,
             iterative_max_rounds: self.iterative_max_rounds,
             max_scan_tuples: self.max_scan_tuples,
-            built_at_live_count: AtomicU64::new(
-                self.built_at_live_count.load(Ordering::Relaxed),
-            ),
+            built_at_live_count: AtomicU64::new(self.built_at_live_count.load(Ordering::Relaxed)),
             overwrites_since_build: AtomicU64::new(
                 self.overwrites_since_build.load(Ordering::Relaxed),
             ),
@@ -175,10 +173,7 @@ impl FrozenHnsw {
     /// of the decoded base so no overlay write is ever lost; today the
     /// overlay is always empty (mutations materialize first) and this is the
     /// merge primitive checkpoint will reuse.
-    pub(crate) fn materialize_index(
-        &self,
-        config: &HnswConfig,
-    ) -> Result<super::HnswIndex> {
+    pub(crate) fn materialize_index(&self, config: &HnswConfig) -> Result<super::HnswIndex> {
         let persisted = self.view.to_persisted()?;
         let index = super::HnswIndex::from_persisted(persisted, config)?;
         for ((slot, layer), list) in self.overlay.iter() {
@@ -198,9 +193,10 @@ impl FrozenHnsw {
                 index.record_neighbor_change(*slot, *layer, &old, list);
             }
         }
-        index
-            .overwrites_since_build
-            .store(self.overwrites_since_build.load(Ordering::Relaxed), Ordering::Relaxed);
+        index.overwrites_since_build.store(
+            self.overwrites_since_build.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         Ok(index)
     }
 
@@ -226,9 +222,9 @@ impl FrozenHnsw {
                 segment_slots,
                 q.bytes_per_vector,
             )?;
-            return Some(crate::storage::quant::QuantStore::distance_quantized_for_query(
-                q.query, code,
-            ));
+            return Some(
+                crate::storage::quant::QuantStore::distance_quantized_for_query(q.query, code),
+            );
         }
         access.distance_to_with_query_norm(global as u64, query, query_norm, self.metric)
     }
@@ -236,12 +232,7 @@ impl FrozenHnsw {
     /// Copy one adjacency list into the per-thread scratch buffer. The
     /// overlay wins; otherwise the compressed stream is decoded. No locks
     /// are taken: frozen topology is immutable.
-    fn copy_neighbors(
-        &self,
-        slot: u32,
-        layer: u8,
-        out: &mut Vec<u32>,
-    ) -> Result<()> {
+    fn copy_neighbors(&self, slot: u32, layer: u8, out: &mut Vec<u32>) -> Result<()> {
         if let Some(list) = self.overlay.get(slot, layer) {
             out.extend_from_slice(list);
             return Ok(());
@@ -473,8 +464,7 @@ impl FrozenHnsw {
         }
 
         let w = self.search_layer(query, &[best], ef.max(k), 0, ctx);
-        Ok(w
-            .live
+        Ok(w.live
             .into_iter()
             .map(|c| {
                 (
@@ -617,7 +607,10 @@ mod tests {
     }
 
     fn scored_key(results: &[(f32, u32)]) -> Vec<(u32, u32)> {
-        results.iter().map(|(s, slot)| (s.to_bits(), *slot)).collect()
+        results
+            .iter()
+            .map(|(s, slot)| (s.to_bits(), *slot))
+            .collect()
     }
 
     /// Same topology on both backings: unpacked heap graph vs resident
@@ -651,7 +644,11 @@ mod tests {
             quant: None,
             query_norm: None,
         };
-        for center in [[0.0f32; DIM], [50.0; DIM], vectors[3].clone().try_into().unwrap()] {
+        for center in [
+            [0.0f32; DIM],
+            [50.0; DIM],
+            vectors[3].clone().try_into().unwrap(),
+        ] {
             let want = heap.probe_candidates(&center, 24, 10, &ctx).unwrap();
             let got = frozen.probe_candidates(&center, 24, 10, &ctx).unwrap();
             assert_eq!(scored_key(&got), scored_key(&want), "plain probe differs");
@@ -661,7 +658,11 @@ mod tests {
             let got_it = frozen
                 .probe_candidates_iterative(&center, 12, 10, 3, None, &ctx)
                 .unwrap();
-            assert_eq!(scored_key(&got_it), scored_key(&want_it), "iterative probe differs");
+            assert_eq!(
+                scored_key(&got_it),
+                scored_key(&want_it),
+                "iterative probe differs"
+            );
         }
     }
 

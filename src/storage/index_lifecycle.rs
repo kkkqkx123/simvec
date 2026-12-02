@@ -314,8 +314,10 @@ impl CollectionStore {
             // Open the file straight into its resident serving view: no
             // heap unpack, no reverse edges. Damage still discards the file
             // and degrades that segment to exact scan.
-            let Some(frozen) =
-                crate::index::hnsw::FrozenHnsw::open(&segment_hnsw::file_path(&files.dir(), start), &config)?
+            let Some(frozen) = crate::index::hnsw::FrozenHnsw::open(
+                &segment_hnsw::file_path(&files.dir(), start),
+                &config,
+            )?
             else {
                 missing = true;
                 uncovered.extend(start..end);

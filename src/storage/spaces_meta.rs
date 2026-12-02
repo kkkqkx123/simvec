@@ -173,7 +173,11 @@ impl SpacesManifest {
             })
             .collect::<Result<_>>()?;
         indices.sort_unstable();
-        if indices.iter().enumerate().any(|(i, index)| *index as usize != i) {
+        if indices
+            .iter()
+            .enumerate()
+            .any(|(i, index)| *index as usize != i)
+        {
             return Err(VectorSearchError::CorruptData(
                 "space_order indices are not a dense 0..N range".to_string(),
             ));

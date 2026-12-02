@@ -78,7 +78,8 @@ impl QuantStore {
                         dtype,
                     )
                     .ok()
-                    .flatten() {
+                    .flatten()
+                    {
                         values.extend_from_slice(&v);
                     }
                 }
@@ -128,7 +129,8 @@ impl QuantStore {
                         dtype,
                     )
                     .ok()
-                    .flatten() {
+                    .flatten()
+                    {
                         self.write_slot(slot as u64, &v)?;
                     }
                 }
@@ -155,7 +157,8 @@ impl QuantStore {
                         dtype,
                     )
                     .ok()
-                    .flatten() {
+                    .flatten()
+                    {
                         self.write_slot(slot as u64, &v)?;
                     }
                 }
@@ -190,8 +193,7 @@ impl QuantStore {
                             .map(|v| v[start..end].to_vec())
                         })
                         .collect();
-                    let sample: Vec<&[f32]> =
-                        sample_owned.iter().map(|v| v.as_slice()).collect();
+                    let sample: Vec<&[f32]> = sample_owned.iter().map(|v| v.as_slice()).collect();
                     if sample.is_empty() {
                         // No data: fill with zeros
                         codebook.resize(codebook.len() + PQ_KMEANS_K * subdim, 0.0);
@@ -255,7 +257,8 @@ impl QuantStore {
                         dtype,
                     )
                     .ok()
-                    .flatten() {
+                    .flatten()
+                    {
                         self.write_slot(slot as u64, &v)?;
                     }
                 }
@@ -378,7 +381,11 @@ impl QuantStore {
                     (min, values[high_idx])
                 };
                 let range = max - min;
-                let scale = if range.abs() < 1e-9 { 1.0 } else { range / 255.0 };
+                let scale = if range.abs() < 1e-9 {
+                    1.0
+                } else {
+                    range / 255.0
+                };
                 {
                     let mut meta = self.meta.write();
                     meta.scalar_min = Some(min);
