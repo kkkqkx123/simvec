@@ -27,7 +27,11 @@ impl CollectionStore {
             query.primary_vector(),
         );
         loop {
-            let mut candidates = Vec::new();
+            let mut candidates = Vec::with_capacity(
+                query
+                    .effective_limit()
+                    .saturating_mul(snap.ivf_segments.len().max(1)),
+            );
             for segment in snap.ivf_segments {
                 let ctx = IvfSearchContext {
                     tombstones: snap.tombstones,
@@ -72,7 +76,11 @@ impl CollectionStore {
             self.inner.read().meta.distance,
             query.primary_vector(),
         );
-        let mut candidates = Vec::new();
+        let mut candidates = Vec::with_capacity(
+            query
+                .effective_limit()
+                .saturating_mul(snap.hnsw_segments.len().max(1)),
+        );
         for segment in snap.hnsw_segments {
             let quant_ctx = match (quant, segment.quant.as_ref()) {
                 (Some((encoded, bytes)), Some(snapshot)) => Some(HnswQuantCtx {
@@ -123,7 +131,11 @@ impl CollectionStore {
             self.inner.read().meta.distance,
             query.primary_vector(),
         );
-        let mut candidates = Vec::new();
+        let mut candidates = Vec::with_capacity(
+            query
+                .effective_limit()
+                .saturating_mul(snap.hnsw_segments.len().max(1)),
+        );
         for segment in snap.hnsw_segments {
             let quant_ctx = match (quant, segment.quant.as_ref()) {
                 (Some((encoded, bytes)), Some(snapshot)) => Some(HnswQuantCtx {

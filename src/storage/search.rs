@@ -73,9 +73,11 @@ impl CollectionStore {
         // The payload store is snapshotted atomically via ArcSwap so it
         // cannot be swapped by a concurrent compaction during the search.
         // One generation guard covers every file view below; compaction
-        // cannot swap half of the file set into this search pass.
-        let data = self.data();
+        // cannot swap half of the file set into this search pass. The files
+        // guard is loaded while holding the metadata read lock so a
+        // concurrent publish cannot pair new metadata with old files.
         let (
+            data,
             dim,
             metric,
             segment_slots,
@@ -90,6 +92,7 @@ impl CollectionStore {
             ivf_segments,
         ) = {
             let inner = self.inner.read();
+            let data = self.data();
             if query.primary_vector().len() != inner.meta.vector_size {
                 return Err(VectorSearchError::InvalidVectorDimension {
                     expected: inner.meta.vector_size,
@@ -107,24 +110,38 @@ impl CollectionStore {
                     _ => inner.filter_bitmap.build_mask(f),
                 }
             });
+            let dtype_meta = data.vectors.dtype_meta();
+            let tombstones = data.tombstones.load();
+            let vsnap = data.vectors.snapshot();
+            let keysnap = data.keys.snapshot();
+            let pending = self.pending.lock().clone();
+            let hnsw_segments = data.hnsw_segments.load();
+            let ivf_segments = data.ivf_segments.load();
             (
+                data,
                 inner.meta.vector_size,
                 inner.meta.distance,
                 inner.meta.segment_slots,
-                data.vectors.dtype_meta(),
+                dtype_meta,
                 inner.meta.next_slot,
-                data.tombstones.load(),
-                data.vectors.snapshot(),
-                data.keys.snapshot(),
+                tombstones,
+                vsnap,
+                keysnap,
                 mask,
-                self.pending.lock().clone(),
-                data.hnsw_segments.load(),
-                data.ivf_segments.load(),
+                pending,
+                hnsw_segments,
+                ivf_segments,
             )
         };
-        // Same generation guard as the vectors/keys/tombstones above.
-        let ps_guard = data.payload_store.load();
-        let payload_view: Option<&SegmentPayloadStore> = (*ps_guard).as_ref().as_ref();
+        // Pure vector queries skip the payload snapshot: no filter and no
+        // payload echo means the view is never read below.
+        let need_payload = query.filter.is_some()
+            || query
+                .with_payload
+                .unwrap_or(crate::types::DEFAULT_WITH_PAYLOAD);
+        let ps_guard = need_payload.then(|| data.payload_store.load());
+        let payload_view: Option<&SegmentPayloadStore> =
+            ps_guard.as_ref().and_then(|guard| (**guard).as_ref().as_ref());
         let filtered = query.filter.is_some();
         let snap = SearchSnapshot {
             dim,

@@ -301,9 +301,16 @@ impl VectorPoint {
     }
 
     /// Sort every sparse space so merge-based scoring is always valid.
+    /// Dense and multi spaces are identity and need no copy.
     pub fn normalize(&mut self) {
         for data in self.vectors.values_mut() {
-            *data = data.clone().normalized();
+            if let VectorData::Sparse { indices, values } = data {
+                let mut pairs: Vec<(u32, f32)> =
+                    indices.drain(..).zip(values.drain(..)).collect();
+                pairs.sort_unstable_by_key(|(index, _)| *index);
+                indices.extend(pairs.iter().map(|(index, _)| *index));
+                values.extend(pairs.iter().map(|(_, value)| *value));
+            }
         }
     }
 
