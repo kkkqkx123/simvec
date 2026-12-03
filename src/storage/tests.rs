@@ -1275,6 +1275,41 @@ fn test_appendable_segment_stays_exact_until_promoted() {
     assert_eq!(hits.len(), 7, "exact tail must stay searchable");
 }
 
+/// Draining a Flat collection must not publish ANN graphs or hide slots.
+/// Segment 0's slots never enter `pending` (they fall through
+/// `register_slot` without queuing), so any published graph reroutes search
+/// into the ANN path where segment 0 becomes invisible. Flat is permanent
+/// exact scan: drain (and build) must leave every slot searchable.
+#[test]
+fn test_flat_drain_keeps_exact_scan_complete() {
+    use crate::types::{IndexType, SearchQuery};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_flat");
+    let cfg = config(2).with_index_type(IndexType::FLAT);
+    let store =
+        CollectionStore::create_with_segment_slots(&store_dir, "col_flat", &cfg, 4).unwrap();
+    for id in 0..10u64 {
+        upsert_logged(&store, &point(id, 2));
+    }
+    store.drain_pending_hnsw();
+    assert!(
+        !store.build_index().unwrap(),
+        "flat must not publish an index"
+    );
+    let hits = store.search(&SearchQuery::new(vec![0.0, 1.0], 10)).unwrap();
+    assert_eq!(hits.len(), 10, "flat drain must not hide segment 0");
+    let mut ids: Vec<u64> = hits
+        .iter()
+        .map(|h| match h.id {
+            crate::types::PointId::Num(n) => n,
+            _ => panic!("flat test uses numeric ids"),
+        })
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (0..10u64).collect::<Vec<_>>());
+}
+
 /// A corrupt segment graph only removes acceleration for that segment.
 #[test]
 fn test_segment_graph_corruption_is_isolated() {

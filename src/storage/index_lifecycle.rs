@@ -720,6 +720,16 @@ impl CollectionStore {
             self.drain_pending_ivf(config);
             return;
         }
+        if !matches!(self.inner.read().meta.index, IndexConfig::Hnsw(_)) {
+            // Flat (and unconfigured IVF) collections are permanent exact
+            // scan: every live slot is already covered, so draining must not
+            // publish default-config graphs. Publishing any graph reroutes
+            // search into the ANN path, where segments that never entered
+            // `pending` (e.g. segment 0, whose slots fall through
+            // `register_slot` without queuing) become invisible. This mirrors
+            // the `drain_all_pending` convention, which only drains HNSW.
+            return;
+        }
         let files = self.data_arc();
         let (dim, metric, segment_slots, next_slot, name, config) = {
             let inner = self.inner.read();

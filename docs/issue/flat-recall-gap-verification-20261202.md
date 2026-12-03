@@ -58,3 +58,25 @@
 * 复现门限：在新工作目录全量插入后同进程连扫 `1000` 查询两遍，第二遍 miss 显著多于第一遍即算复现；短扫无 miss 不算通过。
 * 诊断收敛：复现时同进程记录维护状态水位与段表、可见槽位与待排长度，不新增对外字段；正逆序各一遍确认 miss 跟随时间；单线程对照确认非并行合并主因。
 * 修法范围：只动原有搜索与维护模块，不新增搜索实现，不改距离、决胜、单拷贝语义与文件版本；先加长扫稳定性回归测试锁定行为，再做副作用审计；修法必须让连扫两遍一致回到 `1.0`，基准复跑不再漂移。
+
+## 根因与修复（2026-12-03，已关闭）
+
+* 从零复测推翻时机论：同柄背靠背 `scroll 50000/50000`（键全对）而
+  `k=50000` 搜索缺 `1024`（段 0）；`get` 值按位精确；交错同查询零翻转。
+  读数全对而搜索独缺，排除距离、决胜、并行合并、视图 stale。
+* 最小复现：`1536` 维 `5000` 向量 `flat`，纯插入后 `k=N` 搜得 `5000/5000`；
+  一次 `drain_pending` 后 `3976/5000`，缺整段 0。反序插入缺槽位不缺标识，
+  证实按槽位丢失。
+* 根因：`drain_pending_hnsw` 对 `Flat` 不设防，为已完成段发布默认
+  `HnswConfig` 图并切走 `pending`；段 0 槽位从不进入 `pending`，也无图覆盖，
+  搜索切入 `search_segmented_hnsw` 后段 0 整体不可见。重开正确因派生图
+  不加载。
+* 修复：`src/storage/index_lifecycle.rs::drain_pending_hnsw` 守卫，
+  非 `IndexConfig::Hnsw` 直接返回（`Ivf(Some)` 仍走自有排空），
+  与 `drain_all_pending` 的既有守卫惯例一致；回归测试
+  `storage::tests::test_flat_drain_keeps_exact_scan_complete`
+  无修复 `6 != 10` 必失败。
+* 口径验证：`openai_small_50k flat cosine`
+  `--bulk-load --insert-batch 5000 -k 10`，`recall mean/min 1.0/1.0`
+ （修复前 `0.966-0.98`），产物
+  `vec-bench/results-devs/r1-flat-fixed.json`。
