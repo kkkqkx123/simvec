@@ -34,10 +34,12 @@
 //! - [`search`]       exact scan and ANN search execution
 
 mod compaction;
+mod data_files;
 mod directory;
 pub(crate) mod fault;
 mod filter_bitmap;
 pub(crate) mod generation;
+mod id_map;
 mod index_lifecycle;
 mod keys;
 mod meta;
@@ -72,7 +74,6 @@ mod store_read;
 mod store_write;
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Weak};
@@ -84,15 +85,18 @@ pub(crate) use generation::{CollectionLock, Generation};
 pub(crate) use meta::Meta;
 pub(crate) use payload_index::PayloadIndexManager;
 pub(crate) use segment_payloads::SegmentPayloadStore;
-pub use snapshot::{verify_snapshot, SnapshotInfo};
+pub use snapshot::{restore_snapshot, verify_snapshot, SnapshotInfo};
 pub(crate) use tombstones::TombstoneBits;
 pub use wal::{Wal, WalPoint, WalRecord, WalTxn, DEFAULT_SEGMENT_BYTES};
 pub(crate) use wal_ack::{WalAckPinGuard, WalAckPins};
 
+use self::data_files::DataFiles;
 use self::filter_bitmap::FilterBitmap;
+pub(crate) use self::id_map::IdMap;
 use self::keys::Keys;
 use self::quant::QuantStore;
 use self::queue::CommitQueue;
+use self::snapshot::{copy_snapshot_file, WalCopy};
 use self::vectors::Vectors;
 
 use crate::error::{Result, VectorSearchError};
@@ -102,134 +106,6 @@ use crate::types::{IvfConfig, Payload, PointId, StorageConfig};
 // Storage tuning (WAL checkpoint size, compaction threshold, meta save
 // interval, payload page geometry) lives in `types::StorageConfig` and is
 // supplied by the engine when a collection is opened or created.
-
-/// Point id -> slot map, split by id kind.
-///
-/// A `HashMap<PointId, u32>` pays for the widest variant: `PointId` is 32
-/// bytes (the `String` variant plus the tag), so numeric ids — the common
-/// case — carry a fat key and a discriminant that is constant for the whole
-/// map. Splitting the two kinds keeps numeric ids at `u64` keys (roughly 20
-/// bytes per entry including hashbrown's control bytes and load factor,
-/// against 48-56 for the enum) and confines the owned `String` allocation to
-/// ids that really are uuids.
-#[derive(Debug, Default)]
-pub(crate) struct IdMap<V = u32> {
-    numeric: HashMap<u64, V>,
-    uuid: HashMap<String, V>,
-}
-
-impl<V: Copy> IdMap<V> {
-    pub(crate) fn with_capacity(capacity: usize) -> Self {
-        Self {
-            numeric: HashMap::with_capacity(capacity),
-            uuid: HashMap::new(),
-        }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.numeric.len() + self.uuid.len()
-    }
-
-    pub(crate) fn get_value(&self, id: &PointId) -> Option<V> {
-        match id {
-            PointId::Num(n) => self.numeric.get(n).copied(),
-            PointId::Uuid(u) => self.uuid.get(u.as_str()).copied(),
-        }
-    }
-
-    pub(crate) fn insert_value(&mut self, id: &PointId, value: V) -> Option<V> {
-        match id {
-            PointId::Num(n) => self.numeric.insert(*n, value),
-            PointId::Uuid(u) => self.uuid.insert(u.clone(), value),
-        }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.numeric.clear();
-        self.uuid.clear();
-    }
-
-    /// Whether `id` is present, regardless of its value.
-    pub(crate) fn contains_id(&self, id: &PointId) -> bool {
-        match id {
-            PointId::Num(n) => self.numeric.contains_key(n),
-            PointId::Uuid(u) => self.uuid.contains_key(u.as_str()),
-        }
-    }
-
-    /// Remove `id`, returning its value if present.
-    pub(crate) fn remove_value(&mut self, id: &PointId) -> Option<V> {
-        match id {
-            PointId::Num(n) => self.numeric.remove(n),
-            PointId::Uuid(u) => self.uuid.remove(u.as_str()),
-        }
-    }
-
-    /// All entries as typed ids and values.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (PointId, V)> + '_ {
-        self.numeric
-            .iter()
-            .map(|(&number, &value)| (PointId::Num(number), value))
-            .chain(
-                self.uuid
-                    .iter()
-                    .map(|(id, &value)| (PointId::Uuid(id.clone()), value)),
-            )
-    }
-}
-
-impl IdMap<u32> {
-    /// Slot holding a point id that arrived as a string (WAL records and
-    /// snapshots carry ids as text). Numeric ids are parsed, never allocated.
-    pub(crate) fn get_str(&self, id: &str) -> Option<u32> {
-        match id.parse::<u64>() {
-            Ok(number) => self.numeric.get(&number).copied(),
-            Err(_) => self.uuid.get(id).copied(),
-        }
-    }
-
-    pub(crate) fn insert_str(&mut self, id: &str, slot: u32) -> Option<u32> {
-        match id.parse::<u64>() {
-            Ok(number) => self.numeric.insert(number, slot),
-            Err(_) => self.uuid.insert(id.to_string(), slot),
-        }
-    }
-
-    pub(crate) fn contains_str(&self, id: &str) -> bool {
-        self.get_str(id).is_some()
-    }
-
-    /// Slot holding `id`.
-    ///
-    /// Takes the id by reference: the enum-keyed map had to hash the whole
-    /// 32-byte key (padding included) on every lookup, while this hashes a
-    /// `u64` for the numeric case and reuses the caller's string otherwise.
-    pub(crate) fn get(&self, id: &PointId) -> Option<u32> {
-        match id {
-            PointId::Num(n) => self.numeric.get(n).copied(),
-            PointId::Uuid(u) => self.uuid.get(u.as_str()).copied(),
-        }
-    }
-
-    pub(crate) fn contains_key(&self, id: &PointId) -> bool {
-        self.get(id).is_some()
-    }
-
-    /// Record `id -> slot`, returning the slot it replaced.
-    pub(crate) fn insert(&mut self, id: &PointId, slot: u32) -> Option<u32> {
-        match id {
-            PointId::Num(n) => self.numeric.insert(*n, slot),
-            PointId::Uuid(u) => self.uuid.insert(u.clone(), slot),
-        }
-    }
-
-    pub(crate) fn remove(&mut self, id: &PointId) -> Option<u32> {
-        match id {
-            PointId::Num(n) => self.numeric.remove(n),
-            PointId::Uuid(u) => self.uuid.remove(u.as_str()),
-        }
-    }
-}
 
 /// In-memory mutable state, guarded by the store's `RwLock`.
 struct StoreInner {
@@ -470,94 +346,6 @@ fn assert_not_applying() {
         !APPLYING.with(|applying| applying.get()),
         "the commit-queue apply path must not enqueue transactions"
     );
-}
-
-/// Every file-backed handle of one published generation.
-///
-/// A reader loads the outer `ArcSwap` once and keeps that guard for the whole
-/// pass, so a compaction swapping generations cannot pair a new key table with
-/// an old vector mapping. Mutations hold the store write lock, which excludes
-/// the swap, and therefore use `load_full()` safely.
-pub(super) struct DataFiles {
-    /// Published generation directory holding all of the files below.
-    dir: PathBuf,
-    vectors: Vectors,
-    keys: Keys,
-    tombstones: ArcSwap<TombstoneBits>,
-    payload_store: ArcSwap<Option<SegmentPayloadStore>>,
-    quant: RwLock<Option<QuantStore>>,
-    /// One HNSW graph per completed dense segment.
-    hnsw_segments: ArcSwap<Vec<segment_hnsw::SegmentHnsw>>,
-    /// One IVF index per completed dense segment.
-    ivf_segments: ArcSwap<Vec<segment_ivf::SegmentIvf>>,
-    /// Frozen/appendable boundary of this generation's segment set.
-    segments: ArcSwap<segments::SegmentSet>,
-}
-
-impl DataFiles {
-    /// Open every serving file of one generation.
-    ///
-    /// `generation` must be the manifest id the caller loaded: the segment
-    /// accounting in `segments.json` is bound to it, so a manifest left behind
-    /// by another generation is discarded instead of trusted.
-    pub(super) fn open(
-        dir: &Path,
-        meta: &Meta,
-        storage: &StorageConfig,
-        replay_floor: u64,
-        generation: u64,
-    ) -> Result<Self> {
-        let dir = dir.to_path_buf();
-        let vectors = Vectors::open(
-            &dir,
-            meta.vector_size,
-            meta.segment_slots,
-            meta.slot_capacity,
-        )?;
-        let keys = Keys::open(&dir, meta.segment_slots, meta.slot_capacity)?;
-        let segments =
-            segments::read_or_derive(&dir, generation, meta.segment_slots, meta.next_slot)?;
-        let tombstones = TombstoneBits::load_segments(
-            &dir,
-            meta.segment_slots,
-            meta.slot_capacity as usize,
-            meta.tombstone_count,
-        )?
-        .unwrap_or_else(|| TombstoneBits::new(meta.slot_capacity as usize));
-        let payload_store = SegmentPayloadStore::open_with_repair(
-            &dir,
-            meta.segment_slots,
-            meta.slot_capacity,
-            replay_floor,
-            storage.payload_store_config(),
-        )?;
-        let quant = if meta.quantization_config.is_some() {
-            QuantStore::open(
-                &dir,
-                meta.vector_size,
-                meta.distance,
-                meta.segment_slots,
-                meta.slot_capacity,
-            )?
-        } else {
-            None
-        };
-        Ok(Self {
-            dir,
-            vectors,
-            keys,
-            tombstones: ArcSwap::from(Arc::new(tombstones)),
-            payload_store: ArcSwap::from(Arc::new(Some(payload_store))),
-            quant: RwLock::new(quant),
-            hnsw_segments: ArcSwap::from(Arc::new(Vec::new())),
-            ivf_segments: ArcSwap::from(Arc::new(Vec::new())),
-            segments: ArcSwap::from(Arc::new(segments)),
-        })
-    }
-
-    pub(super) fn dir(&self) -> &Path {
-        &self.dir
-    }
 }
 
 /// A single opened collection.
@@ -855,10 +643,7 @@ impl CollectionStore {
             quota_used_bytes: quota_used,
             quota_soft_bytes: inner.meta.soft_bytes,
             quota_hard_bytes: inner.meta.max_bytes,
-            quota_soft_exceeded: inner
-                .meta
-                .soft_bytes
-                .is_some_and(|soft| quota_used > soft),
+            quota_soft_exceeded: inner.meta.soft_bytes.is_some_and(|soft| quota_used > soft),
         }
     }
 
@@ -949,200 +734,6 @@ impl std::fmt::Debug for CollectionStore {
             .field("slot_capacity", &inner.meta.slot_capacity)
             .finish()
     }
-}
-
-/// Restore a verified collection snapshot into a new directory.
-///
-/// The destination must not exist: restoring into a live collection would
-/// mix two generations and two WALs under one lock file. Opening the restored
-/// collection before returning exercises the same replay path a real restart
-/// uses, so a snapshot with a mismatched manifest fails here rather than on
-/// first use.
-pub fn restore_snapshot(src: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result<()> {
-    let src = src.as_ref();
-    let dest = dest.as_ref();
-    let info = snapshot::verify_snapshot(src)?;
-    if dest.exists() {
-        return Err(VectorSearchError::InvalidConfig(format!(
-            "restore destination {} already exists",
-            dest.display()
-        )));
-    }
-    std::fs::create_dir_all(dest)?;
-    for file in &info.files {
-        let target = snapshot::checked_path(dest, &file.path)?;
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        copy_snapshot_bytes(&snapshot::checked_path(src, &file.path)?, &target)?;
-    }
-    generation::sync_tree(dest)?;
-    let restored = CollectionStore::open(dest)?;
-    drop(restored);
-    Ok(())
-}
-
-/// How the WAL subtree is copied into a snapshot.
-struct WalCopy<'a> {
-    /// Directory being walked. Only its direct children are treated as
-    /// segments; everything below stays generation-bound.
-    root: &'a Path,
-    /// Tail segment name and its valid byte length.
-    tail: Option<(u64, u64)>,
-}
-
-/// Preallocation scratch inside `wal/`: a full-capacity hole consumed by the
-/// next rollover and rebuilt on demand. `.spare.tmp` is its half-written
-/// precursor.
-fn is_wal_scratch(name: &str) -> bool {
-    name == ".spare" || name == ".spare.tmp"
-}
-
-fn copy_snapshot_file(
-    src: &Path,
-    dest_root: &Path,
-    rel: &str,
-    version: u64,
-    base: Option<&(&Path, SnapshotInfo)>,
-    files: &mut Vec<snapshot::SnapshotFile>,
-    reused: &mut usize,
-    wal: Option<&WalCopy<'_>>,
-) -> Result<()> {
-    if src.is_dir() {
-        std::fs::create_dir_all(dest_root.join(rel))?;
-        let skip_scratch = wal.is_some_and(|wal| src == wal.root);
-        for entry in std::fs::read_dir(src)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if skip_scratch && is_wal_scratch(&name) {
-                continue;
-            }
-            let child = if rel.is_empty() {
-                name
-            } else {
-                format!("{rel}/{name}")
-            };
-            copy_snapshot_file(
-                &entry.path(),
-                dest_root,
-                &child,
-                version,
-                base,
-                files,
-                reused,
-                wal,
-            )?;
-        }
-        return Ok(());
-    }
-    // A WAL segment directly under `wal/` is named by its first lsn. Bind its
-    // manifest version to that lsn instead of the generation id so unchanged
-    // segments stay reusable across generation advances. Other wal files
-    // (`acked-lsn`, blob shards) stay bound to the generation.
-    let segment = wal
-        .filter(|wal| src.parent() == Some(wal.root))
-        .and_then(|_| {
-            src.file_name()?
-                .to_str()?
-                .strip_suffix(".bin")?
-                .parse::<u64>()
-                .ok()
-        });
-    let version = segment.unwrap_or(version);
-    // The tail segment is copied to its valid prefix: the rest is
-    // preallocated slack, which replay treats as the end of the log.
-    // `CollectionStore::open` extends a short tail back to capacity.
-    let limit = segment.and_then(|segment| {
-        wal.and_then(|wal| wal.tail)
-            .filter(|(tail, _)| *tail == segment)
-            .map(|(_, valid)| valid)
-    });
-    let target = dest_root.join(rel);
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let (len, crc32) = snapshot::file_checksum_prefix(src, limit)?;
-    let reusable = base.and_then(|(base_dir, info)| {
-        info.files.iter().find(|file| {
-            file.path == rel && file.version == version && file.len == len && file.crc32 == crc32
-        })?;
-        snapshot::checked_path(base_dir, rel).ok()
-    });
-    let mut linked = false;
-    if let Some(from) = reusable {
-        if from.is_file() && std::fs::hard_link(&from, &target).is_ok() {
-            linked = true;
-        }
-    }
-    if !linked {
-        match limit {
-            Some(limit) => copy_prefix(src, &target, limit)?,
-            None => copy_snapshot_bytes(src, &target)?,
-        }
-    } else {
-        *reused += 1;
-    }
-    files.push(snapshot::SnapshotFile {
-        path: rel.to_string(),
-        version,
-        len,
-        crc32,
-    });
-    Ok(())
-}
-
-/// Copy the first `limit` bytes of `src` into a new file at `target`.
-///
-/// Used for WAL segments, whose trailing preallocated slack is not part of the
-/// log. The destination is a fresh file, so it ends exactly at `limit`.
-fn copy_prefix(src: &Path, target: &Path, limit: u64) -> Result<()> {
-    use std::io::{Read, Write};
-
-    let mut input = std::fs::File::open(src)?;
-    let mut output = std::fs::File::create(target)?;
-    let mut buffer = [0u8; 64 * 1024];
-    let mut copied = 0u64;
-    while copied < limit {
-        let want = (limit - copied).min(buffer.len() as u64) as usize;
-        let read = input.read(&mut buffer[..want])?;
-        if read == 0 {
-            break;
-        }
-        output.write_all(&buffer[..read])?;
-        copied += read as u64;
-    }
-    Ok(())
-}
-
-/// Copy a whole file into a fresh destination, preferring a copy-on-write
-/// clone: a reflink shares the source's extents instead of reading them, and
-/// `std::fs::copy` covers filesystems that cannot clone.
-fn copy_snapshot_bytes(src: &Path, target: &Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    if clone_file(src, target).is_ok() {
-        return Ok(());
-    }
-    std::fs::copy(src, target)?;
-    Ok(())
-}
-
-/// Ask the filesystem to clone `src` into `target` (`FICLONE`).
-#[cfg(target_os = "linux")]
-fn clone_file(src: &Path, target: &Path) -> std::io::Result<()> {
-    use std::os::unix::io::AsRawFd;
-
-    // `FICLONE` from <linux/fs.h>: `_IOW(0x94, 9, int)`.
-    const FICLONE: libc::c_ulong = 0x4004_9409;
-    let source = std::fs::File::open(src)?;
-    let dest = std::fs::File::create(target)?;
-    let rc = unsafe { libc::ioctl(dest.as_raw_fd(), FICLONE, source.as_raw_fd()) };
-    if rc == 0 {
-        return Ok(());
-    }
-    let err = std::io::Error::last_os_error();
-    drop(dest);
-    let _ = std::fs::remove_file(target);
-    Err(err)
 }
 
 #[cfg(test)]

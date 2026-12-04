@@ -143,8 +143,7 @@ impl CollectionStore {
             candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             candidates
         } else {
-            let mut heap: BinaryHeap<std::cmp::Reverse<ScoredSlot>> =
-                BinaryHeap::with_capacity(k);
+            let mut heap: BinaryHeap<std::cmp::Reverse<ScoredSlot>> = BinaryHeap::with_capacity(k);
             for (score, slot) in candidates {
                 let s = ScoredSlot { score, slot };
                 if heap.len() < k {
