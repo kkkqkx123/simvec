@@ -1,0 +1,423 @@
+//! ANN index lifecycle for a collection: rehydration on open, build/publish,
+//! drop, drift measurement and introspection.
+//!
+//! Publication protocol (shared by both tiers):
+//! - Heavy build work runs off the store lock under the `build_mutex`,
+//!   so compaction cannot interleave and slot numbers stay stable.
+//! - While a build is in flight (`building` flag) and no index is published,
+//!   freshly written slots are recorded in `pending`.
+//! - Publication happens under the store write lock: slots appended during
+//!   the build are adopted and `pending` is drained *before* the index
+//!   becomes visible, so approximate search never misses a point.
+//! Only completed segments enter the graph; slots in the partial tail segment
+//! stay in `pending` and are exact-scanned until a rebuild promotes the
+//! completed segment. A full tail segment's worth of pending slots schedules
+//! that rebuild, bounding both graph churn and exact-scan work.
+//!
+//! - The published index is stored before clearing `building`: an upsert that
+//!   loaded `index == None` and then observed `building == false` would
+//!   record its slot nowhere; with this order it still lands in `pending`,
+//!   which every publication path drains.
+
+use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::Arc;
+
+use super::segment_hnsw;
+use super::segment_ivf;
+use super::segments;
+use super::CollectionStore;
+use crate::error::Result;
+use crate::types::{HnswConfig, IndexConfig, IndexInfo, IndexKind, IvfConfig};
+
+mod hnsw;
+mod ivf;
+
+impl CollectionStore {
+    /// Whether a pending backlog of `pending` slots warrants a full HNSW
+    /// rebuild of a published graph with `nodes` nodes. Draining and
+    /// rebuilding cost the same per node, so a rebuild only wins when a large
+    /// share of the graph is absent; smaller backlogs are handled by the
+    /// incremental drain.
+    pub(crate) fn pending_warrants_rebuild(pending: usize, nodes: usize) -> bool {
+        if pending == 0 {
+            return false;
+        }
+        if nodes == 0 {
+            return true;
+        }
+        pending * 2 >= nodes
+    }
+
+    /// Supply the IVF configuration after open. Collections persist their
+    /// effective config, but the engine-provided
+    /// runtime configuration takes precedence. Applies both to future builds
+    /// and to any published index, so a rehydrated index immediately honors
+    /// the runtime config.
+    pub fn set_ivf_config(&self, config: IvfConfig) -> Result<()> {
+        self.ensure_not_poisoned()?;
+        let files = self.data_arc();
+        config.validate()?;
+        let mut inner = self.inner.write();
+        match &mut inner.meta.index {
+            IndexConfig::Ivf(slot) => {
+                *slot = Some(config.clone());
+                inner.ivf_config = Some(config.clone());
+                inner.meta.save(&self.data_dir())?;
+            }
+            _ => {
+                return Err(crate::error::VectorSearchError::InvalidConfig(
+                    "ivf config requires the IVF tier".to_string(),
+                ));
+            }
+        }
+        drop(inner);
+        for segment in files.ivf_segments.load().iter() {
+            segment.index.set_config(config.clone());
+        }
+        Ok(())
+    }
+
+    /// Supply the HNSW configuration after open. Unlike the IVF counterpart
+    /// this persists to `meta.bin` immediately: the published graph bakes its
+    /// parameters in at build time, so changes only affect the next rebuild
+    /// and memory must stay consistent with disk.
+    pub fn set_hnsw_config(&self, config: HnswConfig) -> Result<()> {
+        self.ensure_not_poisoned()?;
+        config.validate()?;
+        let mut inner = self.inner.write();
+        match &mut inner.meta.index {
+            IndexConfig::Hnsw(slot) => {
+                *slot = config;
+                inner.meta.save(&self.data_dir())
+            }
+            _ => Err(crate::error::VectorSearchError::InvalidConfig(
+                "hnsw config requires the HNSW tier".to_string(),
+            )),
+        }
+    }
+
+    /// Rehydrate the persisted ANN tier matching the collection's index type
+    /// if present and consistent with the live metadata; otherwise fall back
+    /// to exact scan. Slots appended after the build (WAL replay) land in
+    /// `pending` so approximate searches still see them.
+    pub(super) fn load_index(&self) -> Result<()> {
+        match self.inner.read().meta.index {
+            IndexConfig::Ivf(_) => self.load_ivf(),
+            IndexConfig::Hnsw(_) => self.load_hnsw(),
+            IndexConfig::Flat => Ok(()),
+        }
+    }
+
+    /// Route a freshly written slot into the published index (nearest IVF
+    /// list / pending for HNSW) or, when no index is published but one
+    /// is being built, into the pending set so approximate search never
+    /// misses it. Runs under the store write lock; `segment_slots` is passed
+    /// in because `inner` is already mutably borrowed by the caller.
+    ///
+    /// For published HNSW the slot is pushed to `pending` rather than
+    /// inserted inline into the graph, so the upsert critical section stays
+    /// O(1) instead of O(ef_construct) graph search.  Pending slots are
+    /// scored by brute force in the segmented HNSW path for correct visibility, and
+    /// drained into the graph by the maintenance worker on each tick.
+    pub(super) fn register_slot(&self, slot: u32, vector: &[f32], segment_slots: u32) {
+        // Writes to the partial tail segment stay out of the frozen index.
+        // They are exact-scanned through `pending` until a rebuild promotes
+        // the completed segment, which bounds graph churn per segment.
+        let boundary = segments::immutable_end(slot as u64 + 1, segment_slots);
+        if (slot as u64) >= boundary as u64 {
+            let mut pending = self.pending.lock();
+            pending.push(slot);
+            if pending.len() >= segment_slots.max(1) as usize {
+                self.needs_rebuild.store(true, AtomicOrdering::Relaxed);
+            }
+            return;
+        }
+
+        let files = self.data_arc();
+        let segmented = files.hnsw_segments.load();
+        if !segmented.is_empty() {
+            // Frozen segments are immutable; only rows past the last built
+            // segment need the exact-scan fallback.
+            let covered = segmented
+                .iter()
+                .map(|segment| segment.end)
+                .max()
+                .unwrap_or(0);
+            if slot < covered {
+                // Overwrites keep their graph position but must still be
+                // counted so staleness-based rebuilding can see them. The
+                // serving graph stays resident; no mutation is needed.
+                if let Some(target) = segmented.iter().find(|s| slot >= s.start && slot < s.end) {
+                    target.graph.note_overwrite();
+                }
+                return;
+            }
+            {
+                self.pending.lock().push(slot);
+                // Before the first segment fills, the single growing graph
+                // still takes incremental inserts. Pending remains authoritative
+                // for search; a resident first segment materializes here so
+                // the insert runs on the heap graph. Bulk loads skip this
+                // incremental work and converge on the next explicit build.
+                if self.is_bulk_loading() {
+                    return;
+                }
+                if (slot as u64) < segment_slots as u64 {
+                    let vsnap = files.vectors.snapshot();
+                    let dtype = files.vectors.dtype_meta();
+                    let metrics = self.metrics_arc();
+                    let mut graphs = (**segmented).clone();
+                    if let Some(target) = graphs.iter_mut().find(|s| s.start == 0) {
+                        target.graph.insert_new(
+                            slot - target.start,
+                            vector,
+                            &vsnap,
+                            segment_slots,
+                            target.start,
+                            dtype,
+                            &metrics,
+                        );
+                        target.end = slot + 1;
+                        files.hnsw_segments.store(Arc::new(graphs));
+                    }
+                }
+            }
+            return;
+        }
+        let ivf_segments = files.ivf_segments.load();
+        if !ivf_segments.is_empty() {
+            let covered = ivf_segments
+                .iter()
+                .map(|segment| segment.end)
+                .max()
+                .unwrap_or(0);
+            if slot < covered {
+                if let Some(target) = ivf_segments
+                    .iter()
+                    .find(|s| slot >= s.start && slot < s.end)
+                {
+                    target.index.assign_slot(slot - target.start, vector);
+                    target.index.note_upsert();
+                }
+                return;
+            }
+            self.pending.lock().push(slot);
+            if self.is_bulk_loading() {
+                return;
+            }
+            if (slot as u64) < segment_slots as u64 {
+                let mut segments = (**ivf_segments).clone();
+                if let Some(target) = segments.iter_mut().find(|s| s.start == 0) {
+                    target.index.assign_slot(slot, vector);
+                    target.index.note_upsert();
+                    target.end = slot + 1;
+                    files.ivf_segments.store(Arc::new(segments));
+                }
+            }
+            return;
+        }
+        // No global published index exists: segment graphs are immutable, so
+        // a slot that missed every segment above lands in `pending` (exact
+        // scan) when a build is in flight, exactly like the appendable tail.
+        if self.building.load(AtomicOrdering::Relaxed) {
+            self.pending.lock().push(slot);
+        }
+    }
+
+    /// Build and publish the configured ANN tier from the current live set.
+    /// Dispatches on the collection's `index`; returns whether a usable
+    /// index is now published. When quantization is configured this also
+    /// ensures `quant.bin` is trained before the index is built, under the
+    /// same `build_mutex` so slot numbers stay stable.
+    pub fn build_index(&self) -> Result<bool> {
+        self.ensure_not_poisoned()?;
+        if let Some(budget) = self.storage.build_memory_budget_bytes {
+            let estimate = self.memory_estimate();
+            if estimate > budget {
+                let collection = self.inner.read().meta.collection.clone();
+                tracing::info!(collection = %collection, estimate, budget, "build budget exceeded; serving exact scan");
+                return Ok(false);
+            }
+        }
+        // Train quantization first if needed (especially Product which needs a
+        // codebook before HNSW/IVF can be usefully built). Scalar/Binary are
+        // idempotent after incremental writes; rebuilding still refreshes the
+        // global scale range.
+        {
+            let needs = {
+                let inner = self.inner.read();
+                inner.meta.quantization_config.as_ref().is_some()
+            };
+            let ready = self.has_quantization();
+            if needs && !ready {
+                // Product quantization not yet trained, or scalar missing.
+                if let Err(e) = self.build_quantization() {
+                    tracing::warn!(error = %e, "pre-index quant build failed; index builds on exact vectors");
+                }
+            } else if needs {
+                // For scalar, periodically refresh the scale even when ready
+                // if live set has grown significantly. For now trigger on
+                // every build to keep the range accurate without extra cost
+                // for small collections; larger collections grow via background
+                // sweeps. Keep product rebuild lazy (already ready) to avoid
+                // repeated k-means.
+                let qc = self.inner.read().meta.quantization_config.clone().unwrap();
+                if matches!(qc.quant_type, crate::types::QuantizationType::Scalar { .. }) {
+                    if let Err(e) = self.build_quantization() {
+                        tracing::warn!(error = %e, "scalar quant refresh failed; serving existing codes");
+                    }
+                }
+            }
+        }
+        let index = self.inner.read().meta.index.clone();
+        match index {
+            IndexConfig::Hnsw(config) => self.build_hnsw_index(config),
+            IndexConfig::Ivf(Some(config)) => self.build_ivf_index(config),
+            IndexConfig::Ivf(None) | IndexConfig::Flat => Ok(false),
+        }
+    }
+
+    /// Drop the published index and return to exact scan.
+    pub fn drop_index(&self) -> Result<()> {
+        let files = self.data_arc();
+        let _guard = self.compact_mutex.lock();
+        files.hnsw_segments.store(Arc::new(Vec::new()));
+        files.ivf_segments.store(Arc::new(Vec::new()));
+        for dir in segments::segment_dirs(files.dir()) {
+            for entry in std::fs::read_dir(dir)?.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if segment_hnsw::is_segment_file(&name)
+                    || segment_ivf::is_segment_file(&name)
+                    || super::quant::is_segment_file(&name)
+                {
+                    std::fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        self.pending.lock().clear();
+        self.building.store(false, AtomicOrdering::Relaxed);
+        self.needs_rebuild.store(false, AtomicOrdering::Relaxed);
+        Ok(())
+    }
+
+    /// Whether an index is published.
+    pub fn has_index(&self) -> bool {
+        let files = self.data_arc();
+        !files.hnsw_segments.load().is_empty() || !files.ivf_segments.load().is_empty()
+    }
+
+    /// Number of slots waiting in the pending queue (not yet incorporated
+    /// into the published index). Used by the sweep to schedule rebuilds
+    /// when the index is published but has pending gaps.
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.lock().len()
+    }
+
+    /// Swap-and-reset the post-compaction rebuild flag.
+    pub(crate) fn take_needs_rebuild(&self) -> bool {
+        self.needs_rebuild.swap(false, AtomicOrdering::Relaxed)
+    }
+
+    pub(crate) fn ivf_config_opt(&self) -> Option<IvfConfig> {
+        let inner = self.inner.read();
+        if !matches!(inner.meta.index, IndexConfig::Ivf(_)) {
+            return None;
+        }
+        inner.ivf_config.clone()
+    }
+
+    /// Effective HNSW configuration, or `None` when the collection is not an
+    /// HNSW collection.
+    pub(crate) fn hnsw_config_opt(&self) -> Option<HnswConfig> {
+        let inner = self.inner.read();
+        match &inner.meta.index {
+            IndexConfig::Hnsw(cfg) => Some(cfg.clone()),
+            _ => None,
+        }
+    }
+
+    /// Current index state for [`CollectionInfo`](crate::types::CollectionInfo).
+    pub fn index_info(&self) -> Option<IndexInfo> {
+        let files = self.data_arc();
+        let (building, build_inserted, build_points_total) = self.build_progress();
+        let hnsw_segments = files.hnsw_segments.load();
+        if !hnsw_segments.is_empty() {
+            let nodes: u64 = hnsw_segments
+                .iter()
+                .map(|segment| segment.graph.built_at_live_count())
+                .sum();
+            let overwrites: u64 = hnsw_segments
+                .iter()
+                .map(|segment| segment.graph.overwrites_since_build())
+                .sum();
+            let stale = hnsw_segments
+                .iter()
+                .map(|segment| segment.graph.stale_ratio())
+                .fold(0.0f64, f64::max);
+            let first = &hnsw_segments[0].graph;
+            return Some(IndexInfo {
+                index_kind: IndexKind::Hnsw,
+                lists: 0,
+                nprobe_default: 0,
+                m: first.m(),
+                ef_construct: first.ef_construct(),
+                ef_search_default: first.default_ef(),
+                built_at_live_count: nodes,
+                stale_overwrite_count: overwrites,
+                stale_ratio: Some(stale),
+                last_drift_ratio: None,
+                building,
+                build_inserted,
+                build_points_total,
+            });
+        }
+        let ivf_segments = files.ivf_segments.load();
+        if !ivf_segments.is_empty() {
+            let first = &ivf_segments[0].index;
+            let lists: usize = ivf_segments
+                .iter()
+                .map(|segment| segment.index.list_count())
+                .sum();
+            return Some(IndexInfo {
+                index_kind: IndexKind::Ivf,
+                lists: lists as u32,
+                nprobe_default: first.default_nprobe(),
+                m: 0,
+                ef_construct: 0,
+                ef_search_default: 0,
+                built_at_live_count: ivf_segments
+                    .iter()
+                    .map(|segment| segment.index.built_at_live_count())
+                    .sum(),
+                stale_overwrite_count: 0,
+                stale_ratio: None,
+                last_drift_ratio: self.inner.read().last_drift_ratio,
+                building,
+                build_inserted,
+                build_points_total,
+            });
+        }
+        // Nothing published: report a placeholder when an ANN tier is
+        // configured, `None` for permanent exact-scan collections.
+        let inner = self.inner.read();
+        if matches!(inner.meta.index, IndexConfig::Flat) {
+            None
+        } else {
+            Some(IndexInfo {
+                index_kind: IndexKind::ExactScan,
+                lists: 0,
+                nprobe_default: 0,
+                m: 0,
+                ef_construct: 0,
+                ef_search_default: 0,
+                built_at_live_count: 0,
+                stale_overwrite_count: 0,
+                stale_ratio: None,
+                last_drift_ratio: None,
+                building,
+                build_inserted,
+                build_points_total,
+            })
+        }
+    }
+}

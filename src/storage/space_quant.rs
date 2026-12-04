@@ -128,20 +128,34 @@ impl SpaceQuant {
     /// newly written slot so a checkpoint can tell whether a full re-encode is
     /// needed without walking the codes.
     pub(crate) fn note_written(&self) {
-        let _ = self
-            .covered_rows
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |rows| {
-                (rows != u64::MAX).then(|| rows.saturating_add(1))
-            });
+        let mut rows = self.covered_rows.load(Ordering::Acquire);
+        while rows != u64::MAX {
+            match self.covered_rows.compare_exchange_weak(
+                rows,
+                rows.saturating_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => rows = actual,
+            }
+        }
     }
 
     /// Record that a coded slot stopped being live.
     pub(crate) fn note_deleted(&self) {
-        let _ = self
-            .covered_rows
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |rows| {
-                (rows != u64::MAX && rows > 0).then(|| rows - 1)
-            });
+        let mut rows = self.covered_rows.load(Ordering::Acquire);
+        while rows != u64::MAX && rows > 0 {
+            match self.covered_rows.compare_exchange_weak(
+                rows,
+                rows - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => rows = actual,
+            }
+        }
     }
 
     /// Whether the codes can be used for traversal right now.

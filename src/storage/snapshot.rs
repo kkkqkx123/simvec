@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
+use super::{generation, CollectionStore};
 use crate::error::{Result, VectorSearchError};
 
 const SNAPSHOT_MAGIC: [u8; 4] = *b"SVPC";
@@ -230,6 +231,198 @@ fn wal_segment_version(rel: &str) -> Option<u64> {
 /// Stream a file's length and CRC without holding the whole file in memory.
 pub(crate) fn file_checksum(path: &Path) -> Result<(u64, u32)> {
     file_checksum_prefix(path, None)
+}
+
+/// Restore a verified collection snapshot into a new directory.
+///
+/// The destination must not exist: restoring into a live collection would
+/// mix two generations and two WALs under one lock file. Opening the restored
+/// collection before returning exercises the same replay path a real restart
+/// uses, so a snapshot with a mismatched manifest fails here rather than on
+/// first use.
+pub fn restore_snapshot(src: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result<()> {
+    let src = src.as_ref();
+    let dest = dest.as_ref();
+    let info = verify_snapshot(src)?;
+    if dest.exists() {
+        return Err(VectorSearchError::InvalidConfig(format!(
+            "restore destination {} already exists",
+            dest.display()
+        )));
+    }
+    std::fs::create_dir_all(dest)?;
+    for file in &info.files {
+        let target = checked_path(dest, &file.path)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        copy_snapshot_bytes(&checked_path(src, &file.path)?, &target)?;
+    }
+    generation::sync_tree(dest)?;
+    let restored = CollectionStore::open(dest)?;
+    drop(restored);
+    Ok(())
+}
+
+/// How the WAL subtree is copied into a snapshot.
+pub(crate) struct WalCopy<'a> {
+    /// Directory being walked. Only its direct children are treated as
+    /// segments; everything below stays generation-bound.
+    pub(crate) root: &'a Path,
+    /// Tail segment name and its valid byte length.
+    pub(crate) tail: Option<(u64, u64)>,
+}
+
+/// Preallocation scratch inside `wal/`: a full-capacity hole consumed by the
+/// next rollover and rebuilt on demand. `.spare.tmp` is its half-written
+/// precursor.
+fn is_wal_scratch(name: &str) -> bool {
+    name == ".spare" || name == ".spare.tmp"
+}
+
+pub(crate) fn copy_snapshot_file(
+    src: &Path,
+    dest_root: &Path,
+    rel: &str,
+    version: u64,
+    base: Option<&(&Path, SnapshotInfo)>,
+    files: &mut Vec<SnapshotFile>,
+    reused: &mut usize,
+    wal: Option<&WalCopy<'_>>,
+) -> Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dest_root.join(rel))?;
+        let skip_scratch = wal.is_some_and(|wal| src == wal.root);
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if skip_scratch && is_wal_scratch(&name) {
+                continue;
+            }
+            let child = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            copy_snapshot_file(
+                &entry.path(),
+                dest_root,
+                &child,
+                version,
+                base,
+                files,
+                reused,
+                wal,
+            )?;
+        }
+        return Ok(());
+    }
+    // A WAL segment directly under `wal/` is named by its first lsn. Bind its
+    // manifest version to that lsn instead of the generation id so unchanged
+    // segments stay reusable across generation advances. Other wal files
+    // (`acked-lsn`, blob shards) stay bound to the generation.
+    let segment = wal
+        .filter(|wal| src.parent() == Some(wal.root))
+        .and_then(|_| {
+            src.file_name()?
+                .to_str()?
+                .strip_suffix(".bin")?
+                .parse::<u64>()
+                .ok()
+        });
+    let version = segment.unwrap_or(version);
+    // The tail segment is copied to its valid prefix: the rest is
+    // preallocated slack, which replay treats as the end of the log.
+    // `CollectionStore::open` extends a short tail back to capacity.
+    let limit = segment.and_then(|segment| {
+        wal.and_then(|wal| wal.tail)
+            .filter(|(tail, _)| *tail == segment)
+            .map(|(_, valid)| valid)
+    });
+    let target = dest_root.join(rel);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let (len, crc32) = file_checksum_prefix(src, limit)?;
+    let reusable = base.and_then(|(base_dir, info)| {
+        info.files.iter().find(|file| {
+            file.path == rel && file.version == version && file.len == len && file.crc32 == crc32
+        })?;
+        checked_path(base_dir, rel).ok()
+    });
+    let mut linked = false;
+    if let Some(from) = reusable {
+        if from.is_file() && std::fs::hard_link(&from, &target).is_ok() {
+            linked = true;
+        }
+    }
+    if !linked {
+        match limit {
+            Some(limit) => copy_prefix(src, &target, limit)?,
+            None => copy_snapshot_bytes(src, &target)?,
+        }
+    } else {
+        *reused += 1;
+    }
+    files.push(SnapshotFile {
+        path: rel.to_string(),
+        version,
+        len,
+        crc32,
+    });
+    Ok(())
+}
+
+/// Copy the first `limit` bytes of `src` into a new file at `target`.
+///
+/// Used for WAL segments, whose trailing preallocated slack is not part of the
+/// log. The destination is a fresh file, so it ends exactly at `limit`.
+fn copy_prefix(src: &Path, target: &Path, limit: u64) -> Result<()> {
+    let mut input = File::open(src)?;
+    let mut output = File::create(target)?;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut copied = 0u64;
+    while copied < limit {
+        let want = (limit - copied).min(buffer.len() as u64) as usize;
+        let read = input.read(&mut buffer[..want])?;
+        if read == 0 {
+            break;
+        }
+        output.write_all(&buffer[..read])?;
+        copied += read as u64;
+    }
+    Ok(())
+}
+
+/// Copy a whole file into a fresh destination, preferring a copy-on-write
+/// clone: a reflink shares the source's extents instead of reading them, and
+/// `std::fs::copy` covers filesystems that cannot clone.
+fn copy_snapshot_bytes(src: &Path, target: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if clone_file(src, target).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(src, target)?;
+    Ok(())
+}
+
+/// Ask the filesystem to clone `src` into `target` (`FICLONE`).
+#[cfg(target_os = "linux")]
+fn clone_file(src: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    // `FICLONE` from <linux/fs.h>: `_IOW(0x94, 9, int)`.
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    let source = File::open(src)?;
+    let dest = File::create(target)?;
+    let rc = unsafe { libc::ioctl(dest.as_raw_fd(), FICLONE, source.as_raw_fd()) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    drop(dest);
+    let _ = std::fs::remove_file(target);
+    Err(err)
 }
 
 /// Checksum the first `limit` bytes of `path` (every byte when `None`).
