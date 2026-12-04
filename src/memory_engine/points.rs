@@ -14,7 +14,18 @@ impl MemoryEngine {
                 let grows = !c.points.contains_key(&point.id);
                 let fresh = u64::from(grows);
                 let used = c.points.len() as u64 * per_point;
-                let projected = used.saturating_add(fresh.saturating_mul(per_point));
+                let payload_bytes: u64 = if grows {
+                    point
+                        .payload
+                        .as_ref()
+                        .and_then(|p| serde_json::to_vec(p).ok())
+                        .map_or(0, |b| b.len() as u64)
+                } else {
+                    0
+                };
+                let projected = used
+                    .saturating_add(fresh.saturating_mul(per_point))
+                    .saturating_add(payload_bytes);
                 if c.config.soft_bytes.is_some_and(|soft| projected > soft) {
                     tracing::warn!(collection = %collection, projected, "memory byte soft quota crossed");
                 }

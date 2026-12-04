@@ -94,7 +94,20 @@ impl CollectionStore {
                 .filter(|op| matches!(op, WalRecord::Upsert { .. }))
                 .count() as u64;
             if fresh > 0 {
-                self.check_byte_quota_locked(&inner, fresh)?;
+                let payload_bytes: u64 = ops
+                    .iter()
+                    .map(|op| match op {
+                        WalRecord::Upsert { point } => {
+                            point.payload.as_ref().map_or(0, |s| s.len() as u64)
+                        }
+                        WalRecord::SetPayload { payload, .. } => {
+                            payload.as_ref().map_or(0, |s| s.len() as u64)
+                        }
+                        WalRecord::SetPayloadField { value, .. } => value.len() as u64,
+                        _ => 0,
+                    })
+                    .sum();
+                self.check_byte_quota_locked(&inner, fresh, payload_bytes)?;
             }
             self.reserve_slots_locked(&mut inner, ops);
             // The id reservations and the queue position are fixed in this

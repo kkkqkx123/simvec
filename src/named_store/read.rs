@@ -91,7 +91,10 @@ impl NamedStore {
 
     /// Enforce the byte quota pair. Hard overuse fails with
     /// `InsufficientSpace`; soft overuse records a hit and warns.
-    pub(crate) fn check_byte_quota(&self, fresh: u64) -> Result<bool> {
+    /// `payload_bytes` carries the batch's upsert payload JSON length on
+    /// top of the conservative per-point projection, so large payloads
+    /// cannot bypass the quota.
+    pub(crate) fn check_byte_quota(&self, fresh: u64, payload_bytes: u64) -> Result<bool> {
         let soft = self.soft_bytes;
         let hard = self.max_bytes;
         if soft.is_none() && hard.is_none() {
@@ -99,7 +102,8 @@ impl NamedStore {
         }
         let projected = self
             .quota_used_bytes()
-            .saturating_add(fresh.saturating_mul(self.quota_per_point_bytes()));
+            .saturating_add(fresh.saturating_mul(self.quota_per_point_bytes()))
+            .saturating_add(payload_bytes);
         let soft_hit = soft.is_some_and(|s| projected > s);
         if soft_hit {
             self.metrics.record_quota_soft_hit();

@@ -379,7 +379,12 @@ impl CollectionStore {
     /// Projected estimate after `fresh` new slots. Overwrites allocate a
     /// fresh slot, so the live admission count undercounts bytes; callers
     /// pass the upsert count, not the new-id count.
-    pub(super) fn quota_projection_locked(&self, inner: &StoreInner, fresh: u64) -> u64 {
+    pub(super) fn quota_projection_locked(
+        &self,
+        inner: &StoreInner,
+        fresh: u64,
+        payload_bytes: u64,
+    ) -> u64 {
         let dim = inner.meta.vector_size;
         let stride = self
             .data_arc()
@@ -388,23 +393,27 @@ impl CollectionStore {
             .bytes_per_vector(dim) as u64;
         self.estimate_locked(inner)
             .saturating_add(fresh.saturating_mul(stride))
+            .saturating_add(payload_bytes)
     }
 
     /// Enforce the byte quota pair. Hard overuse fails with
     /// `InsufficientSpace`; soft overuse records a hit and warns.
     /// Returns whether the soft quota is crossed. Replay bypasses this:
-    /// only the pre-log admission path calls it.
+    /// only the pre-log admission path calls it. `payload_bytes` carries
+    /// the batch's upsert payload JSON length on top of the conservative
+    /// vector-stride projection, so large payloads cannot bypass the quota.
     pub(super) fn check_byte_quota_locked(
         &self,
         inner: &StoreInner,
         fresh: u64,
+        payload_bytes: u64,
     ) -> Result<bool> {
         let soft = inner.meta.soft_bytes;
         let hard = inner.meta.max_bytes;
         if soft.is_none() && hard.is_none() {
             return Ok(false);
         }
-        let projected = self.quota_projection_locked(inner, fresh);
+        let projected = self.quota_projection_locked(inner, fresh, payload_bytes);
         let soft_hit = soft.is_some_and(|s| projected > s);
         if soft_hit {
             self.metrics.record_quota_soft_hit();
@@ -536,7 +545,7 @@ impl CollectionStore {
         }
         if inner.meta.max_bytes.is_some() || inner.meta.soft_bytes.is_some() {
             let growth = needed_slots.saturating_sub(inner.meta.slot_capacity);
-            let projected = self.quota_projection_locked(inner, growth);
+            let projected = self.quota_projection_locked(inner, growth, 0);
             if let Some(soft) = inner.meta.soft_bytes {
                 if projected > soft {
                     self.metrics.record_quota_soft_hit();

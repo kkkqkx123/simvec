@@ -309,7 +309,20 @@ impl KindStore {
             .filter(|r| matches!(r, WalRecord::UpsertVectors { .. }))
             .count() as u64;
         if fresh > 0 {
-            self.check_byte_quota(fresh)?;
+            let payload_bytes: u64 = records
+                .iter()
+                .map(|r| match r {
+                    WalRecord::UpsertVectors { payload, .. } => {
+                        payload.as_ref().map_or(0, |s| s.len() as u64)
+                    }
+                    WalRecord::SetPayload { payload, .. } => {
+                        payload.as_ref().map_or(0, |s| s.len() as u64)
+                    }
+                    WalRecord::SetPayloadField { value, .. } => value.len() as u64,
+                    _ => 0,
+                })
+                .sum();
+            self.check_byte_quota(fresh, payload_bytes)?;
         }
         Ok(())
     }
