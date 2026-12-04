@@ -48,9 +48,21 @@ impl CollectionStore {
             for op in ops {
                 match op {
                     WalRecord::Upsert { point } => {
-                        let point = point.to_point()?;
-                        validate_point(&inner.meta, &point)?;
-                        self.validate_payload_size(point.payload.as_ref())?;
+                        if point.vector.len() != inner.meta.vector_size {
+                            return Err(VectorSearchError::InvalidVectorDimension {
+                                expected: inner.meta.vector_size,
+                                actual: point.vector.len(),
+                            });
+                        }
+                        for (i, v) in point.vector.iter().enumerate() {
+                            if !v.is_finite() {
+                                return Err(VectorSearchError::NonFiniteElement(i));
+                            }
+                        }
+                        if let Some(json) = point.payload.as_ref() {
+                            let payload: Payload = serde_json::from_str(json)?;
+                            self.validate_payload_size(Some(&payload))?;
+                        }
                     }
                     WalRecord::SetPayload {
                         payload: Some(json),

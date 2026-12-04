@@ -89,6 +89,7 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 | Range 检索（经 JSON 查询） | `simvec_search`，`search_mode.Range` | `search`，传入 `search_mode` | 同左 | 同左 | 同左 | 同左；五端均可传，无需新符号 |
 | 向量快捷查询 | `simvec_search_vector` | `search_vector`，含过滤器、分数阈值、载荷与向量开关 | `searchVector`，参数语义相同 | `SearchVector`，参数语义相同 | `searchVector`，参数语义相同 | `simvec_search_vector`，参数语义相同 |
 | 扩展向量查询 | `simvec_search_vector_ex` | `search_vector_ex`，显式 `has_score_threshold`、负阈值、`offset`、`max_results` | `searchVectorEx`，语义相同 | `SearchVectorEx`，语义相同 | `searchVectorEx`，语义相同 | `simvec_search_vector_ex`，语义相同 |
+| 二进制打包查询（可选） | `simvec_search_packed` ＋ `simvec_free_buffer`，同扩展查询语义，结果为二进制列式缓冲（id、分数、稠密向量），拒收载荷回包 | `search_vector_packed`，返回 `ids/scores/vectors/dim` 字典 | 暂不跟进 | 暂不跟进 | 暂不跟进 | 暂不跟进 |
 | 单点读取 | `simvec_get` | `get` | `get` | `Get` | `get` | `simvec_get` |
 | 计数 | `simvec_count` | `count` | `count` | `Count` | `count` | `simvec_count`，以双精度返回 |
 | 过滤计数 | `simvec_count_by_filter` | `count_by_filter`，返回匹配数 | `countByFilter`，返回匹配数 | `CountByFilter`，返回匹配数 | `countByFilter`，返回匹配数 | `simvec_count_by_filter`，以双精度返回匹配数 |

@@ -503,6 +503,11 @@ impl CollectionStore {
     /// same `build_mutex` so slot numbers stay stable.
     pub fn build_index(&self) -> Result<bool> {
         self.ensure_not_poisoned()?;
+        if let Some(budget) = self.storage.build_memory_budget_bytes {
+            if self.memory_estimate() > budget {
+                return Ok(false);
+            }
+        }
         // Train quantization first if needed (especially Product which needs a
         // codebook before HNSW/IVF can be usefully built). Scalar/Binary are
         // idempotent after incremental writes; rebuilding still refreshes the

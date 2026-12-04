@@ -10,6 +10,8 @@ use super::{collections, engine, maintenance, read, write};
 const OK: c_int = simvec_error_code_t::SIMVEC_OK as c_int;
 const MISUSE: c_int = simvec_error_code_t::SIMVEC_MISUSE as c_int;
 const NOTFOUND: c_int = simvec_error_code_t::SIMVEC_NOTFOUND as c_int;
+const ERROR: c_int = simvec_error_code_t::SIMVEC_ERROR as c_int;
+const INVALID_CONFIG: c_int = simvec_error_code_t::SIMVEC_INVALID_CONFIG as c_int;
 
 fn _assert_send_sync() {
     fn bound<T: Send + Sync>() {}
@@ -57,6 +59,23 @@ fn null_arguments_report_misuse() {
             MISUSE
         );
         assert!(out.is_null());
+        engine::simvec_free_buffer(ptr::null_mut(), 0);
+        let mut packed: *mut u8 = ptr::null_mut();
+        let mut packed_len: usize = 0;
+        assert_eq!(
+            read::simvec_search_packed(
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                &mut packed,
+                &mut packed_len,
+            ),
+            MISUSE
+        );
+        assert!(packed.is_null());
         assert_eq!(
             collections::simvec_list_collections(ptr::null_mut(), ptr::null_mut()),
             MISUSE
@@ -793,6 +812,195 @@ fn c_api_search_options_test() {
         );
         let legacy: serde_json::Value = serde_json::from_str(&take_string(out)).unwrap();
         assert_eq!(legacy.as_array().map(Vec::len), Some(3));
+
+        close_engine(handle);
+    }
+}
+
+#[test]
+fn packed_search_round_trip() {
+    use super::types::simvec_search_options_t;
+
+    #[derive(serde::Deserialize)]
+    struct PackedJsonHit {
+        id: serde_json::Value,
+        score: f32,
+    }
+
+    unsafe fn take_packed(out: *mut u8, len: usize) -> Vec<u8> {
+        assert!(!out.is_null());
+        let owned = std::slice::from_raw_parts(out, len).to_vec();
+        engine::simvec_free_buffer(out, len);
+        owned
+    }
+
+    fn le_u32(raw: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]])
+    }
+    fn le_u64(raw: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes([
+            raw[at], raw[at + 1], raw[at + 2], raw[at + 3], raw[at + 4], raw[at + 5],
+            raw[at + 6], raw[at + 7],
+        ])
+    }
+    fn le_u16(raw: &[u8], at: usize) -> u16 {
+        u16::from_le_bytes([raw[at], raw[at + 1]])
+    }
+
+    unsafe {
+        let handle = open_engine();
+        let name = cstr("docs");
+        let config = cstr(r#"{"vector_size":4,"distance":"Cosine","index":"Flat"}"#);
+        assert_eq!(
+            collections::simvec_create_collection(handle, name.as_ptr(), config.as_ptr()),
+            OK
+        );
+        for (id, vector) in [
+            ("7", [1.0f32, 0.0, 0.0, 0.0]),
+            ("8", [0.0f32, 1.0, 0.0, 0.0]),
+        ] {
+            let id_c = cstr(id);
+            assert_eq!(
+                write::simvec_upsert(
+                    handle,
+                    name.as_ptr(),
+                    id_c.as_ptr(),
+                    vector.as_ptr(),
+                    vector.len(),
+                    ptr::null(),
+                ),
+                OK
+            );
+        }
+
+        let query = [1.0f32, 0.0, 0.0, 0.0];
+        let opts = simvec_search_options_t {
+            limit: 10,
+            with_payload: 0,
+            with_vector: 1,
+            ..Default::default()
+        };
+        let mut out: *mut u8 = ptr::null_mut();
+        let mut out_len: usize = 0;
+        assert_eq!(
+            read::simvec_search_packed(
+                handle,
+                name.as_ptr(),
+                query.as_ptr(),
+                query.len(),
+                &opts,
+                ptr::null(),
+                &mut out,
+                &mut out_len,
+            ),
+            OK
+        );
+        let raw = take_packed(out, out_len);
+        assert_eq!(le_u32(&raw, 0), u32::from_le_bytes(*b"SVPK"));
+        assert_eq!(le_u16(&raw, 4), 1);
+        assert_eq!(le_u16(&raw, 6) & 0x0001, 0x0001);
+        assert_eq!(le_u64(&raw, 8) as usize, raw.len());
+        assert_eq!(le_u64(&raw, 16), 2);
+        assert_eq!(le_u64(&raw, 24), 4);
+        assert_eq!(
+            le_u32(&raw, 32),
+            crate::checksum::hash(&raw[40..]),
+            "crc must cover the body"
+        );
+        let scores: Vec<f32> = (0..2)
+            .map(|i| f32::from_le_bytes([raw[40 + i * 4], raw[41 + i * 4], raw[42 + i * 4], raw[43 + i * 4]]))
+            .collect();
+        let vectors: Vec<f32> = (0..8)
+            .map(|i| {
+                let at = 48 + i * 4;
+                f32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]])
+            })
+            .collect();
+        assert_eq!(vectors, vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let mut at = 48 + 32;
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let len = le_u64(&raw, at) as usize;
+            at += 8;
+            ids.push(std::str::from_utf8(&raw[at..at + len]).unwrap().to_string());
+            at += len;
+        }
+        assert_eq!(at, raw.len(), "buffer must be exactly consumed");
+        assert_eq!(ids, vec!["7".to_string(), "8".to_string()]);
+
+        // The JSON channel must agree bit-for-bit on ids and scores.
+        let mut json_out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            read::simvec_search_vector(
+                handle,
+                name.as_ptr(),
+                query.as_ptr(),
+                query.len(),
+                10,
+                ptr::null(),
+                -1.0,
+                0,
+                1,
+                &mut json_out,
+            ),
+            OK
+        );
+        let jhits: Vec<PackedJsonHit> =
+            serde_json::from_str(&take_string(json_out)).expect("search results");
+        assert_eq!(jhits.len(), 2);
+        for (i, jhit) in jhits.iter().enumerate() {
+            let json_id = match &jhit.id {
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::String(s) => s.clone(),
+                other => panic!("unexpected id shape {other}"),
+            };
+            assert_eq!(json_id, ids[i]);
+            assert_eq!(
+                jhit.score.to_bits(),
+                scores[i].to_bits(),
+                "packed and JSON scores must match bit-for-bit"
+            );
+        }
+
+        // Payload echo is rejected on the packed entry, with no output.
+        let payload_opts = simvec_search_options_t {
+            limit: 10,
+            with_payload: 1,
+            with_vector: 1,
+            ..Default::default()
+        };
+        let mut bad_out: *mut u8 = ptr::null_mut();
+        let mut bad_len: usize = 0;
+        assert_eq!(
+            read::simvec_search_packed(
+                handle,
+                name.as_ptr(),
+                query.as_ptr(),
+                query.len(),
+                &payload_opts,
+                ptr::null(),
+                &mut bad_out,
+                &mut bad_len,
+            ),
+            INVALID_CONFIG
+        );
+        assert!(bad_out.is_null());
+
+        // Null out pointers report misuse.
+        let mut len_only: usize = 0;
+        assert_eq!(
+            read::simvec_search_packed(
+                handle,
+                name.as_ptr(),
+                query.as_ptr(),
+                query.len(),
+                &opts,
+                ptr::null(),
+                ptr::null_mut(),
+                &mut len_only,
+            ),
+            ERROR
+        );
 
         close_engine(handle);
     }

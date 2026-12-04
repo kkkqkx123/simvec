@@ -70,6 +70,13 @@ pub struct StorageConfig {
     /// a positive value spawns a dedicated bulk pool.
     #[serde(default = "default_build_workers")]
     pub maintenance_build_workers: usize,
+    /// Optional build memory budget in bytes. None (the default) means
+    /// unbounded, which reproduces the historical behavior exactly.
+    /// When set, an index or quantization build whose current estimate
+    /// already exceeds the budget is skipped and the collection keeps
+    /// serving exact scan; no new spill path is introduced.
+    #[serde(default)]
+    pub build_memory_budget_bytes: Option<u64>,
 }
 
 impl Default for StorageConfig {
@@ -85,6 +92,7 @@ impl Default for StorageConfig {
             maintenance_tick_secs: default_maintenance_tick_secs(),
             maintenance_checkpoint_workers: default_checkpoint_workers(),
             maintenance_build_workers: default_build_workers(),
+            build_memory_budget_bytes: None,
         }
     }
 }
@@ -141,6 +149,13 @@ impl StorageConfig {
             return Err(VectorSearchError::InvalidConfig(
                 "maintenance_build_workers must be within [0, 8]".to_string(),
             ));
+        }
+        if let Some(budget) = self.build_memory_budget_bytes {
+            if budget == 0 {
+                return Err(VectorSearchError::InvalidConfig(
+                    "build_memory_budget_bytes must be >= 1 when set".to_string(),
+                ));
+            }
         }
         Ok(())
     }

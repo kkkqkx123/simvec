@@ -69,6 +69,22 @@ pub unsafe extern "C" fn simvec_free_string(s: *mut c_char) {
     }
 }
 
+/// Release a packed buffer returned by `simvec_search_packed`.
+///
+/// The length must be the value written to `out_len` by that call; pairing
+/// a packed buffer with `simvec_free_string` (or any other free function)
+/// is undefined behaviour.
+///
+/// # Safety
+/// - `s` must be null or a pointer previously returned by this API.
+/// - `len` must be the matching buffer length.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_free_buffer(s: *mut u8, len: usize) {
+    if !s.is_null() && len > 0 {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(s, len)));
+    }
+}
+
 /// Most recent status code recorded on the handle.
 ///
 /// Returns misuse for a null handle without touching any error state.

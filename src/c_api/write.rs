@@ -194,7 +194,16 @@ pub unsafe extern "C" fn simvec_upsert_batch_raw(
                 "dim must be non-zero".to_string(),
             );
         }
-        if vectors_len != count.saturating_mul(dim) {
+        let expected = match count.checked_mul(dim) {
+            Some(expected) => expected,
+            None => {
+                return handle.fail_code(
+                    simvec_error_code_t::SIMVEC_MISUSE,
+                    "ids times dim overflows".to_string(),
+                );
+            }
+        };
+        if vectors_len != expected {
             return handle.fail_code(
                 simvec_error_code_t::SIMVEC_MISUSE,
                 format!(
@@ -216,8 +225,25 @@ pub unsafe extern "C" fn simvec_upsert_batch_raw(
         };
         let mut points = Vec::with_capacity(count);
         for (row, id) in ids.into_iter().enumerate() {
-            let start = row.saturating_mul(dim);
-            let row_vec = flat[start..start.saturating_add(dim)].to_vec();
+            let start = match row.checked_mul(dim) {
+                Some(start) => start,
+                None => {
+                    return handle.fail_code(
+                        simvec_error_code_t::SIMVEC_MISUSE,
+                        "row offset overflows".to_string(),
+                    );
+                }
+            };
+            let end = match start.checked_add(dim) {
+                Some(end) if end <= flat.len() => end,
+                _ => {
+                    return handle.fail_code(
+                        simvec_error_code_t::SIMVEC_MISUSE,
+                        "row slice out of bounds".to_string(),
+                    );
+                }
+            };
+            let row_vec = flat[start..end].to_vec();
             points.push(VectorPoint::new(id, row_vec));
         }
         match handle.engine.upsert_batch(collection, &points) {

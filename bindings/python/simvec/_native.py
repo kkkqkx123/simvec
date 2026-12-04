@@ -253,6 +253,25 @@ try:
     _lib.simvec_update_named_vectors.restype = ctypes.c_int
 except AttributeError:
     pass
+try:
+    _lib.simvec_search_packed.argtypes = [
+        _engine_p,
+        _c_str,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.POINTER(SearchOptions),
+        _c_str,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    _lib.simvec_search_packed.restype = ctypes.c_int
+except AttributeError:
+    pass
+try:
+    _lib.simvec_free_buffer.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    _lib.simvec_free_buffer.restype = None
+except AttributeError:
+    pass
 
 
 def lib():

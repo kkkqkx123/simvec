@@ -2,7 +2,7 @@
 
 use std::ffi::{c_char, c_int};
 
-use crate::types::PointId;
+use crate::types::{PointId, SearchResult};
 use crate::{
     FusionConfig, NamedVectorQuery, PayloadSelector, QuantizationSearchParams, SearchMode,
     SearchQuery, VectorData, VectorFilter,
@@ -197,6 +197,101 @@ pub unsafe extern "C" fn simvec_search_vector(
     )
 }
 
+/// Merge caller-supplied search options with defaults, honoring the
+/// caller-declared `struct_size` for forward compatibility.
+unsafe fn merge_search_options(options: *const simvec_search_options_t) -> simvec_search_options_t {
+    let mut opts = simvec_search_options_t::default();
+    if options.is_null() {
+        return opts;
+    }
+    let declared = (*options).struct_size as usize;
+    let full = std::mem::size_of::<simvec_search_options_t>();
+    let visible = declared.min(full);
+    macro_rules! take {
+        ($field:ident) => {
+            if visible
+                >= std::mem::offset_of!(simvec_search_options_t, $field)
+                    + std::mem::size_of_val(&opts.$field)
+            {
+                opts.$field = (*options).$field;
+            }
+        };
+    }
+    take!(struct_size);
+    take!(abi_version);
+    take!(limit);
+    take!(offset);
+    take!(has_score_threshold);
+    take!(score_threshold);
+    take!(max_results);
+    take!(with_payload);
+    take!(with_vector);
+    opts
+}
+
+/// Parse the raw vector-search inputs, keeping the historical per-field
+/// misuse messages so every vector-search entry reports identically.
+unsafe fn parse_vector_inputs<'a>(
+    collection: *const c_char,
+    vector: *const f32,
+    vector_len: usize,
+    filter_json: *const c_char,
+) -> Result<(&'a str, Vec<f32>, Option<VectorFilter>), (simvec_error_code_t, &'static str)> {
+    let collection = match input_str(collection) {
+        Ok(collection) => collection,
+        Err(code) => return Err((code, "invalid collection name")),
+    };
+    let vector = match input_floats(vector, vector_len) {
+        Ok(vector) => vector,
+        Err(code) => return Err((code, "invalid vector pointer")),
+    };
+    let raw_filter = match opt_input_str(filter_json) {
+        Ok(raw) => raw,
+        Err(code) => return Err((code, "invalid filter string")),
+    };
+    let filter: Option<VectorFilter> = match raw_filter {
+        None => None,
+        Some(text) => match parse_input_json(text) {
+            Ok(filter) => Some(filter),
+            Err(code) => return Err((code, "invalid filter JSON")),
+        },
+    };
+    Ok((collection, vector, filter))
+}
+
+/// Assemble a `SearchQuery` from parsed inputs plus merged options.
+/// Shared by the JSON and packed vector-search entries.
+fn vector_query_from_parts(
+    vector: Vec<f32>,
+    filter: Option<VectorFilter>,
+    opts: &simvec_search_options_t,
+) -> SearchQuery {
+    let mut query = SearchQuery::new(vector, opts.limit as usize);
+    query.filter = filter;
+    query.offset = Some(opts.offset as usize);
+    if opts.has_score_threshold != 0 {
+        query.score_threshold = Some(opts.score_threshold);
+    }
+    query.with_payload = Some(opts.with_payload != 0);
+    query.with_vector = Some(opts.with_vector != 0);
+    if opts.max_results > 0 {
+        let radius = if opts.has_score_threshold != 0 {
+            opts.score_threshold
+        } else {
+            f32::NEG_INFINITY
+        };
+        // A Range with no threshold still needs a finite radius (the
+        // store rejects non-finite bounds). Use the smallest finite score
+        // so the cap behaves like plain TopK when no bound was supplied.
+        let radius = if radius.is_finite() { radius } else { f32::MIN };
+        query.search_mode = Some(SearchMode::Range {
+            radius,
+            max_results: Some(opts.max_results as usize),
+        });
+    }
+    query
+}
+
 /// Extended vector search with explicit threshold / offset / Range controls.
 ///
 /// `options` carries all knobs; `has_score_threshold` is the authoritative
@@ -225,77 +320,17 @@ pub unsafe extern "C" fn simvec_search_vector_ex(
     out: *mut *mut c_char,
 ) -> c_int {
     guard(engine, |handle| {
-        // Merge caller options with defaults, field by field, respecting the
-        // caller-declared `struct_size` (forward compatibility).
-        let mut opts = simvec_search_options_t::default();
-        if !options.is_null() {
-            let declared = (*options).struct_size as usize;
-            let full = std::mem::size_of::<simvec_search_options_t>();
-            let visible = declared.min(full);
-            macro_rules! take {
-                ($field:ident) => {
-                    if visible
-                        >= std::mem::offset_of!(simvec_search_options_t, $field)
-                            + std::mem::size_of_val(&opts.$field)
-                    {
-                        opts.$field = (*options).$field;
-                    }
-                };
-            }
-            take!(struct_size);
-            take!(abi_version);
-            take!(limit);
-            take!(offset);
-            take!(has_score_threshold);
-            take!(score_threshold);
-            take!(max_results);
-            take!(with_payload);
-            take!(with_vector);
-        }
-
-        let collection = match input_str(collection) {
-            Ok(collection) => collection,
-            Err(code) => return handle.fail_code(code, "invalid collection name".to_string()),
+        let opts = merge_search_options(options);
+        let (collection, vector, filter) = match parse_vector_inputs(
+            collection,
+            vector,
+            vector_len,
+            filter_json,
+        ) {
+            Ok(parts) => parts,
+            Err((code, msg)) => return handle.fail_code(code, msg.to_string()),
         };
-        let vector = match input_floats(vector, vector_len) {
-            Ok(vector) => vector,
-            Err(code) => return handle.fail_code(code, "invalid vector pointer".to_string()),
-        };
-        let raw_filter = match opt_input_str(filter_json) {
-            Ok(raw) => raw,
-            Err(code) => return handle.fail_code(code, "invalid filter string".to_string()),
-        };
-        let filter: Option<VectorFilter> = match raw_filter {
-            None => None,
-            Some(text) => match parse_input_json(text) {
-                Ok(filter) => Some(filter),
-                Err(code) => return handle.fail_code(code, "invalid filter JSON".to_string()),
-            },
-        };
-
-        let mut query = SearchQuery::new(vector, opts.limit as usize);
-        query.filter = filter;
-        query.offset = Some(opts.offset as usize);
-        if opts.has_score_threshold != 0 {
-            query.score_threshold = Some(opts.score_threshold);
-        }
-        query.with_payload = Some(opts.with_payload != 0);
-        query.with_vector = Some(opts.with_vector != 0);
-        if opts.max_results > 0 {
-            let radius = if opts.has_score_threshold != 0 {
-                opts.score_threshold
-            } else {
-                f32::NEG_INFINITY
-            };
-            // A Range with no threshold still needs a finite radius (the
-            // store rejects non-finite bounds). Use the smallest finite score
-            // so the cap behaves like plain TopK when no bound was supplied.
-            let radius = if radius.is_finite() { radius } else { f32::MIN };
-            query.search_mode = Some(SearchMode::Range {
-                radius,
-                max_results: Some(opts.max_results as usize),
-            });
-        }
+        let query = vector_query_from_parts(vector, filter, &opts);
         match handle.engine.search(collection, &query) {
             Ok(results) => match serde_json::to_string(&results) {
                 Ok(body) => {
@@ -313,6 +348,167 @@ pub unsafe extern "C" fn simvec_search_vector_ex(
                     simvec_error_code_t::SIMVEC_INTERNAL,
                     format!("failed to serialize search results: {err}"),
                 ),
+            },
+            Err(err) => handle.fail(&err),
+        }
+    })
+}
+
+/// Packed binary result envelope, little-endian throughout.
+///
+/// Fixed 40-byte header: magic `SVPK`, version, flags, total buffer length,
+/// hit count, vector width, crc32 over the body, reserved word. The body holds
+/// scores (`count` f32), then vectors (`count * dim` f32, only when the vector
+/// flag is set), then ids (each a u64 length plus utf-8 bytes). Numeric ids
+/// render as decimal text, byte-identical to the JSON channel.
+const PACKED_MAGIC: u32 = u32::from_le_bytes(*b"SVPK");
+const PACKED_VERSION: u16 = 1;
+const PACKED_FLAG_VECTOR: u16 = 0x0001;
+const PACKED_HEADER_LEN: usize = 40;
+
+fn packed_hit_vector(hit: &SearchResult) -> Option<&[f32]> {
+    if let Some(vector) = hit.vector.as_ref() {
+        return Some(vector);
+    }
+    if let Some(VectorData::Dense(vector)) = hit.data.as_ref() {
+        return Some(vector);
+    }
+    None
+}
+
+/// Serialize search results into the packed envelope. Only dense
+/// single-space vectors are representable; anything else is an explicit
+/// error so callers fall back to the JSON channel instead of losing data.
+fn packed_buffer(results: &[SearchResult], want_vectors: bool) -> Result<Vec<u8>, String> {
+    let count = results.len() as u64;
+    let dim = results
+        .first()
+        .and_then(packed_hit_vector)
+        .map(|v| v.len() as u64)
+        .unwrap_or(0);
+    let mut id_bytes: Vec<u8> = Vec::new();
+    for hit in results {
+        let text = match &hit.id {
+            PointId::Num(n) => n.to_string(),
+            PointId::Uuid(s) => s.clone(),
+        };
+        id_bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        id_bytes.extend_from_slice(text.as_bytes());
+    }
+    let mut dense: Vec<&[f32]> = Vec::with_capacity(results.len());
+    if want_vectors {
+        for hit in results {
+            match packed_hit_vector(hit) {
+                Some(v) if v.len() as u64 == dim => dense.push(v),
+                _ => return Err("packed results carry dense single-space vectors only; use simvec_search for other spaces".to_string()),
+            }
+        }
+    }
+    let vector_bytes = if want_vectors {
+        (count as usize) * (dim as usize) * 4
+    } else {
+        0
+    };
+    let total_len = PACKED_HEADER_LEN + (count as usize) * 4 + vector_bytes + id_bytes.len();
+    let mut buf = Vec::with_capacity(total_len);
+    buf.extend_from_slice(&PACKED_MAGIC.to_le_bytes());
+    buf.extend_from_slice(&PACKED_VERSION.to_le_bytes());
+    let flags: u16 = if want_vectors { PACKED_FLAG_VECTOR } else { 0 };
+    buf.extend_from_slice(&flags.to_le_bytes());
+    buf.extend_from_slice(&(total_len as u64).to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    buf.extend_from_slice(&dim.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    for hit in results {
+        buf.extend_from_slice(&hit.score.to_le_bytes());
+    }
+    if want_vectors {
+        for vector in &dense {
+            for value in vector.iter() {
+                buf.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+    buf.extend_from_slice(&id_bytes);
+    let crc = crate::checksum::hash(&buf[PACKED_HEADER_LEN..]);
+    buf[32..36].copy_from_slice(&crc.to_le_bytes());
+    debug_assert_eq!(buf.len(), total_len);
+    Ok(buf)
+}
+
+/// Hand a packed buffer to the caller. The buffer owns freshly allocated
+/// memory released exactly once with `simvec_free_buffer`.
+unsafe fn emit_packed(out: *mut *mut u8, out_len: *mut usize, buf: Vec<u8>) -> c_int {
+    if out.is_null() || out_len.is_null() {
+        return simvec_error_code_t::SIMVEC_MISUSE as c_int;
+    }
+    let boxed = buf.into_boxed_slice();
+    *out_len = boxed.len();
+    *out = Box::into_raw(boxed) as *mut u8;
+    simvec_error_code_t::SIMVEC_OK as c_int
+}
+
+/// Packed binary search: same query semantics as
+/// [`simvec_search_vector_ex`] but results come back in the packed envelope
+/// documented above instead of JSON. Payload echo is rejected: packed v1
+/// carries ids, scores and dense vectors only, so callers needing payloads
+/// use `simvec_search`.
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `collection` must be a valid null-terminated UTF-8 string.
+/// - `vector` must point to `vector_len` readable floats.
+/// - `options` must be null or point to a readable `simvec_search_options_t`
+///   whose `struct_size` does not exceed the actual allocation.
+/// - `filter_json` must be null or a valid JSON `VectorFilter` string.
+/// - `out`/`out_len` must be valid out pointers; `*out` is freed with
+///   `simvec_free_buffer`.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_search_packed(
+    engine: *mut simvec_engine_t,
+    collection: *const c_char,
+    vector: *const f32,
+    vector_len: usize,
+    options: *const simvec_search_options_t,
+    filter_json: *const c_char,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> c_int {
+    guard(engine, |handle| {
+        let opts = merge_search_options(options);
+        if opts.with_payload != 0 {
+            return handle.fail_code(
+                simvec_error_code_t::SIMVEC_INVALID_CONFIG,
+                "packed search does not echo payloads; use simvec_search".to_string(),
+            );
+        }
+        let (collection, vector, filter) = match parse_vector_inputs(
+            collection,
+            vector,
+            vector_len,
+            filter_json,
+        ) {
+            Ok(parts) => parts,
+            Err((code, msg)) => return handle.fail_code(code, msg.to_string()),
+        };
+        let query = vector_query_from_parts(vector, filter, &opts);
+        match handle.engine.search(collection, &query) {
+            Ok(results) => match packed_buffer(&results, opts.with_vector != 0) {
+                Ok(buf) => {
+                    let emit = emit_packed(out, out_len, buf);
+                    if emit == simvec_error_code_t::SIMVEC_OK as c_int {
+                        handle.ok()
+                    } else {
+                        handle.fail_code(
+                            simvec_error_code_t::SIMVEC_ERROR,
+                            "failed to hand out packed results".to_string(),
+                        )
+                    }
+                }
+                Err(msg) => {
+                    handle.fail_code(simvec_error_code_t::SIMVEC_INVALID_CONFIG, msg)
+                }
             },
             Err(err) => handle.fail(&err),
         }

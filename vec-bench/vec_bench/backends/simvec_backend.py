@@ -46,6 +46,13 @@ class SimvecBackend(Backend):
     def set_search_params(self, params: dict) -> None:
         self._search_params = dict(params or {})
 
+    def resolve_k(self, k: int) -> int:
+        """Effective k after the sweep `k` override (defaults to the runner k)."""
+        try:
+            return int((self._search_params or {}).get("k", k))
+        except (TypeError, ValueError):
+            return k
+
     def setup(self, dim: int, metric: str, drop_old: bool) -> None:
         if self._workdir.exists():
             if drop_old:

@@ -22,11 +22,18 @@
   （`src/storage/search.rs` 锁内同取 `data` 与元数据）。
 * 详情见同目录 `flat-recall-gap-verification-20261202.md`。
 
-## R2 端到端分时画像
+## R2 端到端分时画像（已关闭 2026-12-03）
 
-* 目标：把查询 `p50` 按 `FFI` 调用、绑定组装、`JSON` 序列化分段计时。
-* 验收：`k10/k100` 与回包开关正交，一次插入多档，指出主导段。
-* 非目标：画像完成前不合入任何 `Rust` 内批量键读。
+* 画像：`vec-bench/segment_profile.py`（临时探针，只调公开绑定与 ctypes 入口），
+  `openai_small_50k flat --bulk-load --insert-batch 5000`，一次插入多档，
+  `k10/k100` 与载荷回包开关正交，另附通用 JSON 查询路径档。
+* 结论：无回包时主导段为 Rust 内精确扫描（S2 占约 99%，k 斜率近零）；有回包时
+  主导段为回包 JSON 编解码（Python `loads` 占宽度增量约七成，Rust 序列化占约三成）；
+  查询侧 JSON 编码固定约 1ms，组装与载荷开关可忽略。R5 触发条件不成立，批量键读
+  保持不合入。详情见同目录 `r2-query-segment-profile-20261203.md`（§7 含二进制打包通道落地复测）；后续三方向（回包编解码、尾部键读、默认语义）的改进设计见 `docs/plan/result-echo-improvements.md`，其中回包编解码已按 `docs/plan/echo-binary-result-design.md` 落地并达门槛。
+* 附带修复：sweep 的 `k` 覆写档曾按 runner 级 `k` 计分（k10 档 recall 上限 0.1 的
+  artifact）。`SimvecBackend::resolve_k` 报有效 `k`，`run`/`run_sweep` 经该钩子
+  按有效 `k` 搜索与计分并落盘；无该钩子的后端行为不变。
 
 ## R3 写入边界再收紧（需评审才动 API）
 
@@ -42,7 +49,7 @@
 ## R5 距离与组装门限（保持关闭）
 
 * 查询范数缓存保持常返空，合入门限为新指令集代复现超 `10%` 收益。
-* `Rust` 尾批量键读保持不合入，触发条件为端到端画像证明主导且斜率可复现下降。
+* `Rust` 尾批量键读保持不合入，触发条件为端到端画像证明主导且斜率可复现下降（触发后的预批设计见 `docs/plan/result-echo-improvements.md` §3，条件不满足不生效）。
 * `bulk` 在 `flat` 上保持默认关闭。
 
 ## R6 长周期布局（不动单提交点）

@@ -53,6 +53,14 @@ with Engine("./data") as engine:
 
 Type hints ship with the package (`py.typed`, `engine.pyi`).
 
+Query echo cost: `search_vector` returns ids and scores only on its hot
+path (`with_payload=False`, `with_vector=False`). The `with_payload`
+default (`True`) is frozen for compatibility, so pass both flags explicitly.
+Echoing vectors serializes every candidate's full float array into the
+result JSON -- at large `k` prefer fetching ids first and reading back
+only the hits actually consumed (`get`, or a second targeted call)
+instead of echoing every candidate.
+
 Bundling the shared library into wheels is follow-up distribution work
 and intentionally out of scope for this binding revision. Until then the
 recommended pairing is the `SIMVEC_LIB` override above against a local

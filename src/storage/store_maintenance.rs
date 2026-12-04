@@ -532,6 +532,11 @@ impl CollectionStore {
     /// k-means; scalar/binary need only a range scan.
     pub fn build_quantization(&self) -> Result<bool> {
         self.ensure_not_poisoned()?;
+        if let Some(budget) = self.storage.build_memory_budget_bytes {
+            if self.memory_estimate() > budget {
+                return Ok(false);
+            }
+        }
         let qc = {
             let inner = self.inner.read();
             match &inner.meta.quantization_config {

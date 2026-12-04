@@ -59,7 +59,7 @@ class BindingSmokeTest(unittest.TestCase):
                 self.assertEqual(len(ex_off), 2)
 
                 point = engine.get("docs", "1")
-                self.assertEqual(point["vector"], [1.0, 0.0, 0.0, 0.0])
+                self.assertEqual(point["vectors"][""]["Dense"], [1.0, 0.0, 0.0, 0.0])
 
                 engine.merge_payload("docs", "1", {"lang": "en"})
                 point = engine.get("docs", "1")
@@ -154,11 +154,11 @@ class BindingSmokeTest(unittest.TestCase):
                 self.assertIn("live.rebuild-7", engine.list_temp_collections())
 
                 engine.promote_temp_collection("live", "live.rebuild-7", ".old-7")
-                self.assertEqual(engine.get("live", "2")["vector"], [0.0, 1.0])
+                self.assertEqual(engine.get("live", "2")["vectors"][""]["Dense"], [0.0, 1.0])
                 self.assertEqual(engine.list_old_backups("live"), ["live.old-7"])
                 backup = engine.restore_promote_backup("live")
                 self.assertEqual(backup, "live.old-7")
-                self.assertEqual(engine.get("live", "1")["vector"], [1.0, 0.0])
+                self.assertEqual(engine.get("live", "1")["vectors"][""]["Dense"], [1.0, 0.0])
 
                 self.assertIsNone(engine.get_default_hnsw_config())
                 self.assertIsNone(engine.get_default_ivf_config())

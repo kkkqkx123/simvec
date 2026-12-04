@@ -39,6 +39,51 @@ def _take_json(out_param):
     return json.loads(_take_string(out_param))
 
 
+_PACKED_MAGIC = 0x4B505653  # b"SVPK" little-endian
+_PACKED_VERSION = 1
+_PACKED_FLAG_VECTOR = 0x0001
+_PACKED_HEADER_LEN = 40
+
+
+def _parse_packed(raw):
+    """Decode a packed search buffer (no numpy required).
+
+    Only the fixed header is verified here (magic, version, total length);
+    the body crc is covered by Rust-side tests, since a per-call CRC32C in
+    pure Python would cost more than it saves on a same-process FFI copy.
+    """
+    import struct
+
+    if len(raw) < _PACKED_HEADER_LEN:
+        raise errors.SimvecError("packed buffer shorter than header")
+    magic, version, flags, total, count, dim, _crc, _reserved = struct.unpack(
+        "<IHHQQQII", raw[:_PACKED_HEADER_LEN]
+    )
+    if magic != _PACKED_MAGIC:
+        raise errors.SimvecError("packed buffer has bad magic")
+    if version != _PACKED_VERSION:
+        raise errors.SimvecError("unsupported packed buffer version")
+    if total != len(raw):
+        raise errors.SimvecError("packed buffer length mismatch")
+    off = _PACKED_HEADER_LEN
+    scores = list(struct.unpack("<%df" % count, raw[off : off + 4 * count]))
+    off += 4 * count
+    vectors = None
+    if flags & _PACKED_FLAG_VECTOR:
+        flat = struct.unpack("<%df" % (count * dim), raw[off : off + 4 * count * dim])
+        off += 4 * count * dim
+        vectors = [list(flat[i * dim : (i + 1) * dim]) for i in range(count)]
+    ids = []
+    for _ in range(count):
+        (length,) = struct.unpack("<Q", raw[off : off + 8])
+        off += 8
+        ids.append(raw[off : off + length].decode("utf-8"))
+        off += length
+    if off != len(raw):
+        raise errors.SimvecError("packed buffer has trailing bytes")
+    return {"ids": ids, "scores": scores, "vectors": vectors, "dim": dim}
+
+
 def _check(code, handle=None):
     if code == errors.SIMVEC_OK:
         return
@@ -344,6 +389,14 @@ class Engine:
 
     def search_vector(self, collection, vector, limit, query_filter=None,
                       score_threshold=-1.0, with_payload=True, with_vector=False):
+        """Nearest-neighbor search over a raw float vector.
+
+        ``with_payload`` defaults to ``True`` for compatibility and is frozen;
+        pass it explicitly. The hot path is ``with_payload=False`` plus
+        ``with_vector=False`` (ids and scores only, minimal result JSON).
+        When vectors are needed, prefer fetching ids first and reading back
+        only the hits actually consumed instead of echoing every candidate.
+        """
         data, size = _vector_array(vector)
         out = ctypes.c_void_p()
         _check(
@@ -395,6 +448,45 @@ class Engine:
             self._handle,
         )
         return _take_json(out)
+
+    def search_vector_packed(self, collection, vector, limit=10, query_filter=None,
+                               score_threshold=-1.0, with_vector=False):
+        """Nearest-neighbor search returning the packed binary channel.
+
+        Same query semantics as `search_vector_ex` but ids, scores and (when
+        requested) dense vectors arrive in one binary buffer instead of JSON.
+        Payload echo is rejected: callers needing payloads use `search`.
+        Returns a dict with `ids`, `scores`, `vectors` (or None) and `dim`.
+        """
+        data, size = _vector_array(vector)
+        opts = _native.SearchOptions(
+            ctypes.sizeof(_native.SearchOptions),  # struct_size
+            1,                                     # abi_version
+            int(limit), 0,
+            int(score_threshold >= 0.0), float(score_threshold),
+            0, 0, int(bool(with_vector)),
+        )
+        out = ctypes.c_void_p()
+        out_len = ctypes.c_size_t()
+        _check(
+            _lib.simvec_search_packed(
+                self._handle,
+                _encode_str(collection),
+                data,
+                size,
+                ctypes.byref(opts),
+                _encode_json(query_filter),
+                ctypes.byref(out),
+                ctypes.byref(out_len),
+            ),
+            self._handle,
+        )
+        addr, length = out.value, out_len.value
+        try:
+            raw = ctypes.string_at(addr, length)
+        finally:
+            _lib.simvec_free_buffer(addr, length)
+        return _parse_packed(raw)
 
     def get(self, collection, point_id):
         out = ctypes.c_void_p()

@@ -265,6 +265,19 @@ int simvec_close(struct simvec_engine_t *engine);
 void simvec_free_string(char *s);
 
 /**
+ * Release a packed buffer returned by `simvec_search_packed`.
+ *
+ * The length must be the value written to `out_len` by that call; pairing
+ * a packed buffer with `simvec_free_string` (or any other free function)
+ * is undefined behaviour.
+ *
+ * # Safety
+ * - `s` must be null or a pointer previously returned by this API.
+ * - `len` must be the matching buffer length.
+ */
+void simvec_free_buffer(uint8_t *s, uintptr_t len);
+
+/**
  * Most recent status code recorded on the handle.
  *
  * Returns misuse for a null handle without touching any error state.
@@ -432,10 +445,15 @@ int simvec_drain_pending(struct simvec_engine_t *engine, const char *collection)
 
 /**
  * Open or close the bulk-load window for a dense collection.
+ *
+ * While open, fresh slots stay in `pending` without incremental graph
+ * work and post-mutation maintenance scheduling is skipped.
+ *
+ * # Safety
+ * - `engine` must be a valid handle.
+ * - `collection` must be a valid null-terminated UTF-8 string.
  */
-int simvec_set_bulk_loading(struct simvec_engine_t *engine,
-                            const char *collection,
-                            int enabled);
+int simvec_set_bulk_loading(struct simvec_engine_t *engine, const char *collection, int enabled);
 
 /**
  * Operational metrics snapshot as JSON.
@@ -547,6 +565,32 @@ int simvec_search_vector_ex(struct simvec_engine_t *engine,
                             const struct simvec_search_options_t *options,
                             const char *filter_json,
                             char **out);
+
+/**
+ * Packed binary search: same query semantics as
+ * [`simvec_search_vector_ex`] but results come back in the packed envelope
+ * documented above instead of JSON. Payload echo is rejected: packed v1
+ * carries ids, scores and dense vectors only, so callers needing payloads
+ * use `simvec_search`.
+ *
+ * # Safety
+ * - `engine` must be a valid handle.
+ * - `collection` must be a valid null-terminated UTF-8 string.
+ * - `vector` must point to `vector_len` readable floats.
+ * - `options` must be null or point to a readable `simvec_search_options_t`
+ *   whose `struct_size` does not exceed the actual allocation.
+ * - `filter_json` must be null or a valid JSON `VectorFilter` string.
+ * - `out`/`out_len` must be valid out pointers; `*out` is freed with
+ *   `simvec_free_buffer`.
+ */
+int simvec_search_packed(struct simvec_engine_t *engine,
+                         const char *collection,
+                         const float *vector,
+                         uintptr_t vector_len,
+                         const struct simvec_search_options_t *options,
+                         const char *filter_json,
+                         uint8_t **out,
+                         uintptr_t *out_len);
 
 /**
  * Fetch one point as JSON; a missing id reports not-found.
@@ -686,7 +730,16 @@ int simvec_upsert_batch(struct simvec_engine_t *engine,
  * Upsert dense vectors from a contiguous float buffer in one transaction.
  *
  * `ids_json` holds a JSON array of id strings with length `n`.
- * `vectors` holds `n * dim` floats in row-major order.
+ * `vectors` holds `n * dim` floats in row-major order, so row `i` is
+ * `vectors[i * dim .. (i + 1) * dim]`. Payloads are not carried by this
+ * path; points that need a payload keep using the JSON batch entry point.
+ * An empty id array is a no-op that still validates the collection.
+ *
+ * # Safety
+ * - `engine` must be a valid handle.
+ * - `collection` and `ids_json` must be valid null-terminated UTF-8 strings.
+ * - `vectors` must point to `vectors_len` readable floats, unless
+ *   `vectors_len` is zero.
  */
 int simvec_upsert_batch_raw(struct simvec_engine_t *engine,
                             const char *collection,

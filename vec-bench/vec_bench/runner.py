@@ -136,8 +136,11 @@ def run(
         queries = queries[:max_queries]
     gt = read_ground_truth(ds_dir)
 
+    resolve = getattr(backend, "resolve_k", None)
+    eff_k = resolve(k) if callable(resolve) else k
+
     for q in queries[:warmup]:  # warm-up, not measured
-        backend.search(q, k)
+        backend.search(q, eff_k)
 
     recalls: list[float] = []
     latencies: list[float] = []
@@ -145,9 +148,9 @@ def run(
     t0 = time.perf_counter()
     for qid, q in enumerate(queries):
         tq = time.perf_counter()
-        result = backend.search(q, k)
+        result = backend.search(q, eff_k)
         latencies.append(time.perf_counter() - tq)
-        recalls.append(recall_at_k(result, gt.get(qid, []), k))
+        recalls.append(recall_at_k(result, gt.get(qid, []), eff_k))
     search_s = time.perf_counter() - t0
 
     params = backend.params() if hasattr(backend, "params") else {}
@@ -155,7 +158,7 @@ def run(
         "backend": backend.name,
         "dataset": name,
         "metric": metric,
-        "k": k,
+        "k": eff_k,
         "max_train": max_train,
         "bulk_load": bool(bulk_load or params.get("bulk_load", False)),
         "insert_batch": insert_batch,
@@ -222,26 +225,28 @@ def run_sweep(
     gt = read_ground_truth(ds_dir)
 
     results: list[dict] = []
+    resolve = getattr(backend, "resolve_k", None)
     for sweep_index, search_params in enumerate(search_configs):
         if hasattr(backend, "set_search_params"):
             backend.set_search_params(search_params)
+        eff_k = resolve(k) if callable(resolve) else k
         for q in queries[:warmup]:
-            backend.search(q, k)
+            backend.search(q, eff_k)
         recalls: list[float] = []
         latencies: list[float] = []
         t1 = time.perf_counter()
         for qid, q in enumerate(queries):
             tq = time.perf_counter()
-            result = backend.search(q, k)
+            result = backend.search(q, eff_k)
             latencies.append(time.perf_counter() - tq)
-            recalls.append(recall_at_k(result, gt.get(qid, []), k))
+            recalls.append(recall_at_k(result, gt.get(qid, []), eff_k))
         search_s = time.perf_counter() - t1
         params = backend.params() if hasattr(backend, "params") else {}
         results.append({
             "backend": backend.name,
             "dataset": name,
             "metric": metric,
-            "k": k,
+            "k": eff_k,
             "max_train": max_train,
             "bulk_load": bool(bulk_load or params.get("bulk_load", False)),
             "insert_batch": insert_batch,
