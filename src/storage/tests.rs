@@ -2444,3 +2444,50 @@ fn test_cold_views_hold_frozen_ids_after_reload() {
     assert_eq!(again.slot_of(&PointId::from(4u64)), Some(4));
     assert!(again.get(&uuid).unwrap().is_some());
 }
+
+/// Over-budget builds and compaction staging keep exact scan available:
+/// the index build is skipped, search still covers every live point, and
+/// compaction rewrites only the authoritative data without heap graphs.
+#[test]
+fn test_build_budget_skips_graphs_but_keeps_exact_scan_and_compaction() {
+    use crate::types::{IndexType, SearchQuery, StorageConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_budget");
+    let cfg = config(2).with_index_type(IndexType::HNSW);
+    let storage = StorageConfig {
+        build_memory_budget_bytes: Some(1),
+        ..StorageConfig::default()
+    };
+    let store = CollectionStore::create_with_storage_and_slots(
+        &store_dir,
+        "col_budget",
+        &cfg,
+        4,
+        &storage,
+    )
+    .unwrap();
+    for id in 0..9u64 {
+        upsert_logged(&store, &VectorPoint::new(id, vec![id as f32 * 0.01, 1.0]));
+    }
+    assert!(
+        !store.build_index().unwrap(),
+        "over-budget build must skip"
+    );
+    assert!(!store.has_index());
+    let query = SearchQuery::new(vec![0.0, 1.0], 9);
+    assert_eq!(store.search(&query).unwrap().len(), 9);
+    store
+        .apply_ops(&[WalRecord::Delete {
+            point_id: "0".to_string(),
+        }])
+        .unwrap();
+    store
+        .apply_ops(&[WalRecord::Delete {
+            point_id: "1".to_string(),
+        }])
+        .unwrap();
+    store.checkpoint().unwrap();
+    assert_eq!(store.compact().unwrap(), 7);
+    assert!(!store.has_index());
+    assert_eq!(store.search(&query).unwrap().len(), 7);
+}

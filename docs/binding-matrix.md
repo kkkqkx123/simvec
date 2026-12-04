@@ -115,7 +115,7 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 | 维护状态（段级水位） | `simvec_maintenance_status` | `maintenance_status` | `maintenanceStatus` | `MaintenanceStatus` | `maintenanceStatus` | `simvec_maintenance_status` |
 | 全局维护扫描 | `simvec_run_maintenance_sweep` | `run_maintenance_sweep` | `runMaintenanceSweep` | `RunMaintenanceSweep` | `runMaintenanceSweep` | `simvec_run_maintenance_sweep` |
 
-该分组五端完全对齐，无缺口。
+该分组除批量装载窗口仅 C 与 Python 可用外其余对齐。存储调优仅经原生引擎入口可达，不经绑定暴露。
 
 ## 文件快照
 

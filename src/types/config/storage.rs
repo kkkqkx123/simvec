@@ -74,7 +74,9 @@ pub struct StorageConfig {
     /// unbounded, which reproduces the historical behavior exactly.
     /// When set, an index or quantization build whose current estimate
     /// already exceeds the budget is skipped and the collection keeps
-    /// serving exact scan; no new spill path is introduced.
+    /// serving exact scan; compaction stages the data files without
+    /// rebuilding the derived graphs under the same gate. No new spill
+    /// path is introduced.
     #[serde(default)]
     pub build_memory_budget_bytes: Option<u64>,
 }

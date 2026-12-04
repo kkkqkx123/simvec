@@ -701,6 +701,19 @@ impl CollectionStore {
         }
         meta.save(dir)?;
 
+        // Over-budget collections stay exact scan through compaction as well:
+        // staging the authoritative data without rebuilding the heap graphs
+        // keeps the peak bounded by the live data rewrite. Skipped graphs
+        // surface through the existing rebuild marker with no extra status.
+        if let Some(budget) = self.storage.build_memory_budget_bytes {
+            let estimate = self.memory_estimate();
+            if estimate > budget {
+                let collection = self.inner.read().meta.collection.clone();
+                tracing::info!(collection = %collection, estimate, budget, "compaction budget exceeded; staging data without graphs");
+                return Ok(StagedIndex { ivf: Vec::new(), hnsw: Vec::new() });
+            }
+        }
+
         let hnsw = match &meta.index {
             IndexConfig::Hnsw(config) => {
                 stage_hnsw_segments(self, dir, &meta, config, plan.meta_dtype)?

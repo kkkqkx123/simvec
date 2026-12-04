@@ -504,7 +504,10 @@ impl CollectionStore {
     pub fn build_index(&self) -> Result<bool> {
         self.ensure_not_poisoned()?;
         if let Some(budget) = self.storage.build_memory_budget_bytes {
-            if self.memory_estimate() > budget {
+            let estimate = self.memory_estimate();
+            if estimate > budget {
+                let collection = self.inner.read().meta.collection.clone();
+                tracing::info!(collection = %collection, estimate, budget, "build budget exceeded; serving exact scan");
                 return Ok(false);
             }
         }
