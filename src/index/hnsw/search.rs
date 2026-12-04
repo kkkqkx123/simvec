@@ -207,6 +207,13 @@ impl HnswIndex {
             scratch
                 .neighbors
                 .extend_from_slice(&node.layer(layer).read());
+            #[cfg(test)]
+            if self
+                .inject_version_change
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                node.bump_version();
+            }
             let v2 = node.version();
             if v1 != v2 {
                 // Version changed during the read; copy once more. Counted so

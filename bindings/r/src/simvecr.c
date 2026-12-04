@@ -831,6 +831,22 @@ SEXP C_simvec_apply_txn(SEXP r_handle, SEXP r_ops) {
     RETURN3(0, R_NilValue, NULL);
 }
 
+SEXP C_simvec_update_named_vectors(SEXP r_handle, SEXP r_collection, SEXP r_id,
+                                   SEXP r_vectors) {
+    engine_t *handle = engine_ptr(r_handle);
+    if (!handle) {
+        RETURN3(20, R_NilValue, "engine is closed");
+    }
+    NEED_STR(collection, r_collection);
+    NEED_STR(id, r_id);
+    NEED_STR(vectors, r_vectors);
+    int rc = simvec_update_named_vectors(handle, collection, id, vectors);
+    if (rc) {
+        FAIL_WITH_MESSAGE(handle, rc);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
 SEXP C_simvec_promote_temp_collection(SEXP r_handle, SEXP r_live, SEXP r_temp,
                                       SEXP r_suffix) {
     engine_t *handle = engine_ptr(r_handle);

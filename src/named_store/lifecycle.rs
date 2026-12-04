@@ -171,10 +171,28 @@ impl NamedStore {
         index: &crate::types::IndexConfig,
         storage: &crate::types::StorageConfig,
     ) -> Result<Arc<Self>> {
+        Self::create_with_quota(dir, name, spaces, max_points, None, None, index, storage)
+    }
+
+    /// Create with explicit byte quotas. The original arity stays as a
+    /// thin forwarder so existing callers keep compiling.
+    pub fn create_with_quota(
+        dir: &Path,
+        name: &str,
+        spaces: &BTreeMap<String, VectorSpaceConfig>,
+        max_points: Option<u64>,
+        soft_bytes: Option<u64>,
+        max_bytes: Option<u64>,
+        index: &crate::types::IndexConfig,
+        storage: &crate::types::StorageConfig,
+    ) -> Result<Arc<Self>> {
         let mut config = CollectionConfig::with_named(spaces.clone());
         config.max_points = max_points;
+        config.soft_bytes = soft_bytes;
+        config.max_bytes = max_bytes;
         config.index = index.clone();
         config.validate_kind()?;
+        config.validate_quota()?;
         std::fs::create_dir_all(dir)?;
         let dir_lock = CollectionLock::acquire(dir)?;
         let meta = NamedMeta {
@@ -200,6 +218,8 @@ impl NamedStore {
                 })
                 .collect(),
             max_points,
+            soft_bytes,
+            max_bytes,
         };
         let bytes = postcard::to_stdvec(&meta)?;
         std::fs::write(dir.join("named.bin"), &bytes)?;
@@ -212,17 +232,17 @@ impl NamedStore {
         let dtype_map = build_dtype_map(spaces);
         let space_order = space_order_from_config(spaces);
         let spaces_meta_map = build_space_meta(spaces, index);
-        spaces_meta::write(
-            &data_dir,
-            &SpacesManifest::new(
-                name,
-                generation.id(),
-                generation.lsn(),
-                spaces_meta_map,
-                space_order.clone(),
-                max_points,
-            ),
-        )?;
+        let mut manifest = SpacesManifest::new(
+            name,
+            generation.id(),
+            generation.lsn(),
+            spaces_meta_map,
+            space_order.clone(),
+            max_points,
+        );
+        manifest.soft_bytes = soft_bytes;
+        manifest.max_bytes = max_bytes;
+        spaces_meta::write(&data_dir, &manifest)?;
         let blobs = create_space_blobs(&data_dir, &meta.spaces)?;
         let multi = create_multi_arenas(&data_dir, &meta.spaces)?;
         let payloads = SegmentedBlobs::create(
@@ -240,6 +260,8 @@ impl NamedStore {
             spaces: meta.spaces,
             space_order,
             max_points,
+            soft_bytes,
+            max_bytes,
             inner: Mutex::new(Inner::default()),
             wal,
             storage: storage.clone(),
@@ -292,6 +314,8 @@ impl NamedStore {
             collection: manifest.collection.clone(),
             spaces: spaces.clone(),
             max_points: manifest.max_points,
+            soft_bytes: manifest.soft_bytes,
+            max_bytes: manifest.max_bytes,
         };
         let space_order = manifest.space_order.clone();
         let dtype_map: BTreeMap<String, (crate::types::VectorDataType, DtypeParams)> = manifest
@@ -363,6 +387,8 @@ impl NamedStore {
             spaces: meta.spaces,
             space_order,
             max_points: meta.max_points,
+            soft_bytes: meta.soft_bytes,
+            max_bytes: meta.max_bytes,
             inner: Mutex::new(Inner::default()),
             wal,
             storage: storage.clone(),

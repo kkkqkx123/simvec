@@ -60,7 +60,7 @@ ex_hits <- simvec_search_vector_ex(engine, "docs", c(1, 0, 0, 0), limit = 5, max
 expect_equal(length(ex_hits), 1, "search_vector_ex hit count")
 
 point <- simvec_get(engine, "docs", "1")
-expect_equal(length(point$vector), 4, "point vector length")
+expect_equal(length(point$vectors[[1]]$Dense), 4, "point vector length")
 
 simvec_merge_payload(engine, "docs", "1", list(lang = "en"))
 expect_equal(simvec_get(engine, "docs", "1")$payload$lang, "en", "merged payload field")
@@ -144,14 +144,24 @@ simvec_upsert(engine, "live.rebuild-7", "2", c(0, 1))
 expect_equal(simvec_list_temp_collections(engine), "live.rebuild-7", "temp list")
 
 simvec_promote_temp_collection(engine, "live", "live.rebuild-7", ".old-7")
-expect_equal(simvec_get(engine, "live", "2")$vector, list(0, 1), "promoted point")
+expect_equal(simvec_get(engine, "live", "2")$vectors[[1]]$Dense, list(0, 1), "promoted point")
 expect_equal(simvec_list_old_backups(engine, "live"), "live.old-7", "backup list")
 expect_equal(simvec_restore_promote_backup(engine, "live"), "live.old-7", "restore backup")
-expect_equal(simvec_get(engine, "live", "1")$vector, list(1, 0), "restored point")
+expect_equal(simvec_get(engine, "live", "1")$vectors[[1]]$Dense, list(1, 0), "restored point")
 simvec_delete_collection(engine, "live")
 
 expect_true(is.null(simvec_get_default_hnsw_config(engine)), "hnsw default unset")
 expect_true(is.null(simvec_get_default_ivf_config(engine)), "ivf default unset")
+
+# Named partial update keeps undeclared spaces intact.
+simvec_create_collection(engine, "named", list(
+  vector_size = 2, distance = "Cosine", index = "Flat",
+  vectors = list(v = list(kind = "Dense", vector_size = 2, distance = "Cosine"))))
+simvec_upsert_batch(engine, "named", list(list(
+  id = "p", vectors = list(v = list(Dense = c(1, 0))))))
+simvec_update_named_vectors(engine, "named", "p", list(v = list(Dense = c(0, 1))))
+expect_equal(simvec_get(engine, "named", "p")$vectors[[1]]$Dense, list(0, 1),
+  "named partial update")
 expect_true(is.null(simvec_get_default_quantization_config(engine)), "quant default unset")
 simvec_set_default_hnsw_config(engine, list(m = 8, ef_construct = 32))
 simvec_set_default_ivf_config(engine, list(

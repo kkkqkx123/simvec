@@ -48,6 +48,7 @@ impl KindStore {
         storage: &crate::types::StorageConfig,
     ) -> Result<Arc<Self>> {
         config.validate_kind()?;
+        config.validate_quota()?;
         std::fs::create_dir_all(dir)?;
         let dir_lock = CollectionLock::acquire(dir)?;
         let dtype = config
@@ -77,6 +78,8 @@ impl KindStore {
             distance: config.distance,
             max_vectors_per_point: config.multi_config.map_or(0, |c| c.max_vectors_per_point),
             max_points: config.max_points,
+            soft_bytes: config.soft_bytes,
+            max_bytes: config.max_bytes,
         };
         let bytes = postcard::to_stdvec(&meta)?;
         std::fs::write(dir.join("kind.bin"), &bytes)?;
@@ -105,17 +108,17 @@ impl KindStore {
                 segment_slots: DEFAULT_SEGMENT_SLOTS,
             },
         );
-        spaces_meta::write(
-            &data_dir,
-            &SpacesManifest::new(
-                name,
-                generation.id(),
-                generation.lsn(),
-                spaces,
-                BTreeMap::from([(KIND_SPACE.to_string(), 0u16)]),
-                config.max_points,
-            ),
-        )?;
+        let mut manifest = SpacesManifest::new(
+            name,
+            generation.id(),
+            generation.lsn(),
+            spaces,
+            BTreeMap::from([(KIND_SPACE.to_string(), 0u16)]),
+            config.max_points,
+        );
+        manifest.soft_bytes = config.soft_bytes;
+        manifest.max_bytes = config.max_bytes;
+        spaces_meta::write(&data_dir, &manifest)?;
         let seg_root = spaces_meta::segment_dir(&data_dir, KIND_SPACE, 0)
             .parent()
             .expect("segment dir has a parent")
@@ -150,6 +153,8 @@ impl KindStore {
             sparse_index_type,
             sparse_dtype_params,
             max_points: meta.max_points,
+            soft_bytes: meta.soft_bytes,
+            max_bytes: meta.max_bytes,
             inner: Mutex::new(Inner::default()),
             wal,
             storage: storage.clone(),
@@ -262,6 +267,8 @@ impl KindStore {
             sparse_index_type: space.sparse_index_type,
             sparse_dtype_params: space.sparse_dtype_params,
             max_points: manifest.max_points,
+            soft_bytes: manifest.soft_bytes,
+            max_bytes: manifest.max_bytes,
             inner: Mutex::new(Inner::default()),
             wal,
             storage: storage.clone(),

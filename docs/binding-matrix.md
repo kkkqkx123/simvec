@@ -54,7 +54,7 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 | 批量写入 | `simvec_upsert_batch` | `upsert_batch` | `upsertBatch` | `UpsertBatch` | `upsertBatch` | `simvec_upsert_batch` |
 | 原生批量写入（连续缓冲） | `simvec_upsert_batch_raw` | `upsert_batch_raw`，标识数组加二维连续数组 | 缺 | 缺 | 缺 | 缺 |
 | 按标识删除 | `simvec_delete` | `delete` | `delete` | `Delete` | `delete` | `simvec_delete` |
-| 命名向量部分更新 | `simvec_update_named_vectors` | `update_named_vectors`，只覆盖声明的空间 | `updateNamedVectors`，只覆盖声明的空间 | `UpdateNamedVectors`，`map[string][]float32` | 缺 | 缺 |
+| 命名向量部分更新 | `simvec_update_named_vectors` | `update_named_vectors`，只覆盖声明的空间 | `updateNamedVectors`，只覆盖声明的空间 | `UpdateNamedVectors`，`map[string][]float32` | `updateNamedVectors`，只覆盖声明的空间 | `simvec_update_named_vectors`，只覆盖声明的空间 |
 | 批量删除 | `simvec_delete_batch` | `delete_batch` | `deleteBatch` | `DeleteBatch` | `deleteBatch` | `simvec_delete_batch` |
 | 按过滤器删除 | `simvec_delete_by_filter` | `delete_by_filter`，返回删除计数 | `deleteByFilter`，返回删除计数 | `DeleteByFilter`，返回删除计数 | `deleteByFilter`，返回删除计数 | `simvec_delete_by_filter`，返回删除计数 |
 | 整体替换载荷 | `simvec_set_payload` | `set_payload` | `setPayload` | `SetPayload` | `setPayload` | `simvec_set_payload` |
@@ -69,9 +69,7 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 不再随引擎实例长期累积。
 
 命名向量相关能力（`with_vectors` 的多空间写入、`update_named_vectors` 的部分更新）
-目前只覆盖 C API 与 Python / JS / Go 三端；Java 与 R 绑定尚未封装任何命名向量接口
-（其 `upsert` 仍走单空间签名），这是绑定层的整体缺口，不单是本节某一行的遗漏，
-补全需要同步 JNI 桥接与 R `.Call` 声明。
+目前已覆盖 C API 与 Python / JS / Go / Java / R 五端；Java 与 R 的 `upsert` 仍走单空间签名，多空间写入仍经事务或批量载荷路径，
 
 ## 事务
 
@@ -330,8 +328,7 @@ Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 59 个导出函数，�
 
 ## Java 绑定对照
 
-Java 绑定（`bindings/java`，JNI 薄封装）覆盖 59 个导出函数中的 58 个，唯一缺口是
-`simvec_update_named_vectors`（JNI 层尚未提供 `nUpdateNamedVectors`），
+Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 59 个导出函数，
 方法命名按 Java 首字母小写驼峰改写，语义与 Python、JavaScript、Go 绑定一致：
 存在性查询返回布尔值，删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
 过滤删除与压缩返回计数，查询与读取返回解析后的通用结构，默认配置未设置时返回空。
@@ -354,8 +351,8 @@ Java 绑定（`bindings/java`，JNI 薄封装）覆盖 59 个导出函数中的 
 
 ## R 绑定对照
 
-R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖 59 个导出函数中的 58 个，
-缺口同为 `simvec_update_named_vectors`，其余函数命名按 R 小写下划线风格改写为 `simvec_*`，
+R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖全部 59 个导出函数，
+函数命名按 R 小写下划线风格改写为 `simvec_*`，
 语义与 Python、JavaScript、Go、Java 绑定一致：存在性查询返回逻辑值，
 删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
 过滤删除与压缩返回计数，查询与读取返回解析后的列表结构，

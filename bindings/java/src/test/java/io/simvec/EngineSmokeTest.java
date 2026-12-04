@@ -70,7 +70,7 @@ class EngineSmokeTest {
             assertEquals(1, ex.size());
 
             Map<String, Object> fetched = engine.get("docs", "1");
-            assertNotNull(fetched.get("vector"));
+            assertNotNull(asMap(fetched.get("vectors")).get(""));
 
             engine.mergePayload("docs", "1", Map.of("lang", "en"));
             assertEquals("en", payloadOf(engine, "1").get("lang"));
@@ -156,10 +156,10 @@ class EngineSmokeTest {
             assertEquals(List.of("live.rebuild-7"), engine.listTempCollections());
 
             engine.promoteTempCollection("live", "live.rebuild-7", ".old-7");
-            assertEquals(List.of(0.0, 1.0), engine.get("live", "2").get("vector"));
+            assertEquals(List.of(0.0, 1.0), asMap(asMap(engine.get("live", "2").get("vectors")).get("")).get("Dense"));
             assertEquals(List.of("live.old-7"), engine.listOldBackups("live"));
             assertEquals("live.old-7", engine.restorePromoteBackup("live"));
-            assertEquals(List.of(1.0, 0.0), engine.get("live", "1").get("vector"));
+            assertEquals(List.of(1.0, 0.0), asMap(asMap(engine.get("live", "1").get("vectors")).get("")).get("Dense"));
 
             assertNull(engine.getDefaultHnswConfig());
             assertNull(engine.getDefaultIvfConfig());
@@ -209,6 +209,23 @@ class EngineSmokeTest {
                 pool.shutdownNow();
             }
             assertEquals(32, engine.count("race"));
+        }
+    }
+
+    @Test
+    void namedVectorPatch(@TempDir Path root) {
+        try (Engine engine = new Engine(root.toString())) {
+            Map<String, Object> space = Map.of(
+                    "kind", "Dense", "vector_size", 2, "distance", "Cosine");
+            engine.createCollection("n", Map.of(
+                    "vector_size", 2, "distance", "Cosine", "index", "Flat",
+                    "vectors", Map.of("v", space)));
+            engine.upsertBatch("n", List.of(Map.of(
+                    "id", "p", "vectors", Map.of("v", Map.of("Dense", List.of(1.0, 0.0))))));
+            engine.updateNamedVectors("n", "p", Map.of("v", Map.of("Dense", List.of(0.0, 1.0))));
+            Map<String, Object> point = engine.get("n", "p");
+            Map<String, Object> vectors = asMap(point.get("vectors"));
+            assertEquals(List.of(0.0, 1.0), asMap(vectors.get("v")).get("Dense"));
         }
     }
 

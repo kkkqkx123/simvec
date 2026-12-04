@@ -356,6 +356,13 @@ impl NamedStore {
                 }
             }
         }
+        let fresh = records
+            .iter()
+            .filter(|r| matches!(r, WalRecord::UpsertVectors { .. }))
+            .count() as u64;
+        if fresh > 0 {
+            self.check_byte_quota(fresh)?;
+        }
         Ok(())
     }
 }

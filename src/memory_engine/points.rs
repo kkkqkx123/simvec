@@ -9,6 +9,25 @@ impl MemoryEngine {
     pub fn upsert(&self, collection: &str, point: VectorPoint) -> Result<()> {
         self.with_collection_mut(collection, |c| {
             validate_point(&c.config, &point)?;
+            if c.config.soft_bytes.is_some() || c.config.max_bytes.is_some() {
+                let per_point = c.config.vector_size as u64 * 4 + 1024;
+                let grows = !c.points.contains_key(&point.id);
+                let fresh = u64::from(grows);
+                let used = c.points.len() as u64 * per_point;
+                let projected = used.saturating_add(fresh.saturating_mul(per_point));
+                if c.config.soft_bytes.is_some_and(|soft| projected > soft) {
+                    tracing::warn!(collection = %collection, projected, "memory byte soft quota crossed");
+                }
+                if let Some(hard) = c.config.max_bytes {
+                    if projected > hard {
+                        return Err(VectorSearchError::InsufficientSpace {
+                            operation: format!("upsert into {collection}"),
+                            needed: projected,
+                            available: hard,
+                        });
+                    }
+                }
+            }
             if let Some(cap) = c.config.max_points {
                 let grows = !c.points.contains_key(&point.id);
                 if grows && c.points.len() as u64 >= cap {

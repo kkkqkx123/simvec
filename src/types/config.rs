@@ -47,6 +47,14 @@ pub struct CollectionConfig {
     /// instead of silently allocating unbounded index memory. `None` = no cap.
     #[serde(default)]
     pub max_points: Option<u64>,
+    /// Optional soft byte quota. Crossing it only warns and degrades
+    /// background work; writes still succeed. `None` = no soft limit.
+    #[serde(default)]
+    pub soft_bytes: Option<u64>,
+    /// Optional hard byte quota. A growth that would carry the estimate
+    /// past this limit fails with `InsufficientSpace`. `None` = no cap.
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
     /// Whether the dense vectors themselves live on disk (Qdrant
     /// `vectors.on_disk`). The local engine always memory-maps its vector
     /// segment and therefore only carries this field so the remote backend
@@ -77,6 +85,8 @@ impl CollectionConfig {
             on_disk_payload: None,
             shard_number: None,
             max_points: None,
+            soft_bytes: None,
+            max_bytes: None,
             vectors_on_disk: None,
             storage_hints: None,
         }
@@ -281,6 +291,41 @@ impl CollectionConfig {
     pub fn with_max_points(mut self, max_points: u64) -> Self {
         self.max_points = Some(max_points);
         self
+    }
+
+    /// Set the optional soft byte quota (warn only).
+    pub fn with_soft_bytes(mut self, soft_bytes: u64) -> Self {
+        self.soft_bytes = Some(soft_bytes);
+        self
+    }
+
+    /// Set the optional hard byte quota (reject growth).
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Validate the byte quota pair. Shared by every store creation path
+    /// so dense, named, kind and memory engines reject the same bad pair.
+    pub fn validate_quota(&self) -> Result<()> {
+        if self.soft_bytes.is_some_and(|v| v == 0) {
+            return Err(VectorSearchError::InvalidConfig(
+                "soft_bytes must be >= 1 when set".to_string(),
+            ));
+        }
+        if self.max_bytes.is_some_and(|v| v == 0) {
+            return Err(VectorSearchError::InvalidConfig(
+                "max_bytes must be >= 1 when set".to_string(),
+            ));
+        }
+        if let (Some(soft), Some(hard)) = (self.soft_bytes, self.max_bytes) {
+            if soft > hard {
+                return Err(VectorSearchError::InvalidConfig(format!(
+                    "soft_bytes {soft} must not exceed max_bytes {hard}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Set whether the dense vectors live on disk (remote backend only).

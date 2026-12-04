@@ -102,6 +102,10 @@ struct NamedMeta {
     /// Admission cap mirrored from the collection configuration.
     #[serde(default)]
     max_points: Option<u64>,
+    #[serde(default)]
+    soft_bytes: Option<u64>,
+    #[serde(default)]
+    max_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -181,6 +185,10 @@ pub struct NamedStore {
     storage: StorageConfig,
     /// Admission cap enforced before any mutation is logged.
     max_points: Option<u64>,
+    /// Soft byte quota (warn only).
+    soft_bytes: Option<u64>,
+    /// Hard byte quota (reject growth).
+    max_bytes: Option<u64>,
     /// Serializes WAL append, in-memory apply and checkpoint/truncate.
     gate: Mutex<()>,
     /// Time spent waiting for the checkpoint gate, in microseconds.

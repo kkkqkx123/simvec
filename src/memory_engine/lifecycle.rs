@@ -43,6 +43,7 @@ impl MemoryEngine {
         ) {
             return Err(VectorSearchError::UnsupportedMetric(config.distance));
         }
+        config.validate_quota()?;
         let mut guard = self
             .collections
             .write()
@@ -92,6 +93,8 @@ impl MemoryEngine {
     pub fn collection_info(&self, name: &str) -> Result<CollectionInfo> {
         self.with_collection(name, |c| {
             let live = c.live_count();
+            let used = live * (c.config.vector_size as u64 * 4 + 1024);
+            let soft_hit = c.config.soft_bytes.is_some_and(|soft| used > soft);
             Ok(CollectionInfo {
                 name: name.to_string(),
                 vector_count: live,
@@ -99,9 +102,16 @@ impl MemoryEngine {
                 points_count: live,
                 segments_count: 1,
                 config: c.config.clone(),
-                status: CollectionStatus::Green,
+                status: if soft_hit {
+                    CollectionStatus::Yellow
+                } else {
+                    CollectionStatus::Green
+                },
                 index: None,
                 memory_bytes: live * c.config.vector_size as u64 * 4,
+                quota_soft_bytes: c.config.soft_bytes,
+                quota_hard_bytes: c.config.max_bytes,
+                quota_soft_exceeded: soft_hit,
             })
         })
     }

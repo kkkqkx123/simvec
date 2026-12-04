@@ -237,13 +237,16 @@ impl LocalVectorEngine {
         // replaced by a default.
         if config.is_named_layout() {
             config.validate_kind()?;
+            config.validate_quota()?;
             let spaces = config.vectors.clone();
             let dir = self.root_dir.join(name);
-            let store = crate::named_store::NamedStore::create(
+            let store = crate::named_store::NamedStore::create_with_quota(
                 &dir,
                 name,
                 &spaces,
                 config.max_points,
+                config.soft_bytes,
+                config.max_bytes,
                 &config.index,
                 &self.storage,
             )?;
@@ -422,6 +425,8 @@ impl LocalVectorEngine {
             config.vectors = store.spaces();
             config.index = IndexConfig::Flat;
             config.max_points = store.max_points();
+            config.soft_bytes = store.soft_bytes();
+            config.max_bytes = store.max_bytes();
             return Ok(Some(config));
         }
         if let Some(store) = self.kind_store(name)? {
@@ -438,6 +443,8 @@ impl LocalVectorEngine {
             }
             config.index = IndexConfig::Flat;
             config.max_points = store.max_points();
+            config.soft_bytes = store.soft_bytes();
+            config.max_bytes = store.max_bytes();
             return Ok(Some(config));
         }
         let Some(store) = self.handle(name).and_then(|h| h.as_dense().cloned()) else {
@@ -448,6 +455,8 @@ impl LocalVectorEngine {
         config.index = meta.index.clone();
         config.quantization_config = meta.quantization_config.clone();
         config.max_points = meta.max_points;
+        config.soft_bytes = meta.soft_bytes;
+        config.max_bytes = meta.max_bytes;
         config.vectors_on_disk = meta.vectors_on_disk;
         config.storage_hints = meta.storage_hints.clone();
         Ok(Some(config))
@@ -463,6 +472,11 @@ impl LocalVectorEngine {
             config.vectors = store.spaces();
             config.index = IndexConfig::Flat;
             config.max_points = store.max_points();
+            config.soft_bytes = store.soft_bytes();
+            config.max_bytes = store.max_bytes();
+            let used = store.memory_bytes();
+            let quota_used = used.saturating_add(store.quota_used_bytes());
+            let soft_hit = store.soft_bytes().is_some_and(|soft| quota_used > soft);
             return Ok(CollectionInfo {
                 name: name.to_string(),
                 vector_count: live,
@@ -470,9 +484,16 @@ impl LocalVectorEngine {
                 points_count: live,
                 segments_count: 0,
                 config,
-                status: CollectionStatus::Green,
+                status: if soft_hit {
+                    CollectionStatus::Yellow
+                } else {
+                    CollectionStatus::Green
+                },
                 index: None,
-                memory_bytes: store.memory_bytes(),
+                memory_bytes: used,
+                quota_soft_bytes: store.soft_bytes(),
+                quota_hard_bytes: store.max_bytes(),
+                quota_soft_exceeded: soft_hit,
             });
         }
         if let Some(store) = self.kind_store(name)? {
@@ -486,6 +507,11 @@ impl LocalVectorEngine {
             }
             config.index = IndexConfig::Flat;
             config.max_points = store.max_points();
+            config.soft_bytes = store.soft_bytes();
+            config.max_bytes = store.max_bytes();
+            let used = store.memory_bytes();
+            let quota_used = used.saturating_add(store.quota_used_bytes());
+            let soft_hit = store.soft_bytes().is_some_and(|soft| quota_used > soft);
             return Ok(CollectionInfo {
                 name: name.to_string(),
                 vector_count: live,
@@ -493,9 +519,16 @@ impl LocalVectorEngine {
                 points_count: live,
                 segments_count: 0,
                 config,
-                status: CollectionStatus::Green,
+                status: if soft_hit {
+                    CollectionStatus::Yellow
+                } else {
+                    CollectionStatus::Green
+                },
                 index: None,
-                memory_bytes: store.memory_bytes(),
+                memory_bytes: used,
+                quota_soft_bytes: store.soft_bytes(),
+                quota_hard_bytes: store.max_bytes(),
+                quota_soft_exceeded: soft_hit,
             });
         }
         let store = self
@@ -509,8 +542,12 @@ impl LocalVectorEngine {
         config.index = meta.index.clone();
         config.quantization_config = meta.quantization_config.clone();
         config.max_points = meta.max_points;
+        config.soft_bytes = meta.soft_bytes;
+        config.max_bytes = meta.max_bytes;
         config.vectors_on_disk = meta.vectors_on_disk;
         config.storage_hints = meta.storage_hints.clone();
+        let used = store.memory_estimate();
+        let soft_hit = meta.soft_bytes.is_some_and(|soft| used > soft);
         Ok(CollectionInfo {
             name: meta.collection.clone(),
             vector_count: live,
@@ -518,9 +555,16 @@ impl LocalVectorEngine {
             points_count: live,
             segments_count: segments as u64,
             config,
-            status: CollectionStatus::Green,
+            status: if soft_hit {
+                CollectionStatus::Yellow
+            } else {
+                CollectionStatus::Green
+            },
             index: store.index_info(),
-            memory_bytes: store.memory_estimate(),
+            memory_bytes: used,
+            quota_soft_bytes: meta.soft_bytes,
+            quota_hard_bytes: meta.max_bytes,
+            quota_soft_exceeded: soft_hit,
         })
     }
 

@@ -691,6 +691,22 @@ JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nSetPayloadField(JNIEnv *env, jc
     return rc;
 }
 
+JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nUpdateNamedVectors(JNIEnv *env, jclass cls,
+                                                                       jlong handle,
+                                                                       jbyteArray collection,
+                                                                       jbyteArray id,
+                                                                       jbyteArray vectors) {
+    (void)cls;
+    ACQUIRE(c_collection, collection);
+    ACQUIRE(c_id, id);
+    ACQUIRE(c_vectors, vectors);
+    int rc = simvec_update_named_vectors(to_engine(handle), c_collection, c_id, c_vectors);
+    RELEASE(c_collection);
+    RELEASE(c_id);
+    RELEASE(c_vectors);
+    return rc;
+}
+
 JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nApplyTxn(JNIEnv *env, jclass cls,
                                                           jlong handle, jbyteArray ops) {
     (void)cls;

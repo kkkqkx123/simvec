@@ -55,6 +55,61 @@ impl KindStore {
         self.max_points
     }
 
+    /// Soft byte quota mirrored from the collection configuration.
+    pub fn soft_bytes(&self) -> Option<u64> {
+        self.soft_bytes
+    }
+
+    /// Hard byte quota mirrored from the collection configuration.
+    pub fn max_bytes(&self) -> Option<u64> {
+        self.max_bytes
+    }
+
+    /// Current byte estimate for the quota check. Sums mapped blob, posting,
+    /// payload and WAL bytes without taking the point lock.
+    pub fn quota_used_bytes(&self) -> u64 {
+        let (vectors, postings) = self.storage_bytes();
+        vectors
+            .saturating_add(postings)
+            .saturating_add(self.payload_bytes())
+            .saturating_add(self.wal.appended_bytes())
+            .saturating_add(self.wal.blob_bytes())
+    }
+
+    /// Conservative per-point growth for the quota projection.
+    pub(crate) fn quota_per_point_bytes(&self) -> u64 {
+        (self.dim as u64 * 4).saturating_add(1024).max(1024)
+    }
+
+    /// Enforce the byte quota pair. Hard overuse fails with
+    /// `InsufficientSpace`; soft overuse records a hit and warns.
+    pub(crate) fn check_byte_quota(&self, fresh: u64) -> Result<bool> {
+        let soft = self.soft_bytes;
+        let hard = self.max_bytes;
+        if soft.is_none() && hard.is_none() {
+            return Ok(false);
+        }
+        let projected = self
+            .quota_used_bytes()
+            .saturating_add(fresh.saturating_mul(self.quota_per_point_bytes()));
+        let soft_hit = soft.is_some_and(|s| projected > s);
+        if soft_hit {
+            self.metrics.record_quota_soft_hit();
+            tracing::warn!(collection = %self.name, projected, soft = ?soft, hard = ?hard, "byte soft quota crossed; writes still succeed");
+        }
+        if let Some(hard) = hard {
+            if projected > hard {
+                self.metrics.record_quota_hard_reject();
+                return Err(VectorSearchError::InsufficientSpace {
+                    operation: format!("upsert into {}", self.name),
+                    needed: projected,
+                    available: hard,
+                });
+            }
+        }
+        Ok(soft_hit)
+    }
+
     /// Directory backing this collection.
     pub fn dir(&self) -> &Path {
         &self.dir

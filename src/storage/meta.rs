@@ -92,6 +92,12 @@ pub struct Meta {
     /// Optional live-point admission cap (see `CollectionConfig::max_points`).
     #[serde(default)]
     pub max_points: Option<u64>,
+    /// Optional soft byte quota (warn only, see `CollectionConfig::soft_bytes`).
+    #[serde(default)]
+    pub soft_bytes: Option<u64>,
+    /// Optional hard byte quota (see `CollectionConfig::max_bytes`).
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
     /// Whether dense vectors live on disk (see
     /// `CollectionConfig::vectors_on_disk`). Remote-backend metadata only.
     #[serde(default)]
@@ -132,6 +138,8 @@ impl Meta {
             tombstone_count: 0,
             last_applied_txn: 0,
             max_points: None,
+            soft_bytes: None,
+            max_bytes: None,
             vectors_on_disk: None,
             storage_hints: None,
             created_at: Utc::now().timestamp(),

@@ -89,6 +89,13 @@ impl CollectionStore {
         let completion = {
             let mut inner = self.inner.write();
             validate_admission_locked(&inner, ops)?;
+            let fresh = ops
+                .iter()
+                .filter(|op| matches!(op, WalRecord::Upsert { .. }))
+                .count() as u64;
+            if fresh > 0 {
+                self.check_byte_quota_locked(&inner, fresh)?;
+            }
             self.reserve_slots_locked(&mut inner, ops);
             // The id reservations and the queue position are fixed in this
             // one critical section: together they are the log order. The

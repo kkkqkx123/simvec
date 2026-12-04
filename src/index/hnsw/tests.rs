@@ -688,8 +688,10 @@ pub(super) fn test_iterative_scan_tuple_budget_truncates() {
 #[test]
 pub(super) fn test_concurrent_insert_and_probe_exercises_version_reload() {
     // Writers keep mutating adjacency lists while a reader hammers the
-    // probe path; the reader's version double-read protocol must detect
-    // at least one concurrent mutation and reload the neighborhood.
+    // probe path; the concurrent phase must stay correct under that overlap.
+    // The reload branch itself is then exercised deterministically by
+    // injecting a version change between the two snapshots, so the assertion
+    // no longer depends on hitting a scheduler-timing window.
     let base = blobs(30);
     let mut vectors: Vec<Vec<f32>> = base.iter().map(|(v, _)| v.clone()).collect();
     // Extra slots inserted by the writer threads, clustered on blob 1 so
@@ -720,18 +722,13 @@ pub(super) fn test_concurrent_insert_and_probe_exercises_version_reload() {
 
     let first_extra = base.len() as u32;
     let total_slots = vectors.len();
-    // One writer/reader overlap may miss the tiny version-torn window on some
-    // schedules (the reload fires only when a mutation lands mid-copy of the
-    // exact node being read), so sample contention in bounded rounds with
-    // fresh slots per round and stop at the first observed reload. A broken
-    // double-read protocol would fail every round, so the regression power is
-    // kept while single-schedule flakiness is gone.
+    // Contention is sampled in bounded rounds with fresh slots per round:
+    // concurrent inserts must not panic or change the expected node count,
+    // while a real version change may or may not land mid-read on a given
+    // schedule. The deterministic injection below covers the reload branch.
     let extra = std::sync::Arc::new(extra);
     let mut inserted: u32 = 0;
     for _ in 0..ROUNDS {
-        if metrics.snapshot().search_version_reloads > 0 {
-            break;
-        }
         let round_base = first_extra + inserted;
         let round_off = inserted as usize;
         let round_extra = std::sync::Arc::clone(&extra);
@@ -784,6 +781,32 @@ pub(super) fn test_concurrent_insert_and_probe_exercises_version_reload() {
     }
 
     assert_eq!(index.node_count(), base.len() + inserted as usize);
+    // Force the double-read mismatch on a fresh probe, then reload the
+    // neighborhood and keep the same result contract as any other probe.
+    index
+        .inject_version_change
+        .store(true, std::sync::atomic::Ordering::Release);
+    let hits = index
+        .probe_candidates(
+            &[50.0; DIM],
+            8,
+            5,
+            &HnswSearchContext {
+                tombstones: Some(&all_live(total_slots)),
+                vectors: &crate::index::MmapVectorAccess::new(&mmaps, total_slots as u32, DIM),
+                segment_slots: total_slots as u32,
+                slot_base: 0,
+                filter_mask: None,
+                quant: None,
+                query_norm: None,
+            },
+        )
+        .unwrap();
+    assert!(hits.iter().all(|(_, slot)| (*slot as usize) < total_slots));
+    assert!(
+        !index.inject_version_change.load(std::sync::atomic::Ordering::Acquire),
+        "injected version change must be consumed by the reload path"
+    );
     assert!(
         metrics.snapshot().search_version_reloads > 0,
         "write/read contention must exercise the version double-read reload path"

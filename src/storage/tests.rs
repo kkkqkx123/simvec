@@ -1563,6 +1563,42 @@ fn test_max_points_cap_rejects_write_and_keeps_data() {
     assert_eq!(hits.len(), 4, "existing points must stay searchable");
 }
 
+/// Byte quotas are a second admission contract: a hard overuse fails with
+/// `InsufficientSpace` before it is logged, a soft overuse warns and still
+/// succeeds, and both survive reopen with the data intact. The estimate
+/// already covers a full payload page, so tiny quotas trigger immediately.
+#[test]
+fn test_byte_quota_soft_warns_hard_rejects() {
+    let dir = tempfile::tempdir().unwrap();
+    let soft_dir = dir.path().join("col_quota_soft");
+    let soft_cfg = config(2).with_soft_bytes(1);
+    let soft_store = CollectionStore::create(&soft_dir, "col_quota_soft", &soft_cfg).unwrap();
+    upsert_logged(&soft_store, &VectorPoint::new(0, vec![0.0, 0.5]));
+    let status = soft_store.maintenance_status();
+    assert_eq!(status.quota_soft_bytes, Some(1));
+    assert_eq!(status.quota_hard_bytes, None);
+    assert!(status.quota_soft_exceeded, "tiny soft quota must be crossed");
+    assert_eq!(soft_store.count(), 1);
+    soft_store.checkpoint().unwrap();
+    drop(soft_store);
+    let reopened = CollectionStore::open(&soft_dir).unwrap();
+    assert_eq!(reopened.meta().soft_bytes, Some(1));
+    assert_eq!(reopened.count(), 1);
+    let hard_dir = dir.path().join("col_quota_hard");
+    let hard_cfg = config(2).with_max_bytes(1);
+    let hard_store = CollectionStore::create(&hard_dir, "col_quota_hard", &hard_cfg).unwrap();
+    let err = upsert_logged_result(&hard_store, &VectorPoint::new(0, vec![0.0, 0.5])).unwrap_err();
+    assert!(
+        matches!(err, VectorSearchError::InsufficientSpace { .. }),
+        "unexpected error: {err}"
+    );
+    assert_eq!(hard_store.count(), 0);
+    drop(hard_store);
+    let reopened = CollectionStore::open(&hard_dir).unwrap();
+    assert_eq!(reopened.meta().max_bytes, Some(1));
+    assert_eq!(reopened.count(), 0);
+}
+
 /// The bulk of a checkpoint (payload pages, tracker, `keys.bin`,
 /// `vectors.bin`, tombstone table) must run *without* the store write lock:
 /// holding it across those fsyncs freezes readers as well as writers.

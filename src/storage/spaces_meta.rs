@@ -113,6 +113,12 @@ pub(crate) struct SpacesManifest {
     /// Admission cap mirrored from the collection configuration.
     #[serde(default)]
     pub max_points: Option<u64>,
+    /// Soft byte quota mirrored from the collection configuration.
+    #[serde(default)]
+    pub soft_bytes: Option<u64>,
+    /// Hard byte quota mirrored from the collection configuration.
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
 }
 
 impl SpacesManifest {
@@ -132,6 +138,8 @@ impl SpacesManifest {
             spaces,
             space_order,
             max_points,
+            soft_bytes: None,
+            max_bytes: None,
         }
     }
 

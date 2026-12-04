@@ -381,6 +381,11 @@ pub(crate) struct HnswIndex {
     /// Load always derives inbound edges from the persisted forward lists;
     /// the counter makes that degradation visible.
     reverse_rebuilds: AtomicU64,
+    /// Test-only: bump the version of the next visited node between the two
+    /// version snapshots so the reload branch is deterministic rather than
+    /// dependent on scheduler timing.
+    #[cfg(test)]
+    pub(super) inject_version_change: std::sync::atomic::AtomicBool,
 }
 
 impl HnswIndex {
@@ -410,6 +415,8 @@ impl HnswIndex {
             healed_nodes: AtomicU64::new(0),
             healed_edges: AtomicU64::new(0),
             reverse_rebuilds: AtomicU64::new(0),
+            #[cfg(test)]
+            inject_version_change: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

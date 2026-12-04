@@ -842,13 +842,90 @@ impl Postings {
             .unwrap_or(0)
     }
 
-    /// Materialize one term's postings into a cursor with a reliable upper
-    /// bound on the next weight. Used by the top-k pruning path.
+    /// Stream one term's postings with a reliable upper bound on the next
+    /// weight. Used by the top-k pruning path.
+    ///
+    /// Unlike `visit`, this never materializes the whole posting list: each
+    /// checkpointed record is CRC-checked and block-indexed upfront (one small
+    /// metadata per 128-entry block) and entries are decoded one block at a
+    /// time, merged across records, segments and the pending window in slot
+    /// order. Retained allocation is bounded by the block size times the
+    /// number of sources instead of scaling with document frequency; the
+    /// emitted sequence, skip behavior and remaining-weight bound match the
+    /// old materialized cursor exactly.
     pub fn cursor(&self, term: u32) -> PostingCursor {
-        let mut entries = Vec::new();
-        self.visit(term, |slot, weight| entries.push((slot, weight)));
-        entries.sort_unstable_by_key(|(slot, _)| *slot);
-        PostingCursor::new(entries)
+        struct Source {
+            map: Arc<Mmap>,
+            start: usize,
+            len: usize,
+            params: WeightParams,
+        }
+        // Gather exactly the sources `visit` reads: per-segment pending plus
+        // the heap and mapped chains of the already-open bucket. Locks are
+        // released before any decode so a hot term never blocks writers.
+        let mut pending: Vec<(u32, f32)> = Vec::new();
+        let mut sources: Vec<Source> = Vec::new();
+        {
+            let segments = self.segments.lock();
+            for segment in segments.values() {
+                let state = segment.state.lock();
+                if let Some(list) = state.pending.get(&term) {
+                    pending.extend(list.iter().map(|p| (p.slot, p.weight)));
+                }
+                // Checkpointed chains: heap `dict` in MutableRam mode, mmap
+                // binary search in Mmap mode (cold open, no per-term heap
+                // entry). In Mmap mode a soft flush appends new chains to
+                // the heap `dict` while the older chain still lives in
+                // `dict_map`; both must be read. Same gathering as `visit`.
+                let mut chains: Vec<Chain> = Vec::new();
+                if let Some(heap) = state
+                    .dict
+                    .get(&bucket_of(term))
+                    .and_then(|terms| terms.get(&term))
+                {
+                    chains.extend_from_slice(heap);
+                }
+                if state.index_type == SparseIndexType::Mmap {
+                    if let Some(chain) = state.dict_map.as_ref().and_then(|m| m.find(term)) {
+                        chains.push(chain);
+                    }
+                }
+                if chains.is_empty() {
+                    continue;
+                }
+                let Some(bucket) = state.buckets.get(&bucket_of(term)) else {
+                    continue;
+                };
+                let Some(map) = bucket.map.as_ref() else {
+                    continue;
+                };
+                for chain in &chains {
+                    let start = chain.off as usize;
+                    let end = start.saturating_add(chain.len as usize);
+                    if end > map.len() {
+                        tracing::warn!(term, "posting record out of range; skipping");
+                        continue;
+                    }
+                    sources.push(Source {
+                        map: Arc::clone(map),
+                        start,
+                        len: chain.len as usize,
+                        params: state.params,
+                    });
+                }
+            }
+        }
+        let mut streams: Vec<TermStream> = Vec::new();
+        if !pending.is_empty() {
+            streams.push(TermStream::pending(pending));
+        }
+        for source in sources {
+            match RecordStream::open(source.map, source.start, source.len, source.params) {
+                Ok(stream) => streams.push(TermStream::Record(stream)),
+                Err(error) => tracing::warn!(term, error = %error, "posting record failed decode; skipping"),
+            }
+        }
+        PostingCursor { streams }
     }
 
     /// Visit every posting of `term`, both flushed and pending. Pending values
@@ -1076,63 +1153,496 @@ fn merge_chains(dir: &Path, state: &mut State) -> Result<()> {
     Ok(())
 }
 
-/// A materialized posting list with a cursor for top-k traversal.
-pub struct PostingCursor {
-    entries: Vec<(u32, f32)>,
-    pos: usize,
-    max_remaining: Vec<f32>,
+/// Per-block metadata from a record pre-walk: where the block starts, how
+/// many entries it holds, the slot chain state around it and its maximum
+/// decoded weight. Indexing blocks upfront bounds retained memory to one
+/// small metadata per 128-entry block instead of one entry per posting.
+#[derive(Debug, Clone, Copy)]
+struct BlockMeta {
+    /// Byte offset of the block header (`u16 len`, `u8 bits`) in the body.
+    off: usize,
+    /// Entries in this block.
+    len: usize,
+    /// Slot preceding this block's first delta (deltas chain across blocks).
+    prev_slot: u32,
+    /// Maximum decoded weight in this block.
+    max_weight: f32,
 }
 
-impl PostingCursor {
-    fn new(mut entries: Vec<(u32, f32)>) -> Self {
-        entries.sort_unstable_by_key(|(slot, _)| *slot);
-        let mut max_remaining = vec![0.0f32; entries.len()];
-        let mut running = 0.0f32;
-        for i in (0..entries.len()).rev() {
-            running = running.max(entries[i].1);
-            max_remaining[i] = running;
+/// Index one record's blocks without retaining entries: verifies the CRC and
+/// walks every block with the same checks in the same order as
+/// `decode_record`, keeping one small metadata per block. A corrupt record
+/// errors so the caller skips it whole, mirroring `visit`.
+fn index_record_blocks(
+    bytes: &[u8],
+    params: &WeightParams,
+) -> Result<(WeightEncoding, Vec<BlockMeta>)> {
+    #[cfg(test)]
+    BODY_READS.with(|cell| cell.set(cell.get() + 1));
+    if bytes.len() < RECORD_HEADER + 4 {
+        return Err(VectorSearchError::CorruptData(
+            "short posting record".into(),
+        ));
+    }
+    let (body, crc_bytes) = bytes.split_at(bytes.len() - 4);
+    let expected = u32::from_le_bytes(
+        crc_bytes
+            .try_into()
+            .map_err(|_| VectorSearchError::CorruptData("short posting crc".into()))?,
+    );
+    if crate::checksum::hash(body) != expected {
+        return Err(VectorSearchError::CorruptData(
+            "posting crc mismatch".into(),
+        ));
+    }
+    let count = u32::from_le_bytes(
+        body[4..8]
+            .try_into()
+            .map_err(|_| VectorSearchError::CorruptData("short posting count".into()))?,
+    ) as usize;
+    let encoding = WeightEncoding::from_tag(body[8])?;
+    let mut metas = Vec::new();
+    let mut pos = RECORD_HEADER;
+    let mut seen = 0usize;
+    let mut slot = 0u32;
+    while seen < count {
+        if pos + 3 > body.len() {
+            return Err(VectorSearchError::CorruptData(
+                "short posting block header".into(),
+            ));
         }
-        Self {
-            entries,
-            pos: 0,
-            max_remaining,
+        let block_len = u16::from_le_bytes(
+            body[pos..pos + 2]
+                .try_into()
+                .map_err(|_| VectorSearchError::CorruptData("short block len".into()))?,
+        ) as usize;
+        let block_off = pos;
+        pos += 2;
+        if block_len == 0 {
+            return Err(VectorSearchError::CorruptData("empty posting block".into()));
+        }
+        let bits = body[pos];
+        pos += 1;
+        if bits > 32 {
+            return Err(VectorSearchError::CorruptData(format!(
+                "invalid posting bit width {bits}"
+            )));
+        }
+        let packed_len = (block_len * bits as usize + 7) / 8;
+        if pos + packed_len > body.len() {
+            return Err(VectorSearchError::CorruptData(
+                "short bitpacked block".into(),
+            ));
+        }
+        let packed_base = pos;
+        pos += packed_len;
+        let weight_bytes = block_len * encoding.size();
+        if pos + weight_bytes > body.len() {
+            return Err(VectorSearchError::CorruptData("short weight block".into()));
+        }
+        let weight_base = pos;
+        let weight_size = encoding.size();
+        let prev_slot = slot;
+        let mut max_weight = f32::NEG_INFINITY;
+        // Inline LSB-first delta decode, same bit order as the writer: no
+        // per-block temporary, so the walk retains only block metadata.
+        for i in 0..block_len {
+            let mut delta = 0u32;
+            let base = i * bits as usize;
+            for bit in 0..bits as usize {
+                let p = base + bit;
+                // `packed_len` was bounds-checked above, so this is in range.
+                if body[packed_base + p / 8] & (1 << (p % 8)) != 0 {
+                    delta |= 1u32 << bit;
+                }
+            }
+            slot = slot
+                .checked_add(delta)
+                .ok_or_else(|| VectorSearchError::CorruptData("posting slot overflow".into()))?;
+            let chunk = &body[weight_base + i * weight_size..weight_base + (i + 1) * weight_size];
+            let weight = encoding.decode_weight(chunk, params)?;
+            max_weight = max_weight.max(weight);
+        }
+        pos += weight_bytes;
+        seen += block_len;
+        metas.push(BlockMeta {
+            off: block_off,
+            len: block_len,
+            prev_slot,
+            max_weight,
+        });
+    }
+    Ok((encoding, metas))
+}
+
+/// Decode one indexed block into `out`. The bytes were already validated by
+/// the pre-walk and are immutable, so this repeats the same decode and only
+/// fails defensively.
+fn decode_indexed_block(
+    body: &[u8],
+    meta: &BlockMeta,
+    encoding: WeightEncoding,
+    params: &WeightParams,
+    out: &mut [(u32, f32)],
+) -> Result<usize> {
+    let mut pos = meta.off;
+    let block_len = u16::from_le_bytes(
+        body.get(pos..pos + 2)
+            .ok_or_else(|| VectorSearchError::CorruptData("short block len".into()))?
+            .try_into()
+            .map_err(|_| VectorSearchError::CorruptData("short block len".into()))?,
+    ) as usize;
+    pos += 2;
+    if block_len != meta.len {
+        return Err(VectorSearchError::CorruptData(
+            "posting block changed under cursor".into(),
+        ));
+    }
+    let bits = *body
+        .get(pos)
+        .ok_or_else(|| VectorSearchError::CorruptData("short posting block header".into()))?;
+    pos += 1;
+    if bits > 32 {
+        return Err(VectorSearchError::CorruptData(format!(
+            "invalid posting bit width {bits}"
+        )));
+    }
+    let packed_len = (block_len * bits as usize + 7) / 8;
+    let packed = body
+        .get(pos..pos + packed_len)
+        .ok_or_else(|| VectorSearchError::CorruptData("short bitpacked block".into()))?;
+    pos += packed_len;
+    let weight_bytes = block_len * encoding.size();
+    let weights = body
+        .get(pos..pos + weight_bytes)
+        .ok_or_else(|| VectorSearchError::CorruptData("short weight block".into()))?;
+    // The writer caps blocks at `BLOCK_SIZE` and the pre-walk validated this
+    // record, so a larger block means bytes no encoder produced; staying
+    // bounded matters more than streaming the impossible.
+    if block_len > out.len() {
+        return Err(VectorSearchError::CorruptData(
+            "posting block exceeds cursor buffer".into(),
+        ));
+    }
+    let mut slot = meta.prev_slot;
+    let weight_size = encoding.size();
+    // Same inline LSB-first delta decode as the pre-walk: no temporary.
+    for i in 0..block_len {
+        let mut delta = 0u32;
+        let base = i * bits as usize;
+        for bit in 0..bits as usize {
+            let p = base + bit;
+            if packed[p / 8] & (1 << (p % 8)) != 0 {
+                delta |= 1u32 << bit;
+            }
+        }
+        slot = slot
+            .checked_add(delta)
+            .ok_or_else(|| VectorSearchError::CorruptData("posting slot overflow".into()))?;
+        let chunk = &weights[i * weight_size..(i + 1) * weight_size];
+        out[i] = (slot, encoding.decode_weight(chunk, params)?);
+    }
+    Ok(block_len)
+}
+
+/// One lazily decoded checkpointed record: blocks indexed upfront, entries
+/// decoded one 128-entry block at a time. The bucket mapping is held by `Arc`
+/// so the cursor needs no lock while streaming.
+struct RecordStream {
+    map: Arc<Mmap>,
+    start: usize,
+    body_len: usize,
+    encoding: WeightEncoding,
+    params: WeightParams,
+    blocks: Vec<BlockMeta>,
+    /// Suffix maximum of block maxima from each block onward (raw weights).
+    block_suffix_max: Vec<f32>,
+    next_block: usize,
+    buf: [(u32, f32); BLOCK_SIZE],
+    /// Suffix maximum within `buf` from each position onward (raw weights).
+    buf_rem_max: [f32; BLOCK_SIZE],
+    buf_len: usize,
+    buf_pos: usize,
+}
+
+impl RecordStream {
+    fn open(map: Arc<Mmap>, start: usize, len: usize, params: WeightParams) -> Result<Self> {
+        let bytes: &[u8] = &map[start..start + len];
+        let body_len = bytes.len().saturating_sub(4);
+        let (encoding, blocks) = index_record_blocks(bytes, &params)?;
+        let mut block_suffix_max = vec![f32::NEG_INFINITY; blocks.len()];
+        let mut running = f32::NEG_INFINITY;
+        for (i, meta) in blocks.iter().enumerate().rev() {
+            running = running.max(meta.max_weight);
+            block_suffix_max[i] = running;
+        }
+        let mut stream = Self {
+            map,
+            start,
+            body_len,
+            encoding,
+            params,
+            blocks,
+            block_suffix_max,
+            next_block: 0,
+            buf: [(0, 0.0); BLOCK_SIZE],
+            buf_rem_max: [f32::NEG_INFINITY; BLOCK_SIZE],
+            buf_len: 0,
+            buf_pos: 0,
+        };
+        stream.fill_buf()?;
+        Ok(stream)
+    }
+
+    fn fill_buf(&mut self) -> Result<()> {
+        self.buf_len = 0;
+        self.buf_pos = 0;
+        if self.next_block >= self.blocks.len() {
+            return Ok(());
+        }
+        let meta = self.blocks[self.next_block];
+        let body: &[u8] = &self.map[self.start..self.start + self.body_len];
+        let n = decode_indexed_block(body, &meta, self.encoding, &self.params, &mut self.buf)?;
+        self.next_block += 1;
+        let mut running = f32::NEG_INFINITY;
+        for i in (0..n).rev() {
+            running = running.max(self.buf[i].1);
+            self.buf_rem_max[i] = running;
+        }
+        self.buf_len = n;
+        Ok(())
+    }
+
+    fn head(&self) -> Option<(u32, f32)> {
+        if self.buf_pos < self.buf_len {
+            Some(self.buf[self.buf_pos])
+        } else {
+            None
         }
     }
 
+    fn advance(&mut self) {
+        if self.buf_pos < self.buf_len {
+            self.buf_pos += 1;
+        }
+        if self.buf_pos >= self.buf_len {
+            // Blocks were validated upfront and bytes are immutable, so a
+            // decode failure here is impossible; exhaust defensively.
+            self.fill_buf().unwrap_or_else(|_| {
+                self.next_block = self.blocks.len();
+            });
+        }
+    }
+
+    /// Raw maximum weight over everything not yet emitted.
+    fn remaining_max(&self) -> f32 {
+        let mut best = f32::NEG_INFINITY;
+        if self.buf_pos < self.buf_len {
+            best = best.max(self.buf_rem_max[self.buf_pos]);
+        }
+        if self.next_block < self.block_suffix_max.len() {
+            best = best.max(self.block_suffix_max[self.next_block]);
+        }
+        best
+    }
+
+    fn skip_to(&mut self, id: u32) {
+        // Linear block walk: blocks and in-block slots are ascending, so
+        // draining entries below `id` block by block always lands on the
+        // first slot >= `id`, including duplicates spanning blocks.
+        loop {
+            if self.buf_pos >= self.buf_len {
+                if self.next_block >= self.blocks.len() {
+                    return;
+                }
+                if self.fill_buf().is_err() {
+                    self.next_block = self.blocks.len();
+                    return;
+                }
+                if self.buf_len == 0 {
+                    return;
+                }
+            }
+            while self.buf_pos < self.buf_len && self.buf[self.buf_pos].0 < id {
+                self.buf_pos += 1;
+            }
+            if self.buf_pos < self.buf_len {
+                return;
+            }
+            // Buffer drained without reaching `id`: decode the next block.
+        }
+    }
+
+    fn remaining_len(&self) -> usize {
+        let mut n = self.buf_len.saturating_sub(self.buf_pos);
+        for meta in self.blocks.iter().skip(self.next_block) {
+            n += meta.len;
+        }
+        n
+    }
+}
+
+/// The pending window of one term: small and transient, so it stays a sorted
+/// vector with a suffix-maximum array instead of block streaming.
+struct PendingStream {
+    entries: Vec<(u32, f32)>,
+    suffix_max: Vec<f32>,
+    pos: usize,
+}
+
+impl PendingStream {
+    fn new(mut entries: Vec<(u32, f32)>) -> Self {
+        entries.sort_unstable_by_key(|(slot, _)| *slot);
+        let mut suffix_max = vec![f32::NEG_INFINITY; entries.len()];
+        let mut running = f32::NEG_INFINITY;
+        for (i, entry) in entries.iter().enumerate().rev() {
+            running = running.max(entry.1);
+            suffix_max[i] = running;
+        }
+        Self {
+            entries,
+            suffix_max,
+            pos: 0,
+        }
+    }
+
+    fn head(&self) -> Option<(u32, f32)> {
+        self.entries.get(self.pos).copied()
+    }
+
+    fn advance(&mut self) {
+        if self.pos < self.entries.len() {
+            self.pos += 1;
+        }
+    }
+
+    fn remaining_max(&self) -> f32 {
+        self.suffix_max.get(self.pos).copied().unwrap_or(f32::NEG_INFINITY)
+    }
+
+    fn skip_to(&mut self, id: u32) {
+        while self.pos < self.entries.len() && self.entries[self.pos].0 < id {
+            self.pos += 1;
+        }
+    }
+}
+
+/// One ascending source inside a term cursor.
+enum TermStream {
+    Pending(PendingStream),
+    Record(RecordStream),
+}
+
+impl TermStream {
+    fn pending(entries: Vec<(u32, f32)>) -> Self {
+        Self::Pending(PendingStream::new(entries))
+    }
+
+    fn head(&self) -> Option<(u32, f32)> {
+        match self {
+            Self::Pending(stream) => stream.head(),
+            Self::Record(stream) => stream.head(),
+        }
+    }
+
+    fn advance(&mut self) {
+        match self {
+            Self::Pending(stream) => stream.advance(),
+            Self::Record(stream) => stream.advance(),
+        }
+    }
+
+    fn remaining_max(&self) -> f32 {
+        match self {
+            Self::Pending(stream) => stream.remaining_max(),
+            Self::Record(stream) => stream.remaining_max(),
+        }
+    }
+
+    fn skip_to(&mut self, id: u32) {
+        match self {
+            Self::Pending(stream) => stream.skip_to(id),
+            Self::Record(stream) => stream.skip_to(id),
+        }
+    }
+
+    fn remaining_len(&self) -> usize {
+        match self {
+            Self::Pending(stream) => stream.entries.len().saturating_sub(stream.pos),
+            Self::Record(stream) => stream.remaining_len(),
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.head().is_none()
+    }
+}
+
+/// A streaming posting list with a cursor for top-k traversal.
+///
+/// Entries are yielded in ascending slot order across the pending window and
+/// every checkpointed record; duplicates (same slot in several sources) are
+/// emitted once per occurrence, exactly as the old materialized scan did.
+pub struct PostingCursor {
+    streams: Vec<TermStream>,
+}
+
+impl PostingCursor {
     /// Skip to the first posting with slot >= `id`.
     #[allow(dead_code)]
     pub fn skip_to(&mut self, id: u32) {
-        while self.pos < self.entries.len() && self.entries[self.pos].0 < id {
-            self.pos += 1;
+        for stream in &mut self.streams {
+            stream.skip_to(id);
         }
     }
 
     /// Next `(slot, weight)` in ascending slot order.
     pub fn next(&mut self) -> Option<(u32, f32)> {
-        let item = self.entries.get(self.pos).copied();
-        if item.is_some() {
-            self.pos += 1;
+        let mut best: Option<usize> = None;
+        for (i, stream) in self.streams.iter().enumerate() {
+            match (stream.head(), best) {
+                (Some(_), None) => best = Some(i),
+                (Some((slot, _)), Some(b)) => {
+                    if slot < self.streams[b].head().map_or(u32::MAX, |(s, _)| s) {
+                        best = Some(i);
+                    }
+                }
+                _ => {}
+            }
         }
+        let i = best?;
+        let item = self.streams[i].head();
+        self.streams[i].advance();
         item
     }
 
     /// Reliable upper bound on the weight of any remaining posting. Stored
     /// weights are exact after decode (F16 is rounded once at write time), so
-    /// this bound is safe for pruning.
+    /// this bound is safe for pruning. Matches the old suffix-maximum bound:
+    /// the global floor stays 0.0, so an all-negative remainder still
+    /// reports 0.0 exactly as before.
     pub fn max_next_weight(&self) -> f32 {
-        self.max_remaining.get(self.pos).copied().unwrap_or(0.0)
+        let mut best = f32::NEG_INFINITY;
+        for stream in &self.streams {
+            best = best.max(stream.remaining_max());
+        }
+        if best == f32::NEG_INFINITY {
+            0.0
+        } else {
+            best.max(0.0)
+        }
     }
 
     /// Remaining posting count.
     #[allow(dead_code)]
     pub fn len(&self) -> usize {
-        self.entries.len().saturating_sub(self.pos)
+        self.streams.iter().map(|stream| stream.remaining_len()).sum()
     }
 
     /// Whether no postings remain.
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.streams.iter().all(|stream| stream.exhausted())
     }
 }
 
@@ -2191,8 +2701,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_exposes_reliable_max_next_weight_and_skip_to() {
-        let dir = tempfile::tempdir().unwrap();
+    fn cursor_exposes_reliable_max_next_weight_and_skip_to() {        let dir = tempfile::tempdir().unwrap();
         let postings = open(dir.path(), None);
         postings.index(0, &[1], &[1.0]).unwrap();
         postings.index(1, &[1], &[5.0]).unwrap();
@@ -2203,6 +2712,85 @@ mod tests {
         assert_eq!(cursor.next(), Some((2, 3.0)));
         assert_eq!(cursor.max_next_weight(), 0.0);
         assert!(cursor.is_empty());
+    }
+
+    #[test]
+    fn cursor_streams_match_visit_across_blocks_chains_and_segments() {
+        // Enough postings to span several 128-entry blocks, split into two
+        // flushed chains (two records for the same term) plus a pending tail,
+        // with one slot in the second physical segment.
+        let dir = tempfile::tempdir().unwrap();
+        let postings = open(dir.path(), None);
+        for slot in (0..300u32).step_by(3) {
+            let weight = 1.0 + (slot % 7) as f32 * 0.5;
+            postings.index(slot, &[42], &[weight]).unwrap();
+        }
+        postings.flush(None).unwrap();
+        for slot in (1..300u32).step_by(3) {
+            let weight = 2.0 + (slot % 5) as f32 * 0.25;
+            postings.index(slot, &[42], &[weight]).unwrap();
+        }
+        postings.flush(None).unwrap();
+        // Pending tail (never flushed) and a second-segment slot.
+        for slot in (2..60u32).step_by(3) {
+            postings.index(slot, &[42], &[9.0]).unwrap();
+        }
+        postings.index(SEGMENT_SLOTS + 4, &[42], &[7.0]).unwrap();
+        let mut expected = collect(&postings, 42);
+        expected.sort_unstable_by_key(|(slot, _)| *slot);
+        let mut cursor = postings.cursor(42);
+        assert_eq!(cursor.len(), expected.len());
+        // The bound must equal the old suffix-maximum bound at every step.
+        let remaining = expected.clone();
+        let mut drained = Vec::new();
+        while let Some(item) = cursor.next() {
+            drained.push(item);
+            let pos = drained.len();
+            let tail_max = remaining[pos..]
+                .iter()
+                .map(|(_, w)| *w)
+                .fold(f32::NEG_INFINITY, f32::max)
+                .max(0.0);
+            assert_eq!(cursor.max_next_weight(), tail_max);
+            assert_eq!(cursor.len(), remaining.len() - pos);
+        }
+        assert_eq!(drained, expected);
+        assert!(cursor.is_empty());
+    }
+
+    #[test]
+    fn cursor_skip_to_matches_linear_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let postings = open(dir.path(), None);
+        for slot in (0..400u32).step_by(5) {
+            postings.index(slot, &[7], &[slot as f32 * 0.01 + 1.0]).unwrap();
+        }
+        postings.flush(None).unwrap();
+        for slot in (2..400u32).step_by(5) {
+            postings.index(slot, &[7], &[slot as f32 * 0.01 + 2.0]).unwrap();
+        }
+        let mut expected = collect(&postings, 7);
+        expected.sort_unstable_by_key(|(slot, _)| *slot);
+        for probe in [0u32, 1, 7, 150, 301, 399, 400, 10_000] {
+            let mut cursor = postings.cursor(7);
+            cursor.skip_to(probe);
+            let mut got = Vec::new();
+            while let Some(item) = cursor.next() {
+                got.push(item);
+            }
+            let want: Vec<(u32, f32)> = expected
+                .iter()
+                .copied()
+                .filter(|(slot, _)| *slot >= probe)
+                .collect();
+            assert_eq!(got, want, "skip_to({probe}) diverged");
+        }
+        // Unknown term streams nothing.
+        let mut cursor = postings.cursor(999);
+        assert_eq!(cursor.next(), None);
+        assert_eq!(cursor.max_next_weight(), 0.0);
+        assert!(cursor.is_empty());
+        assert_eq!(cursor.len(), 0);
     }
 
     fn mmap(dir: &Path, lsn: Option<u64>) -> Postings {

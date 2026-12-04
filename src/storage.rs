@@ -825,6 +825,7 @@ impl CollectionStore {
 
     /// Durable segment water marks and the last maintenance failure.
     pub fn maintenance_status(&self) -> crate::types::MaintenanceStatus {
+        let quota_used = self.memory_estimate();
         let inner = self.inner.read();
         let error = self.maintenance_error();
         let segment_slots = inner.meta.segment_slots;
@@ -851,6 +852,13 @@ impl CollectionStore {
             error,
             segments,
             by_space: std::collections::BTreeMap::new(),
+            quota_used_bytes: quota_used,
+            quota_soft_bytes: inner.meta.soft_bytes,
+            quota_hard_bytes: inner.meta.max_bytes,
+            quota_soft_exceeded: inner
+                .meta
+                .soft_bytes
+                .is_some_and(|soft| quota_used > soft),
         }
     }
 

@@ -219,6 +219,15 @@ simvec_apply_txn <- function(engine, ops) {
 }
 
 #' @export
+simvec_update_named_vectors <- function(engine, collection, id, vectors) {
+  check_engine(engine)
+  res <- .Call(C_simvec_update_named_vectors, engine$ptr,
+    tostring(collection, "collection"), tostring(id, "id"),
+    to_json_or_null(vectors))
+  raise_if_failed(res)
+}
+
+#' @export
 simvec_create_payload_index <- function(engine, collection, field, schema) {
   check_engine(engine)
   res <- .Call(C_simvec_create_payload_index, engine$ptr,

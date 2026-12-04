@@ -108,6 +108,7 @@ impl CollectionStore {
         // no distance mapping) at creation time instead of on the first write,
         // where the collection would already exist on disk.
         config.validate_element_types()?;
+        config.validate_quota()?;
         if config.max_points == Some(0) {
             return Err(VectorSearchError::InvalidConfig(
                 "max_points must be >= 1 when set".to_string(),
@@ -135,6 +136,8 @@ impl CollectionStore {
         meta.quantization_config = config.quantization_config.clone();
         // Persist the admission cap so it survives reopen.
         meta.max_points = config.max_points;
+        meta.soft_bytes = config.soft_bytes;
+        meta.max_bytes = config.max_bytes;
         // Remote-only layout flags round-trip through meta.bin so collection
         // info and re-created requests stay byte-identical with the original.
         meta.vectors_on_disk = config.vectors_on_disk;

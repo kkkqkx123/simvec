@@ -230,6 +230,8 @@ pub struct Metrics {
 
     checkpoints: AtomicU64,
     checkpoint_latency: PowerLatencyHistogram,
+    quota_soft_hits: AtomicU64,
+    quota_hard_rejects: AtomicU64,
 
     /// WAL batch flushes. Paired with `wal_txns_flushed` this is the group
     /// size: a ratio above 1 means concurrent writers shared an fsync.
@@ -364,6 +366,16 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record one soft quota crossing (warn only, write still succeeds).
+    pub fn record_quota_soft_hit(&self) {
+        self.quota_soft_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one hard quota rejection (growth refused).
+    pub fn record_quota_hard_reject(&self) {
+        self.quota_hard_rejects.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record one committed WAL checkpoint (derived files flushed and the log
     /// truncated).
     pub fn record_checkpoint(&self, elapsed: Duration) {
@@ -432,6 +444,8 @@ impl Metrics {
 
             checkpoints: self.checkpoints.load(Ordering::Relaxed),
             checkpoint: self.checkpoint_latency.summary(),
+            quota_soft_hits: self.quota_soft_hits.load(Ordering::Relaxed),
+            quota_hard_rejects: self.quota_hard_rejects.load(Ordering::Relaxed),
 
             wal_flushes: self.wal_flushes.load(Ordering::Relaxed),
             wal_txns_flushed: self.wal_txns_flushed.load(Ordering::Relaxed),
@@ -504,6 +518,10 @@ pub struct MetricsSnapshot {
     // WAL checkpoints.
     pub checkpoints: u64,
     pub checkpoint: LatencySummary,
+    /// Soft quota crossings observed (writes still succeeded).
+    pub quota_soft_hits: u64,
+    /// Hard quota rejections observed (growth refused).
+    pub quota_hard_rejects: u64,
 
     // Commit queue.
     /// WAL batch flushes. Compare with `wal_txns_flushed` for the group size.

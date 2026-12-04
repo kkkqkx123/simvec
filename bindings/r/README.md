@@ -30,7 +30,7 @@ Function names are snake case and map one-to-one onto the C API:
 |---|---|
 | `simvec_create_collection` / `simvec_delete_collection` / `simvec_collection_exists` / `simvec_list_collections` / `simvec_collection_info` / `simvec_collection_config` | `simvec_create_collection` et al |
 | `simvec_upsert` / `simvec_upsert_batch` / `simvec_delete` / `simvec_delete_batch` / `simvec_delete_by_filter` | `simvec_upsert` et al |
-| `simvec_set_payload` / `simvec_merge_payload` / `simvec_set_payload_field` / `simvec_apply_txn` / `simvec_delete_payload_keys` | `simvec_set_payload` et al |
+| `simvec_set_payload` / `simvec_merge_payload` / `simvec_set_payload_field` / `simvec_update_named_vectors` / `simvec_apply_txn` / `simvec_delete_payload_keys` | `simvec_set_payload` et al |
 | `simvec_create_payload_index` / `simvec_delete_payload_index` / `simvec_list_payload_indexes` | `simvec_create_payload_index` et al |
 | `simvec_search` / `simvec_search_vector` / `simvec_get` / `simvec_count` / `simvec_scroll` | `simvec_search` et al |
 | `simvec_build_index` / `simvec_build_quantization` / `simvec_has_index` / `simvec_has_quantization` / `simvec_drop_index` / `simvec_drop_published_index` / `simvec_compact` / `simvec_drain_pending` / `simvec_collection_metrics` / `simvec_run_maintenance_sweep` | `simvec_build_*` et al |

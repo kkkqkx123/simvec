@@ -328,6 +328,8 @@ impl VectorEngine for LocalVectorEngine {
             config.vectors = named.spaces();
             config.index = crate::types::IndexConfig::Flat;
             config.max_points = named.max_points();
+            config.soft_bytes = named.soft_bytes();
+            config.max_bytes = named.max_bytes();
             return Some(IndexMetadata {
                 name: name.to_string(),
                 config,
@@ -345,6 +347,8 @@ impl VectorEngine for LocalVectorEngine {
             }
             config.index = crate::types::IndexConfig::Flat;
             config.max_points = kind.max_points();
+            config.soft_bytes = kind.soft_bytes();
+            config.max_bytes = kind.max_bytes();
             return Some(IndexMetadata {
                 name: name.to_string(),
                 config,
@@ -357,6 +361,9 @@ impl VectorEngine for LocalVectorEngine {
         let meta = store.meta();
         let mut config = CollectionConfig::new(meta.vector_size, meta.distance);
         config.index = meta.index.clone();
+        config.max_points = meta.max_points;
+        config.soft_bytes = meta.soft_bytes;
+        config.max_bytes = meta.max_bytes;
         if meta.quantization_config.is_some() {
             config.quantization_config = meta.quantization_config.clone();
         }

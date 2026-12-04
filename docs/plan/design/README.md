@@ -17,7 +17,7 @@
 
 配套（历史基线而非事实源，已归档删除，当前可执行输入见上层目录）：
 - `../named-multi-sparse-remaining-plan.md`（当前剩余任务与修改方案）
-- `../analysis/named-multi-sparse-comparison.md` 与 `../analysis/named-multi-sparse-issue-list.md`（基线证据，不回填）
+- `../../analysis/named-multi-sparse-comparison.md` 与 `../../analysis/named-multi-sparse-issue-list.md`（基线证据，不回填）
 
 ## 2. 全局设计原则（不可协商）
 

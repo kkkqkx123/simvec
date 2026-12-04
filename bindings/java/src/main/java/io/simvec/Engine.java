@@ -255,6 +255,11 @@ public final class Engine implements AutoCloseable {
         check(NativeLib.nSetPayloadField(h, utf8(collection), utf8(id), utf8(key), json(value)), h);
     }
 
+    public synchronized void updateNamedVectors(String collection, String id, Object vectors) {
+        long h = requireOpen();
+        check(NativeLib.nUpdateNamedVectors(h, utf8(collection), utf8(id), json(vectors)), h);
+    }
+
     public synchronized void applyTxn(Object ops) {
         long h = requireOpen();
         check(NativeLib.nApplyTxn(h, json(ops)), h);

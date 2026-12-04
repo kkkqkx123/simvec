@@ -182,6 +182,9 @@ final class NativeLib {
     static native int nSetPayloadField(long handle, byte[] collection, byte[] id, byte[] key,
             byte[] valueJson);
 
+    static native int nUpdateNamedVectors(long handle, byte[] collection, byte[] id,
+            byte[] vectorsJson);
+
     static native int nApplyTxn(long handle, byte[] opsJson);
 
     static native int nPromoteTempCollection(long handle, byte[] live, byte[] temp, byte[] backupSuffix);

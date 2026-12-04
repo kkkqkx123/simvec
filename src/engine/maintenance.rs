@@ -90,6 +90,8 @@ impl LocalVectorEngine {
                 .map(|s| s.persisted_lsn)
                 .max()
                 .unwrap_or(0);
+            let used = named.quota_used_bytes();
+            let soft = named.soft_bytes();
             return Ok(crate::types::MaintenanceStatus {
                 healthy: !named.is_poisoned(),
                 persisted_lsn: lsn,
@@ -98,6 +100,10 @@ impl LocalVectorEngine {
                 error: named.maintenance_error(),
                 segments: Vec::new(),
                 by_space,
+                quota_used_bytes: used,
+                quota_soft_bytes: soft,
+                quota_hard_bytes: named.max_bytes(),
+                quota_soft_exceeded: soft.is_some_and(|s| used > s),
             });
         }
         if let Some(kind) = self.kind_store(collection)? {
@@ -107,6 +113,8 @@ impl LocalVectorEngine {
                 .map(|s| s.persisted_lsn)
                 .max()
                 .unwrap_or(0);
+            let used = kind.quota_used_bytes();
+            let soft = kind.soft_bytes();
             return Ok(crate::types::MaintenanceStatus {
                 healthy: !kind.is_poisoned(),
                 persisted_lsn: lsn,
@@ -115,6 +123,10 @@ impl LocalVectorEngine {
                 error: kind.maintenance_error(),
                 segments: Vec::new(),
                 by_space,
+                quota_used_bytes: used,
+                quota_soft_bytes: soft,
+                quota_hard_bytes: kind.max_bytes(),
+                quota_soft_exceeded: soft.is_some_and(|s| used > s),
             });
         }
         Ok(self.store(collection)?.maintenance_status())

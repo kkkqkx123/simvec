@@ -57,6 +57,8 @@ SEXP C_simvec_run_maintenance_sweep(SEXP r_handle);
 SEXP C_simvec_set_payload_field(SEXP r_handle, SEXP r_collection, SEXP r_id,
                                 SEXP r_key, SEXP r_value);
 SEXP C_simvec_apply_txn(SEXP r_handle, SEXP r_ops);
+SEXP C_simvec_update_named_vectors(SEXP r_handle, SEXP r_collection, SEXP r_id,
+                                   SEXP r_vectors);
 SEXP C_simvec_promote_temp_collection(SEXP r_handle, SEXP r_live, SEXP r_temp,
                                       SEXP r_suffix);
 SEXP C_simvec_restore_promote_backup(SEXP r_handle, SEXP r_live);
@@ -113,6 +115,7 @@ static const R_CallMethodDef call_defs[] = {
     {"C_simvec_run_maintenance_sweep", (DL_FUNC)&C_simvec_run_maintenance_sweep, 1},
     {"C_simvec_set_payload_field", (DL_FUNC)&C_simvec_set_payload_field, 5},
     {"C_simvec_apply_txn", (DL_FUNC)&C_simvec_apply_txn, 2},
+    {"C_simvec_update_named_vectors", (DL_FUNC)&C_simvec_update_named_vectors, 4},
     {"C_simvec_promote_temp_collection", (DL_FUNC)&C_simvec_promote_temp_collection, 4},
     {"C_simvec_restore_promote_backup", (DL_FUNC)&C_simvec_restore_promote_backup, 2},
     {"C_simvec_list_temp_collections", (DL_FUNC)&C_simvec_list_temp_collections, 1},

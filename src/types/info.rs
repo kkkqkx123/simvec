@@ -66,6 +66,15 @@ pub struct CollectionInfo {
     /// pointer table, directory files, ANN graph and the current WAL), so
     /// callers can judge whether a collection fits the host before writing.
     pub memory_bytes: u64,
+    /// Soft byte quota mirrored from config. `None` = no soft limit.
+    #[serde(default)]
+    pub quota_soft_bytes: Option<u64>,
+    /// Hard byte quota mirrored from config. `None` = no hard limit.
+    #[serde(default)]
+    pub quota_hard_bytes: Option<u64>,
+    /// Whether the current estimate has crossed the soft quota.
+    #[serde(default)]
+    pub quota_soft_exceeded: bool,
 }
 
 /// Durability state of one dense segment.
@@ -109,6 +118,18 @@ pub struct MaintenanceStatus {
     /// default so older consumers that ignore the field keep working.
     #[serde(default)]
     pub by_space: BTreeMap<String, SpaceStatus>,
+    /// Current byte estimate backing the quota check.
+    #[serde(default)]
+    pub quota_used_bytes: u64,
+    /// Soft byte quota mirrored from config. `None` = no soft limit.
+    #[serde(default)]
+    pub quota_soft_bytes: Option<u64>,
+    /// Hard byte quota mirrored from config. `None` = no hard limit.
+    #[serde(default)]
+    pub quota_hard_bytes: Option<u64>,
+    /// Whether the current estimate has crossed the soft quota.
+    #[serde(default)]
+    pub quota_soft_exceeded: bool,
 }
 
 /// Operational state of one space in a named/kind collection.

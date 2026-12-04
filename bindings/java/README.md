@@ -30,7 +30,7 @@ Method names follow Java camel case and map one-to-one onto the C API:
 |---|---|
 | `createCollection` / `deleteCollection` / `collectionExists` / `listCollections` / `collectionInfo` / `collectionConfig` | `simvec_create_collection` et al |
 | `upsert` / `upsertBatch` / `delete` / `deleteBatch` / `deleteByFilter` | `simvec_upsert` et al |
-| `setPayload` / `mergePayload` / `setPayloadField` / `applyTxn` / `deletePayloadKeys` | `simvec_set_payload` et al |
+| `setPayload` / `mergePayload` / `setPayloadField` / `updateNamedVectors` / `applyTxn` / `deletePayloadKeys` | `simvec_set_payload` et al |
 | `createPayloadIndex` / `deletePayloadIndex` / `listPayloadIndexes` | `simvec_create_payload_index` et al |
 | `search` / `searchVector` / `get` / `count` / `scroll` | `simvec_search` et al |
 | `buildIndex` / `buildQuantization` / `hasIndex` / `hasQuantization` / `dropIndex` / `dropPublishedIndex` / `compact` / `drainPending` / `collectionMetrics` / `runMaintenanceSweep` | `simvec_build_*` et al |
