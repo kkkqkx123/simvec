@@ -1,5 +1,5 @@
 diff --git a/cli/src/commands.rs b/cli/src/commands.rs
-index 35ba345..9627180 100644
+index 35ba345f504e944798057e58146949c7598a57d3..9627180591dd9a99aa1bc0b1a5f78d2bb1598d80 100644
 --- a/cli/src/commands.rs
 +++ b/cli/src/commands.rs
 @@ -79,9 +79,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
@@ -208,7 +208,7 @@ index 35ba345..9627180 100644
              Ok(())
          }
 diff --git a/cli/src/dto.rs b/cli/src/dto.rs
-index 3d69029..668a396 100644
+index 3d6902925ea09cc06683a6dc1acefafc8515bd76..668a39620b3b386bac1cbce8ede23aa605b60a78 100644
 --- a/cli/src/dto.rs
 +++ b/cli/src/dto.rs
 @@ -120,14 +120,8 @@ impl QueryDto {
@@ -229,7 +229,7 @@ index 3d69029..668a396 100644
  
  fn decode<T: DeserializeOwned>(command: &str, text: &str) -> Result<T> {
 diff --git a/cli/src/lib.rs b/cli/src/lib.rs
-index fe061c4..c428a9e 100644
+index fe061c45e4013bba78ed7f10ebc1456813f8992d..c428a9ea5b097d232e36d7c045c3dd4de0544cb3 100644
 --- a/cli/src/lib.rs
 +++ b/cli/src/lib.rs
 @@ -38,7 +38,9 @@ pub fn run(args: Vec<String>) -> i32 {
@@ -266,7 +266,7 @@ index fe061c4..c428a9e 100644
      Ok(Invocation::Run {
          path,
 diff --git a/cli/tests/smoke.rs b/cli/tests/smoke.rs
-index f87d831..bdf6db8 100644
+index f87d8310bfe33e2c41c0518f349fdf9c4bb18d08..bdf6db8ee75402e948247550e9814802e55ab07b 100644
 --- a/cli/tests/smoke.rs
 +++ b/cli/tests/smoke.rs
 @@ -24,7 +24,11 @@ fn one_shot_commands_cover_the_core_path() {
@@ -359,7 +359,7 @@ index f87d831..bdf6db8 100644
  
  #[test]
 diff --git a/src/c_api/read.rs b/src/c_api/read.rs
-index bc82af2..74f609b 100644
+index bc82af28905bc20b470406113ee41d3d8bf8dd16..74f609b8ed0e466172cb272145fe87ebbc3bdada 100644
 --- a/src/c_api/read.rs
 +++ b/src/c_api/read.rs
 @@ -321,15 +321,11 @@ pub unsafe extern "C" fn simvec_search_vector_ex(
@@ -417,7 +417,7 @@ index bc82af2..74f609b 100644
          }
 diff --git a/src/c_api/tests.rs b/src/c_api/tests.rs
 deleted file mode 100644
-index c1efa49..0000000
+index c1efa4974aacae34470fde0634b4326723184aa7..0000000000000000000000000000000000000000
 --- a/src/c_api/tests.rs
 +++ /dev/null
 @@ -1,1007 +0,0 @@
@@ -1430,7 +1430,7 @@ index c1efa49..0000000
 -}
 diff --git a/src/c_api/tests/lifecycle.rs b/src/c_api/tests/lifecycle.rs
 new file mode 100644
-index 0000000..1e6d3f9
+index 0000000000000000000000000000000000000000..1e6d3f9e827eac2e9644eb440a781bfd0ad53279
 --- /dev/null
 +++ b/src/c_api/tests/lifecycle.rs
 @@ -0,0 +1,186 @@
@@ -1622,7 +1622,7 @@ index 0000000..1e6d3f9
 +}
 diff --git a/src/c_api/tests/maintenance_status.rs b/src/c_api/tests/maintenance_status.rs
 new file mode 100644
-index 0000000..4c763ac
+index 0000000000000000000000000000000000000000..4c763aca7fd2a903310e99a63f1c2a1ba8187aab
 --- /dev/null
 +++ b/src/c_api/tests/maintenance_status.rs
 @@ -0,0 +1,80 @@
@@ -1708,7 +1708,7 @@ index 0000000..4c763ac
 +}
 diff --git a/src/c_api/tests/misuse.rs b/src/c_api/tests/misuse.rs
 new file mode 100644
-index 0000000..31cabd8
+index 0000000000000000000000000000000000000000..31cabd87daabd49993e521078accf3c3181946ff
 --- /dev/null
 +++ b/src/c_api/tests/misuse.rs
 @@ -0,0 +1,70 @@
@@ -1784,7 +1784,7 @@ index 0000000..31cabd8
 +}
 diff --git a/src/c_api/tests/mod.rs b/src/c_api/tests/mod.rs
 new file mode 100644
-index 0000000..1026a75
+index 0000000000000000000000000000000000000000..1026a7526104d0581ca302f9c5fe3574f60a1b1c
 --- /dev/null
 +++ b/src/c_api/tests/mod.rs
 @@ -0,0 +1,54 @@
@@ -1844,7 +1844,7 @@ index 0000000..1026a75
 +}
 diff --git a/src/c_api/tests/named.rs b/src/c_api/tests/named.rs
 new file mode 100644
-index 0000000..7a9b4e6
+index 0000000000000000000000000000000000000000..7a9b4e69b48d79f8c7cfba859f1ddfa2216bfbb4
 --- /dev/null
 +++ b/src/c_api/tests/named.rs
 @@ -0,0 +1,58 @@
@@ -1908,7 +1908,7 @@ index 0000000..7a9b4e6
 +}
 diff --git a/src/c_api/tests/search.rs b/src/c_api/tests/search.rs
 new file mode 100644
-index 0000000..1085fc1
+index 0000000000000000000000000000000000000000..1085fc1571cc664eb2888b22ae7edd937594bf0f
 --- /dev/null
 +++ b/src/c_api/tests/search.rs
 @@ -0,0 +1,509 @@
@@ -2423,7 +2423,7 @@ index 0000000..1085fc1
 +}
 diff --git a/src/c_api/tests/snapshot.rs b/src/c_api/tests/snapshot.rs
 new file mode 100644
-index 0000000..ce005cb
+index 0000000000000000000000000000000000000000..ce005cb2e67c22032664ded8c272d97a561b2d0e
 --- /dev/null
 +++ b/src/c_api/tests/snapshot.rs
 @@ -0,0 +1,80 @@
@@ -2508,7 +2508,7 @@ index 0000000..ce005cb
 +    }
 +}
 diff --git a/src/engine/maintenance.rs b/src/engine/maintenance.rs
-index 81453b7..f587f52 100644
+index 81453b79208d62e49a3b53868ae468d958352fe1..f587f5201ebe68d26d12aa8d1b43ed0b9b9a0406 100644
 --- a/src/engine/maintenance.rs
 +++ b/src/engine/maintenance.rs
 @@ -5,11 +5,18 @@ use std::sync::Arc;
@@ -3066,7 +3066,7 @@ index 81453b7..f587f52 100644
 +mod worker_tests;
 diff --git a/src/engine/maintenance/scheduler.rs b/src/engine/maintenance/scheduler.rs
 new file mode 100644
-index 0000000..6e424bb
+index 0000000000000000000000000000000000000000..6e424bbedfd0957393df1b11dd79a02a1a82a1fd
 --- /dev/null
 +++ b/src/engine/maintenance/scheduler.rs
 @@ -0,0 +1,486 @@
@@ -3558,7 +3558,7 @@ index 0000000..6e424bb
 +}
 diff --git a/src/engine/maintenance/worker_tests.rs b/src/engine/maintenance/worker_tests.rs
 new file mode 100644
-index 0000000..0d2de50
+index 0000000000000000000000000000000000000000..0d2de507962ae080a92928c5274df69c21449361
 --- /dev/null
 +++ b/src/engine/maintenance/worker_tests.rs
 @@ -0,0 +1,45 @@
@@ -3608,7 +3608,7 @@ index 0000000..0d2de50
 +    assert!(executing.lock().contains("b"));
 +}
 diff --git a/src/index/hnsw.rs b/src/index/hnsw.rs
-index b5cdc96..2fcc47d 100644
+index b5cdc96d17253f06fad367a7b1e4d85fea43f2fd..2fcc47de3f56260f975d392afbb87aae89a89e6f 100644
 --- a/src/index/hnsw.rs
 +++ b/src/index/hnsw.rs
 @@ -623,5 +623,5 @@ impl HnswIndex {
@@ -3620,7 +3620,7 @@ index b5cdc96..2fcc47d 100644
  mod tests;
 diff --git a/src/index/hnsw/tests.rs b/src/index/hnsw/tests.rs
 deleted file mode 100644
-index 3bbb391..0000000
+index 3bbb391d905aaf5de415bfa28c389ecd18cccf10..0000000000000000000000000000000000000000
 --- a/src/index/hnsw/tests.rs
 +++ /dev/null
 @@ -1,906 +0,0 @@
@@ -4532,7 +4532,7 @@ index 3bbb391..0000000
 -}
 diff --git a/src/index/hnsw/tests/build.rs b/src/index/hnsw/tests/build.rs
 new file mode 100644
-index 0000000..a1087b2
+index 0000000000000000000000000000000000000000..a1087b2037e3f29231fe1d0de7a057e09b3be6a6
 --- /dev/null
 +++ b/src/index/hnsw/tests/build.rs
 @@ -0,0 +1,398 @@
@@ -4936,7 +4936,7 @@ index 0000000..a1087b2
 +}
 diff --git a/src/index/hnsw/tests/heal.rs b/src/index/hnsw/tests/heal.rs
 new file mode 100644
-index 0000000..502c5ec
+index 0000000000000000000000000000000000000000..502c5ecbfabe362e07f7dde0c5f496d606e5568c
 --- /dev/null
 +++ b/src/index/hnsw/tests/heal.rs
 @@ -0,0 +1,93 @@
@@ -5035,7 +5035,7 @@ index 0000000..502c5ec
 +}
 diff --git a/src/index/hnsw/tests/mod.rs b/src/index/hnsw/tests/mod.rs
 new file mode 100644
-index 0000000..3428944
+index 0000000000000000000000000000000000000000..3428944e4692061ec48228aa4d5f8ba844fc4e99
 --- /dev/null
 +++ b/src/index/hnsw/tests/mod.rs
 @@ -0,0 +1,56 @@
@@ -5097,7 +5097,7 @@ index 0000000..3428944
 +}
 diff --git a/src/index/hnsw/tests/persist.rs b/src/index/hnsw/tests/persist.rs
 new file mode 100644
-index 0000000..96f345f
+index 0000000000000000000000000000000000000000..96f345fe3ca185f14deae961eadacfa8659cd74f
 --- /dev/null
 +++ b/src/index/hnsw/tests/persist.rs
 @@ -0,0 +1,86 @@
@@ -5189,7 +5189,7 @@ index 0000000..96f345f
 +}
 diff --git a/src/index/hnsw/tests/search.rs b/src/index/hnsw/tests/search.rs
 new file mode 100644
-index 0000000..4d22426
+index 0000000000000000000000000000000000000000..4d22426b26a945159a6c8c5fbd2f5e89a52a7076
 --- /dev/null
 +++ b/src/index/hnsw/tests/search.rs
 @@ -0,0 +1,284 @@
@@ -5479,7 +5479,7 @@ index 0000000..4d22426
 +}
 diff --git a/src/index/persist/mmap_links.rs b/src/index/persist/mmap_links.rs
 new file mode 100644
-index 0000000..7ed6e2f
+index 0000000000000000000000000000000000000000..7ed6e2fc86e255a6c46c80276101b5d75e1ff8f8
 --- /dev/null
 +++ b/src/index/persist/mmap_links.rs
 @@ -0,0 +1,328 @@
@@ -5815,7 +5815,7 @@ diff --git a/src/index/persist.rs b/src/index/persist/mod.rs
 similarity index 62%
 rename from src/index/persist.rs
 rename to src/index/persist/mod.rs
-index b1669bb..092226e 100644
+index b1669bb194098137b5328686b7e62f4dfb1165c6..092226ec84fb9111f2f79b7bdb069eb4c9da7599 100644
 --- a/src/index/persist.rs
 +++ b/src/index/persist/mod.rs
 @@ -7,7 +7,6 @@
@@ -6163,7 +6163,7 @@ index b1669bb..092226e 100644
      use super::*;
 diff --git a/src/kind_store/lifecycle.rs b/src/kind_store/lifecycle.rs
 deleted file mode 100644
-index 10843bb..0000000
+index 10843bb95f59b99ab6986859aee8f8388025a4a8..0000000000000000000000000000000000000000
 --- a/src/kind_store/lifecycle.rs
 +++ /dev/null
 @@ -1,1088 +0,0 @@
@@ -7257,7 +7257,7 @@ index 10843bb..0000000
 -}
 diff --git a/src/kind_store/lifecycle/compaction.rs b/src/kind_store/lifecycle/compaction.rs
 new file mode 100644
-index 0000000..8ccb264
+index 0000000000000000000000000000000000000000..8ccb2645362d1bf54ad5e038e75d67df1badeb31
 --- /dev/null
 +++ b/src/kind_store/lifecycle/compaction.rs
 @@ -0,0 +1,275 @@
@@ -7538,7 +7538,7 @@ index 0000000..8ccb264
 +}
 diff --git a/src/kind_store/lifecycle/layout.rs b/src/kind_store/lifecycle/layout.rs
 new file mode 100644
-index 0000000..669b4eb
+index 0000000000000000000000000000000000000000..669b4eb473d2527817e0cd3e4a25355ee321c754
 --- /dev/null
 +++ b/src/kind_store/lifecycle/layout.rs
 @@ -0,0 +1,10 @@
@@ -7554,7 +7554,7 @@ index 0000000..669b4eb
 +}
 diff --git a/src/kind_store/lifecycle/mod.rs b/src/kind_store/lifecycle/mod.rs
 new file mode 100644
-index 0000000..49802fa
+index 0000000000000000000000000000000000000000..49802fa626750a77e3024e3b5fc6be1332587a98
 --- /dev/null
 +++ b/src/kind_store/lifecycle/mod.rs
 @@ -0,0 +1,50 @@
@@ -7610,7 +7610,7 @@ index 0000000..49802fa
 +use layout::*;
 diff --git a/src/kind_store/lifecycle/open.rs b/src/kind_store/lifecycle/open.rs
 new file mode 100644
-index 0000000..270f6cc
+index 0000000000000000000000000000000000000000..270f6cc23ddaa32067beaf441b2884658b4e3e99
 --- /dev/null
 +++ b/src/kind_store/lifecycle/open.rs
 @@ -0,0 +1,388 @@
@@ -8004,7 +8004,7 @@ index 0000000..270f6cc
 +}
 diff --git a/src/kind_store/lifecycle/payload.rs b/src/kind_store/lifecycle/payload.rs
 new file mode 100644
-index 0000000..98d06a7
+index 0000000000000000000000000000000000000000..98d06a7d489a6331b20e0d504ad9d55599f05cc4
 --- /dev/null
 +++ b/src/kind_store/lifecycle/payload.rs
 @@ -0,0 +1,31 @@
@@ -8041,7 +8041,7 @@ index 0000000..98d06a7
 +}
 diff --git a/src/kind_store/lifecycle/replay.rs b/src/kind_store/lifecycle/replay.rs
 new file mode 100644
-index 0000000..ff66ca4
+index 0000000000000000000000000000000000000000..ff66ca463c2529928b44d933d14456531d9245f0
 --- /dev/null
 +++ b/src/kind_store/lifecycle/replay.rs
 @@ -0,0 +1,83 @@
@@ -8130,7 +8130,7 @@ index 0000000..ff66ca4
 +}
 diff --git a/src/kind_store/lifecycle/spaces.rs b/src/kind_store/lifecycle/spaces.rs
 new file mode 100644
-index 0000000..3dabb71
+index 0000000000000000000000000000000000000000..3dabb7139292b57d25d55acc8454480bd747f538
 --- /dev/null
 +++ b/src/kind_store/lifecycle/spaces.rs
 @@ -0,0 +1,129 @@
@@ -8265,7 +8265,7 @@ index 0000000..3dabb71
 +}
 diff --git a/src/kind_store/lifecycle/status.rs b/src/kind_store/lifecycle/status.rs
 new file mode 100644
-index 0000000..d3731e7
+index 0000000000000000000000000000000000000000..d3731e7d10304054f25788c9595e20d624695d59
 --- /dev/null
 +++ b/src/kind_store/lifecycle/status.rs
 @@ -0,0 +1,143 @@
@@ -8413,7 +8413,7 @@ index 0000000..d3731e7
 +    }
 +}
 diff --git a/src/kind_store/score.rs b/src/kind_store/score.rs
-index 9438054..2fa5d8b 100644
+index 94380542e47e622f3ef96407d55e7fb679073d25..2fa5d8b9738ee67f030b3227bb8b1847854301e3 100644
 --- a/src/kind_store/score.rs
 +++ b/src/kind_store/score.rs
 @@ -520,296 +520,4 @@ impl MultiQueryScorer {
@@ -8716,7 +8716,7 @@ index 9438054..2fa5d8b 100644
 +mod tests;
 diff --git a/src/kind_store/score/tests.rs b/src/kind_store/score/tests.rs
 new file mode 100644
-index 0000000..85b65f6
+index 0000000000000000000000000000000000000000..85b65f68b3c5abb55c43122ba083a6d0d04d5d12
 --- /dev/null
 +++ b/src/kind_store/score/tests.rs
 @@ -0,0 +1,292 @@
@@ -9013,7 +9013,7 @@ index 0000000..85b65f6
 +    assert!((baseline - optimized).abs() < 1e-4);
 +}
 diff --git a/src/named_store.rs b/src/named_store.rs
-index b80fd2a..19787ee 100644
+index b80fd2a644e2b2b88999446b969153dd76cfa0dd..19787ee15781788e3866cb0a98ddd220fab2485b 100644
 --- a/src/named_store.rs
 +++ b/src/named_store.rs
 @@ -12,7 +12,7 @@
@@ -9027,7 +9027,7 @@ index b80fd2a..19787ee 100644
  use std::collections::{BTreeMap, HashMap};
 diff --git a/src/named_store/lifecycle.rs b/src/named_store/lifecycle.rs
 deleted file mode 100644
-index 12d3908..0000000
+index 12d390802e4c82b21735ab938bea45629d72ecc4..0000000000000000000000000000000000000000
 --- a/src/named_store/lifecycle.rs
 +++ /dev/null
 @@ -1,2039 +0,0 @@
@@ -11072,7 +11072,7 @@ index 12d3908..0000000
 -}
 diff --git a/src/named_store/lifecycle/compaction.rs b/src/named_store/lifecycle/compaction.rs
 new file mode 100644
-index 0000000..4a50465
+index 0000000000000000000000000000000000000000..4a50465704f4ea63cd17f53b01894bc367293bc5
 --- /dev/null
 +++ b/src/named_store/lifecycle/compaction.rs
 @@ -0,0 +1,493 @@
@@ -11571,7 +11571,7 @@ index 0000000..4a50465
 +}
 diff --git a/src/named_store/lifecycle/layout.rs b/src/named_store/lifecycle/layout.rs
 new file mode 100644
-index 0000000..235ec34
+index 0000000000000000000000000000000000000000..235ec34f583c5071bb409cabe82a60d3938d01c3
 --- /dev/null
 +++ b/src/named_store/lifecycle/layout.rs
 @@ -0,0 +1,253 @@
@@ -11830,7 +11830,7 @@ index 0000000..235ec34
 +}
 diff --git a/src/named_store/lifecycle/mod.rs b/src/named_store/lifecycle/mod.rs
 new file mode 100644
-index 0000000..7f29f2d
+index 0000000000000000000000000000000000000000..7f29f2d58dca9761fe7cfd15c29451591af0c0d3
 --- /dev/null
 +++ b/src/named_store/lifecycle/mod.rs
 @@ -0,0 +1,172 @@
@@ -12008,7 +12008,7 @@ index 0000000..7f29f2d
 +use layout::*;
 diff --git a/src/named_store/lifecycle/open.rs b/src/named_store/lifecycle/open.rs
 new file mode 100644
-index 0000000..d532a90
+index 0000000000000000000000000000000000000000..d532a90a1d3077708b9768fb1cf73ed162b614a8
 --- /dev/null
 +++ b/src/named_store/lifecycle/open.rs
 @@ -0,0 +1,420 @@
@@ -12434,7 +12434,7 @@ index 0000000..d532a90
 +}
 diff --git a/src/named_store/lifecycle/payload.rs b/src/named_store/lifecycle/payload.rs
 new file mode 100644
-index 0000000..060240f
+index 0000000000000000000000000000000000000000..060240fd10faaa1f80694ea1582bd52e52572229
 --- /dev/null
 +++ b/src/named_store/lifecycle/payload.rs
 @@ -0,0 +1,30 @@
@@ -12470,7 +12470,7 @@ index 0000000..060240f
 +}
 diff --git a/src/named_store/lifecycle/replay.rs b/src/named_store/lifecycle/replay.rs
 new file mode 100644
-index 0000000..ae45114
+index 0000000000000000000000000000000000000000..ae45114bc51d3bbd105e41adad6e31a2a39feb80
 --- /dev/null
 +++ b/src/named_store/lifecycle/replay.rs
 @@ -0,0 +1,123 @@
@@ -12599,7 +12599,7 @@ index 0000000..ae45114
 +}
 diff --git a/src/named_store/lifecycle/spaces.rs b/src/named_store/lifecycle/spaces.rs
 new file mode 100644
-index 0000000..3e4f226
+index 0000000000000000000000000000000000000000..3e4f22625905e0ac5f848a5906d79330d16d68ba
 --- /dev/null
 +++ b/src/named_store/lifecycle/spaces.rs
 @@ -0,0 +1,371 @@
@@ -12976,7 +12976,7 @@ index 0000000..3e4f226
 +}
 diff --git a/src/named_store/lifecycle/status.rs b/src/named_store/lifecycle/status.rs
 new file mode 100644
-index 0000000..9867d6e
+index 0000000000000000000000000000000000000000..9867d6e38217a9ffb1fef63ba5d4c452b3416bf9
 --- /dev/null
 +++ b/src/named_store/lifecycle/status.rs
 @@ -0,0 +1,228 @@
@@ -13210,7 +13210,7 @@ index 0000000..9867d6e
 +}
 diff --git a/src/named_store_tests.rs b/src/named_store_tests.rs
 deleted file mode 100644
-index 9ee6f48..0000000
+index 9ee6f48c8fc86a76d26e8cc45000be958e700738..0000000000000000000000000000000000000000
 --- a/src/named_store_tests.rs
 +++ /dev/null
 @@ -1,2504 +0,0 @@
@@ -15720,7 +15720,7 @@ index 9ee6f48..0000000
 -}
 diff --git a/src/named_store_tests/compaction.rs b/src/named_store_tests/compaction.rs
 new file mode 100644
-index 0000000..4ae8047
+index 0000000000000000000000000000000000000000..4ae8047bd7ba17bb496b6d36e5a056615d3b80f2
 --- /dev/null
 +++ b/src/named_store_tests/compaction.rs
 @@ -0,0 +1,443 @@
@@ -16169,7 +16169,7 @@ index 0000000..4ae8047
 +}
 diff --git a/src/named_store_tests/engine.rs b/src/named_store_tests/engine.rs
 new file mode 100644
-index 0000000..96bfb85
+index 0000000000000000000000000000000000000000..96bfb853e212000135942e45feeed73f4f63e76a
 --- /dev/null
 +++ b/src/named_store_tests/engine.rs
 @@ -0,0 +1,186 @@
@@ -16361,7 +16361,7 @@ index 0000000..96bfb85
 +}
 diff --git a/src/named_store_tests/mod.rs b/src/named_store_tests/mod.rs
 new file mode 100644
-index 0000000..d7c4d3d
+index 0000000000000000000000000000000000000000..d7c4d3da410f186d9c5417091b34eff2eb8e2ed3
 --- /dev/null
 +++ b/src/named_store_tests/mod.rs
 @@ -0,0 +1,48 @@
@@ -16415,7 +16415,7 @@ index 0000000..d7c4d3d
 +mod validation;
 diff --git a/src/named_store_tests/multi.rs b/src/named_store_tests/multi.rs
 new file mode 100644
-index 0000000..f33a1bc
+index 0000000000000000000000000000000000000000..f33a1bccf93eb29d4a05c695aaff868cfa9a40bd
 --- /dev/null
 +++ b/src/named_store_tests/multi.rs
 @@ -0,0 +1,572 @@
@@ -16993,7 +16993,7 @@ index 0000000..f33a1bc
 +}
 diff --git a/src/named_store_tests/patch.rs b/src/named_store_tests/patch.rs
 new file mode 100644
-index 0000000..3e8a354
+index 0000000000000000000000000000000000000000..3e8a354cb4d63af75b42e48269e2ef1a7797a0f7
 --- /dev/null
 +++ b/src/named_store_tests/patch.rs
 @@ -0,0 +1,430 @@
@@ -17429,7 +17429,7 @@ index 0000000..3e8a354
 +}
 diff --git a/src/named_store_tests/storage.rs b/src/named_store_tests/storage.rs
 new file mode 100644
-index 0000000..8ffbc3c
+index 0000000000000000000000000000000000000000..8ffbc3ca1706fc3eedbef41d04a54117bbff2b07
 --- /dev/null
 +++ b/src/named_store_tests/storage.rs
 @@ -0,0 +1,561 @@
@@ -17996,7 +17996,7 @@ index 0000000..8ffbc3c
 +}
 diff --git a/src/named_store_tests/validation.rs b/src/named_store_tests/validation.rs
 new file mode 100644
-index 0000000..2c6ec42
+index 0000000000000000000000000000000000000000..2c6ec42cf648c9d4b4294cb1428f189cbea96566
 --- /dev/null
 +++ b/src/named_store_tests/validation.rs
 @@ -0,0 +1,278 @@
@@ -18279,7 +18279,7 @@ index 0000000..2c6ec42
 +    assert_eq!(reopened.count("named").unwrap(), 1);
 +}
 diff --git a/src/storage.rs b/src/storage.rs
-index ead86d2..fb802cb 100644
+index ead86d284c39b00f0e6f4bec54f726ede17aa0ce..fb802cbfb56ff7a756393f71b80cc74ce1940866 100644
 --- a/src/storage.rs
 +++ b/src/storage.rs
 @@ -34,10 +34,12 @@
@@ -18766,7 +18766,7 @@ index ead86d2..fb802cb 100644
  #[cfg(test)]
  mod tests;
 diff --git a/src/storage/compaction.rs b/src/storage/compaction.rs
-index 58e19d7..81a87b7 100644
+index 58e19d70b7e27d9567716cbfc9174abec27d7bef..81a87b708fc76f222e0b8f091a386bc82ed0519d 100644
 --- a/src/storage/compaction.rs
 +++ b/src/storage/compaction.rs
 @@ -52,6 +52,13 @@ const FILE_VERSION: u32 = 1;
@@ -19095,7 +19095,7 @@ index 58e19d7..81a87b7 100644
  
 diff --git a/src/storage/compaction/rewrite.rs b/src/storage/compaction/rewrite.rs
 new file mode 100644
-index 0000000..e9eb7fa
+index 0000000000000000000000000000000000000000..e9eb7fa01320b4c1c0c6ca91792ba1d0e7a588fd
 --- /dev/null
 +++ b/src/storage/compaction/rewrite.rs
 @@ -0,0 +1,295 @@
@@ -19396,7 +19396,7 @@ index 0000000..e9eb7fa
 +}
 diff --git a/src/storage/data_files.rs b/src/storage/data_files.rs
 new file mode 100644
-index 0000000..d52b8c0
+index 0000000000000000000000000000000000000000..d52b8c0b48425e71466dfc07122ff53cccdd9ecf
 --- /dev/null
 +++ b/src/storage/data_files.rs
 @@ -0,0 +1,91 @@
@@ -19493,7 +19493,7 @@ index 0000000..d52b8c0
 +}
 diff --git a/src/storage/id_map.rs b/src/storage/id_map.rs
 new file mode 100644
-index 0000000..b7eaf81
+index 0000000000000000000000000000000000000000..b7eaf81664f7bb3f639bd2a4986dc63962a262a6
 --- /dev/null
 +++ b/src/storage/id_map.rs
 @@ -0,0 +1,133 @@
@@ -19632,7 +19632,7 @@ index 0000000..b7eaf81
 +}
 diff --git a/src/storage/index_lifecycle.rs b/src/storage/index_lifecycle.rs
 deleted file mode 100644
-index de03007..0000000
+index de03007eee6395854a978c467415cfff4ca93f04..0000000000000000000000000000000000000000
 --- a/src/storage/index_lifecycle.rs
 +++ /dev/null
 @@ -1,1103 +0,0 @@
@@ -20741,7 +20741,7 @@ index de03007..0000000
 -}
 diff --git a/src/storage/index_lifecycle/hnsw.rs b/src/storage/index_lifecycle/hnsw.rs
 new file mode 100644
-index 0000000..8f74b18
+index 0000000000000000000000000000000000000000..8f74b1878d7b644b043978cb09cf950f5029f543
 --- /dev/null
 +++ b/src/storage/index_lifecycle/hnsw.rs
 @@ -0,0 +1,387 @@
@@ -21134,7 +21134,7 @@ index 0000000..8f74b18
 +}
 diff --git a/src/storage/index_lifecycle/ivf.rs b/src/storage/index_lifecycle/ivf.rs
 new file mode 100644
-index 0000000..723cbba
+index 0000000000000000000000000000000000000000..723cbbabba681c488c0e316ea33349c7a35f3077
 --- /dev/null
 +++ b/src/storage/index_lifecycle/ivf.rs
 @@ -0,0 +1,317 @@
@@ -21457,7 +21457,7 @@ index 0000000..723cbba
 +}
 diff --git a/src/storage/index_lifecycle/mod.rs b/src/storage/index_lifecycle/mod.rs
 new file mode 100644
-index 0000000..ca63152
+index 0000000000000000000000000000000000000000..ca63152efb884919cf367569294a392933622f00
 --- /dev/null
 +++ b/src/storage/index_lifecycle/mod.rs
 @@ -0,0 +1,423 @@
@@ -21885,7 +21885,7 @@ index 0000000..ca63152
 +    }
 +}
 diff --git a/src/storage/payload_index.rs b/src/storage/payload_index.rs
-index 09152ee..0a89f9a 100644
+index 09152ee86d487e99a0390a26202275151e03655d..0a89f9a46491e02746f1c04af2fc7b73795410be 100644
 --- a/src/storage/payload_index.rs
 +++ b/src/storage/payload_index.rs
 @@ -703,175 +703,4 @@ impl PayloadIndexManager {
@@ -22067,7 +22067,7 @@ index 09152ee..0a89f9a 100644
 +mod tests;
 diff --git a/src/storage/payload_index/tests.rs b/src/storage/payload_index/tests.rs
 new file mode 100644
-index 0000000..93108bc
+index 0000000000000000000000000000000000000000..93108bc1ab75f56ffefb14f0d5e40b0fb1e26648
 --- /dev/null
 +++ b/src/storage/payload_index/tests.rs
 @@ -0,0 +1,169 @@
@@ -22241,7 +22241,7 @@ index 0000000..93108bc
 +        .is_none());
 +}
 diff --git a/src/storage/payload_store.rs b/src/storage/payload_store.rs
-index 6427f25..f1b1f58 100644
+index 6427f25a80edc3d5ecf7dc0f58c09c0b19015add..f1b1f580ecf6719293ca9e1a567cfa334012352e 100644
 --- a/src/storage/payload_store.rs
 +++ b/src/storage/payload_store.rs
 @@ -502,379 +502,7 @@ impl PayloadStore {
@@ -22628,7 +22628,7 @@ index 6427f25..f1b1f58 100644
 +mod cow_tests;
 diff --git a/src/storage/payload_store/cow_tests.rs b/src/storage/payload_store/cow_tests.rs
 new file mode 100644
-index 0000000..a1671ac
+index 0000000000000000000000000000000000000000..a1671aca45189ad2e79385fd0ead50ec2226b234
 --- /dev/null
 +++ b/src/storage/payload_store/cow_tests.rs
 @@ -0,0 +1,60 @@
@@ -22694,7 +22694,7 @@ index 0000000..a1671ac
 +}
 diff --git a/src/storage/payload_store/tests.rs b/src/storage/payload_store/tests.rs
 new file mode 100644
-index 0000000..f6ee635
+index 0000000000000000000000000000000000000000..f6ee6357133d6d919af2eeb3e06046cb31ec25c7
 --- /dev/null
 +++ b/src/storage/payload_store/tests.rs
 @@ -0,0 +1,312 @@
@@ -23012,7 +23012,7 @@ index 0000000..f6ee635
 +}
 diff --git a/src/storage/postings.rs b/src/storage/postings.rs
 deleted file mode 100644
-index ada2bab..0000000
+index ada2bab844c381f1b7b4c2952fff44e61e9d74f4..0000000000000000000000000000000000000000
 --- a/src/storage/postings.rs
 +++ /dev/null
 @@ -1,2876 +0,0 @@
@@ -25894,7 +25894,7 @@ index ada2bab..0000000
 -}
 diff --git a/src/storage/postings/api.rs b/src/storage/postings/api.rs
 new file mode 100644
-index 0000000..ac14cdf
+index 0000000000000000000000000000000000000000..ac14cdf4ff9d15f133c0da065678802cb05e4baf
 --- /dev/null
 +++ b/src/storage/postings/api.rs
 @@ -0,0 +1,627 @@
@@ -26527,7 +26527,7 @@ index 0000000..ac14cdf
 +}
 diff --git a/src/storage/postings/codec.rs b/src/storage/postings/codec.rs
 new file mode 100644
-index 0000000..547a327
+index 0000000000000000000000000000000000000000..547a32792a66ec54e84760be96a103f4bc891889
 --- /dev/null
 +++ b/src/storage/postings/codec.rs
 @@ -0,0 +1,544 @@
@@ -27077,7 +27077,7 @@ index 0000000..547a327
 +}
 diff --git a/src/storage/postings/cursor.rs b/src/storage/postings/cursor.rs
 new file mode 100644
-index 0000000..a7a922c
+index 0000000000000000000000000000000000000000..a7a922cac0b78102d17c2207d473886b357367d4
 --- /dev/null
 +++ b/src/storage/postings/cursor.rs
 @@ -0,0 +1,324 @@
@@ -27407,7 +27407,7 @@ index 0000000..a7a922c
 +}
 diff --git a/src/storage/postings/mod.rs b/src/storage/postings/mod.rs
 new file mode 100644
-index 0000000..1282515
+index 0000000000000000000000000000000000000000..128251578e56bf3cdb38faece533bf5c40fc394f
 --- /dev/null
 +++ b/src/storage/postings/mod.rs
 @@ -0,0 +1,351 @@
@@ -27764,7 +27764,7 @@ index 0000000..1282515
 +mod tests;
 diff --git a/src/storage/postings/persist.rs b/src/storage/postings/persist.rs
 new file mode 100644
-index 0000000..09ee4ba
+index 0000000000000000000000000000000000000000..09ee4bae09376e260f905154d294691385f10085
 --- /dev/null
 +++ b/src/storage/postings/persist.rs
 @@ -0,0 +1,474 @@
@@ -28244,7 +28244,7 @@ index 0000000..09ee4ba
 +}
 diff --git a/src/storage/postings/stats.rs b/src/storage/postings/stats.rs
 new file mode 100644
-index 0000000..b32f25f
+index 0000000000000000000000000000000000000000..b32f25faa09f4d35c095e8f66056ad283ab3a3a3
 --- /dev/null
 +++ b/src/storage/postings/stats.rs
 @@ -0,0 +1,107 @@
@@ -28357,7 +28357,7 @@ index 0000000..b32f25f
 +}
 diff --git a/src/storage/postings/tests.rs b/src/storage/postings/tests.rs
 new file mode 100644
-index 0000000..513035e
+index 0000000000000000000000000000000000000000..513035e3e87c1994c7551699dafd6b6dafaa0de1
 --- /dev/null
 +++ b/src/storage/postings/tests.rs
 @@ -0,0 +1,529 @@
@@ -28891,7 +28891,7 @@ index 0000000..513035e
 +    assert!(map.mapped_bytes() > 0);
 +}
 diff --git a/src/storage/search.rs b/src/storage/search.rs
-index 4f40532..fe9e560 100644
+index 4f40532d4abcc72c5b4c4d723e3f44fa4cad05ee..fe9e560f95b8fc1877d06fd80c376a9fcbd3a179 100644
 --- a/src/storage/search.rs
 +++ b/src/storage/search.rs
 @@ -140,8 +140,9 @@ impl CollectionStore {
@@ -28907,7 +28907,7 @@ index 4f40532..fe9e560 100644
          let snap = SearchSnapshot {
              dim,
 diff --git a/src/storage/search/finish.rs b/src/storage/search/finish.rs
-index d41a669..7c145dc 100644
+index d41a669cbbd869965941181476190430e9b40c68..7c145dc8a4d1fbb2546f4ad5ca5189fbf7efbea6 100644
 --- a/src/storage/search/finish.rs
 +++ b/src/storage/search/finish.rs
 @@ -143,8 +143,7 @@ impl CollectionStore {
@@ -28921,7 +28921,7 @@ index d41a669..7c145dc 100644
                  let s = ScoredSlot { score, slot };
                  if heap.len() < k {
 diff --git a/src/storage/segments.rs b/src/storage/segments.rs
-index bdb267c..b530177 100644
+index bdb267c11d61580b3574cce4194cb5d3e5f11614..b5301775ee8f99f0704449ffb292bea0cc0173ef 100644
 --- a/src/storage/segments.rs
 +++ b/src/storage/segments.rs
 @@ -6,16 +6,18 @@
@@ -29581,7 +29581,7 @@ index bdb267c..b530177 100644
 +mod tests;
 diff --git a/src/storage/segments/id_tracker.rs b/src/storage/segments/id_tracker.rs
 new file mode 100644
-index 0000000..08980c0
+index 0000000000000000000000000000000000000000..08980c0e938f8e4f0ba30b65965dcc27821d49c0
 --- /dev/null
 +++ b/src/storage/segments/id_tracker.rs
 @@ -0,0 +1,497 @@
@@ -30084,7 +30084,7 @@ index 0000000..08980c0
 +}
 diff --git a/src/storage/segments/tests.rs b/src/storage/segments/tests.rs
 new file mode 100644
-index 0000000..ab2597a
+index 0000000000000000000000000000000000000000..ab2597ad25bfbc88b917a5fa64dd85c4d0e803c3
 --- /dev/null
 +++ b/src/storage/segments/tests.rs
 @@ -0,0 +1,136 @@
@@ -30225,7 +30225,7 @@ index 0000000..ab2597a
 +    assert_eq!(cold.live_slots(), vec![103]);
 +}
 diff --git a/src/storage/snapshot.rs b/src/storage/snapshot.rs
-index 050c813..6995e2f 100644
+index 050c8130e864be268677b07dbdb495c6550a5089..6995e2f532bad6fe636e6bcb0b98055120dfb02b 100644
 --- a/src/storage/snapshot.rs
 +++ b/src/storage/snapshot.rs
 @@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
@@ -30435,7 +30435,7 @@ index 050c813..6995e2f 100644
 +    Err(err)
 +}
 diff --git a/src/storage/space_ann.rs b/src/storage/space_ann.rs
-index 1f04316..407f333 100644
+index 1f04316d6c779d921117071543ecd5b4b65e968e..407f333a71b583cfbabc43971c11cec3219ab3a3 100644
 --- a/src/storage/space_ann.rs
 +++ b/src/storage/space_ann.rs
 @@ -647,599 +647,4 @@ impl SpaceAnn {
@@ -31041,7 +31041,7 @@ index 1f04316..407f333 100644
 +mod tests;
 diff --git a/src/storage/space_ann/tests.rs b/src/storage/space_ann/tests.rs
 new file mode 100644
-index 0000000..58bb599
+index 0000000000000000000000000000000000000000..58bb5991b2111d278e3c2576996d96cb5353ed1b
 --- /dev/null
 +++ b/src/storage/space_ann/tests.rs
 @@ -0,0 +1,589 @@
@@ -31635,7 +31635,7 @@ index 0000000..58bb599
 +        .is_none());
 +}
 diff --git a/src/storage/store_maintenance.rs b/src/storage/store_maintenance.rs
-index 6651bb9..0a3090c 100644
+index 6651bb90b69bfdcd3f6d65289a2b7fbe007481e9..0a3090c702ebb90ad44f8fe581d6e8404aae5c8d 100644
 --- a/src/storage/store_maintenance.rs
 +++ b/src/storage/store_maintenance.rs
 @@ -386,11 +386,7 @@ impl CollectionStore {
@@ -31653,7 +31653,7 @@ index 6651bb9..0a3090c 100644
              .saturating_add(payload_bytes)
 diff --git a/src/storage/tests.rs b/src/storage/tests.rs
 deleted file mode 100644
-index f36c45a..0000000
+index f36c45a58adb1eee0be97b2ac8ab9782dbab8264..0000000000000000000000000000000000000000
 --- a/src/storage/tests.rs
 +++ /dev/null
 @@ -1,2529 +0,0 @@
@@ -34188,7 +34188,7 @@ index f36c45a..0000000
 -}
 diff --git a/src/storage/tests/core.rs b/src/storage/tests/core.rs
 new file mode 100644
-index 0000000..2be6121
+index 0000000000000000000000000000000000000000..2be612141fbc0e0930a537efef1cb909936dbfa4
 --- /dev/null
 +++ b/src/storage/tests/core.rs
 @@ -0,0 +1,21 @@
@@ -34215,7 +34215,7 @@ index 0000000..2be6121
 +}
 diff --git a/src/storage/tests/directory.rs b/src/storage/tests/directory.rs
 new file mode 100644
-index 0000000..c33f1b9
+index 0000000000000000000000000000000000000000..c33f1b9f1c0364632d63679ee5269dbb1af9e786
 --- /dev/null
 +++ b/src/storage/tests/directory.rs
 @@ -0,0 +1,321 @@
@@ -34542,7 +34542,7 @@ index 0000000..c33f1b9
 +}
 diff --git a/src/storage/tests/durability.rs b/src/storage/tests/durability.rs
 new file mode 100644
-index 0000000..c9af4c2
+index 0000000000000000000000000000000000000000..c9af4c25cbd5e7f7557bc1516e3f5e93816fd7db
 --- /dev/null
 +++ b/src/storage/tests/durability.rs
 @@ -0,0 +1,328 @@
@@ -34876,7 +34876,7 @@ index 0000000..c9af4c2
 +}
 diff --git a/src/storage/tests/index.rs b/src/storage/tests/index.rs
 new file mode 100644
-index 0000000..ade59c4
+index 0000000000000000000000000000000000000000..ade59c4c8f26d59bd4329f2f623b46990b7f75bb
 --- /dev/null
 +++ b/src/storage/tests/index.rs
 @@ -0,0 +1,467 @@
@@ -35349,7 +35349,7 @@ index 0000000..ade59c4
 +}
 diff --git a/src/storage/tests/mod.rs b/src/storage/tests/mod.rs
 new file mode 100644
-index 0000000..00c1a17
+index 0000000000000000000000000000000000000000..00c1a170478e73dc11612cb4bdf2395d6b8d145e
 --- /dev/null
 +++ b/src/storage/tests/mod.rs
 @@ -0,0 +1,99 @@
@@ -35454,7 +35454,7 @@ index 0000000..00c1a17
 +}
 diff --git a/src/storage/tests/payload.rs b/src/storage/tests/payload.rs
 new file mode 100644
-index 0000000..65226ab
+index 0000000000000000000000000000000000000000..65226abdee734c7ca618387fe5e2ec0f9fcd2084
 --- /dev/null
 +++ b/src/storage/tests/payload.rs
 @@ -0,0 +1,284 @@
@@ -35744,7 +35744,7 @@ index 0000000..65226ab
 +}
 diff --git a/src/storage/tests/snapshot.rs b/src/storage/tests/snapshot.rs
 new file mode 100644
-index 0000000..2e18fc8
+index 0000000000000000000000000000000000000000..2e18fc82c1a146bb6c34057ea81b0c0f652447ee
 --- /dev/null
 +++ b/src/storage/tests/snapshot.rs
 @@ -0,0 +1,685 @@
@@ -36435,7 +36435,7 @@ index 0000000..2e18fc8
 +}
 diff --git a/src/storage/tests/validation.rs b/src/storage/tests/validation.rs
 new file mode 100644
-index 0000000..6a944e8
+index 0000000000000000000000000000000000000000..6a944e8271465994c983e692714092038f3dbd97
 --- /dev/null
 +++ b/src/storage/tests/validation.rs
 @@ -0,0 +1,345 @@
@@ -36786,7 +36786,7 @@ index 0000000..6a944e8
 +}
 diff --git a/src/storage/wal.rs b/src/storage/wal.rs
 deleted file mode 100644
-index ed600ce..0000000
+index ed600cebffaad164f435c834f7d20e81b752e3ac..0000000000000000000000000000000000000000
 --- a/src/storage/wal.rs
 +++ /dev/null
 @@ -1,2346 +0,0 @@
@@ -39138,7 +39138,7 @@ index ed600ce..0000000
 -}
 diff --git a/src/storage/wal/ack.rs b/src/storage/wal/ack.rs
 new file mode 100644
-index 0000000..f378e22
+index 0000000000000000000000000000000000000000..f378e227118c7d3c24f4f4138a6e333347a4f0d3
 --- /dev/null
 +++ b/src/storage/wal/ack.rs
 @@ -0,0 +1,65 @@
@@ -39209,7 +39209,7 @@ index 0000000..f378e22
 +}
 diff --git a/src/storage/wal/append.rs b/src/storage/wal/append.rs
 new file mode 100644
-index 0000000..289f893
+index 0000000000000000000000000000000000000000..289f893bece5ed4c3420a82b68826555f926ee41
 --- /dev/null
 +++ b/src/storage/wal/append.rs
 @@ -0,0 +1,321 @@
@@ -39536,7 +39536,7 @@ index 0000000..289f893
 +}
 diff --git a/src/storage/wal/mod.rs b/src/storage/wal/mod.rs
 new file mode 100644
-index 0000000..968b9c8
+index 0000000000000000000000000000000000000000..968b9c828a156096d2f798c81521413308b4f380
 --- /dev/null
 +++ b/src/storage/wal/mod.rs
 @@ -0,0 +1,383 @@
@@ -39925,7 +39925,7 @@ index 0000000..968b9c8
 +mod tests;
 diff --git a/src/storage/wal/record.rs b/src/storage/wal/record.rs
 new file mode 100644
-index 0000000..5bb20e1
+index 0000000000000000000000000000000000000000..5bb20e17aa6e2bb1884a8c1fb131a0e51c2494b7
 --- /dev/null
 +++ b/src/storage/wal/record.rs
 @@ -0,0 +1,317 @@
@@ -40248,7 +40248,7 @@ index 0000000..5bb20e1
 +}
 diff --git a/src/storage/wal/replay.rs b/src/storage/wal/replay.rs
 new file mode 100644
-index 0000000..3d539b5
+index 0000000000000000000000000000000000000000..3d539b52c584b0b248c86984392fd8ee5cf45bc7
 --- /dev/null
 +++ b/src/storage/wal/replay.rs
 @@ -0,0 +1,289 @@
@@ -40543,7 +40543,7 @@ index 0000000..3d539b5
 +}
 diff --git a/src/storage/wal/segment.rs b/src/storage/wal/segment.rs
 new file mode 100644
-index 0000000..ab17ad3
+index 0000000000000000000000000000000000000000..ab17ad382eb0a4dd58ed7359cb22cecb29ba7d95
 --- /dev/null
 +++ b/src/storage/wal/segment.rs
 @@ -0,0 +1,166 @@
@@ -40715,7 +40715,7 @@ index 0000000..ab17ad3
 +}
 diff --git a/src/storage/wal/tests.rs b/src/storage/wal/tests.rs
 new file mode 100644
-index 0000000..8a0cfd8
+index 0000000000000000000000000000000000000000..8a0cfd8ba4bd6bb0f81bea0e0726b805080669d6
 --- /dev/null
 +++ b/src/storage/wal/tests.rs
 @@ -0,0 +1,709 @@
@@ -41430,7 +41430,7 @@ index 0000000..8a0cfd8
 +}
 diff --git a/src/storage/wal/truncate.rs b/src/storage/wal/truncate.rs
 new file mode 100644
-index 0000000..5a635e5
+index 0000000000000000000000000000000000000000..5a635e59a57bc93022ded94c9b89023a2bd7b360
 --- /dev/null
 +++ b/src/storage/wal/truncate.rs
 @@ -0,0 +1,165 @@
@@ -41600,7 +41600,7 @@ index 0000000..5a635e5
 +    }
 +}
 diff --git a/src/types/point.rs b/src/types/point.rs
-index b645dc1..5e670e5 100644
+index b645dc1b500d0e3c8c2354f4f7933ab916b79c01..5e670e556a780a099c9570830866dda2f7bf1967 100644
 --- a/src/types/point.rs
 +++ b/src/types/point.rs
 @@ -305,8 +305,7 @@ impl VectorPoint {
