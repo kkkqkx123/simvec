@@ -321,15 +321,11 @@ pub unsafe extern "C" fn simvec_search_vector_ex(
 ) -> c_int {
     guard(engine, |handle| {
         let opts = merge_search_options(options);
-        let (collection, vector, filter) = match parse_vector_inputs(
-            collection,
-            vector,
-            vector_len,
-            filter_json,
-        ) {
-            Ok(parts) => parts,
-            Err((code, msg)) => return handle.fail_code(code, msg.to_string()),
-        };
+        let (collection, vector, filter) =
+            match parse_vector_inputs(collection, vector, vector_len, filter_json) {
+                Ok(parts) => parts,
+                Err((code, msg)) => return handle.fail_code(code, msg.to_string()),
+            };
         let query = vector_query_from_parts(vector, filter, &opts);
         match handle.engine.search(collection, &query) {
             Ok(results) => match serde_json::to_string(&results) {
@@ -483,15 +479,11 @@ pub unsafe extern "C" fn simvec_search_packed(
                 "packed search does not echo payloads; use simvec_search".to_string(),
             );
         }
-        let (collection, vector, filter) = match parse_vector_inputs(
-            collection,
-            vector,
-            vector_len,
-            filter_json,
-        ) {
-            Ok(parts) => parts,
-            Err((code, msg)) => return handle.fail_code(code, msg.to_string()),
-        };
+        let (collection, vector, filter) =
+            match parse_vector_inputs(collection, vector, vector_len, filter_json) {
+                Ok(parts) => parts,
+                Err((code, msg)) => return handle.fail_code(code, msg.to_string()),
+            };
         let query = vector_query_from_parts(vector, filter, &opts);
         match handle.engine.search(collection, &query) {
             Ok(results) => match packed_buffer(&results, opts.with_vector != 0) {
@@ -506,9 +498,7 @@ pub unsafe extern "C" fn simvec_search_packed(
                         )
                     }
                 }
-                Err(msg) => {
-                    handle.fail_code(simvec_error_code_t::SIMVEC_INVALID_CONFIG, msg)
-                }
+                Err(msg) => handle.fail_code(simvec_error_code_t::SIMVEC_INVALID_CONFIG, msg),
             },
             Err(err) => handle.fail(&err),
         }

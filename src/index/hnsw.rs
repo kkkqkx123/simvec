@@ -623,5 +623,5 @@ impl HnswIndex {
 }
 
 #[cfg(test)]
-#[path = "hnsw/tests.rs"]
+#[path = "hnsw/tests/mod.rs"]
 mod tests;

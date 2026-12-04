@@ -1,0 +1,317 @@
+//! IVF segment indexes: rehydration, build/publish, pending drain and drift.
+
+use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::Arc;
+use std::time::Instant;
+
+use super::super::segment_ivf::{self, SegmentIvf};
+use super::super::segments;
+use super::super::vectors::Vectors;
+use super::super::CollectionStore;
+use crate::error::Result;
+use crate::index::{persist, IndexBuildParams, IvfIndex};
+use crate::metrics::IndexTier;
+use crate::types::IvfConfig;
+
+impl CollectionStore {
+    pub(super) fn load_ivf(&self) -> Result<()> {
+        let files = self.data_arc();
+        let (dim, distance, next_slot, segment_slots) = {
+            let inner = self.inner.read();
+            (
+                inner.meta.vector_size,
+                inner.meta.distance,
+                inner.meta.next_slot,
+                inner.meta.segment_slots,
+            )
+        };
+        let config = self.inner.read().ivf_config.clone().unwrap_or_default();
+        let boundary = segments::immutable_end(next_slot, segment_slots);
+        let step = segment_slots.max(1);
+        let mut loaded = Vec::new();
+        let mut missing = false;
+        let mut uncovered: Vec<u32> = Vec::new();
+        for start in (0..boundary).step_by(step as usize) {
+            let end = (start + step).min(boundary);
+            let Some(data) = persist::load_at(&segment_ivf::file_path(&files.dir(), start))? else {
+                missing = true;
+                uncovered.extend(start..end);
+                continue;
+            };
+            let covered = data.slot_list.len() as u32;
+            if data.dim != dim || data.distance != distance || covered == 0 || covered > end - start
+            {
+                missing = true;
+                uncovered.extend(start..end);
+                continue;
+            }
+            if covered < end - start {
+                missing = true;
+                uncovered.extend(start + covered..end);
+            }
+            let mut index = IvfIndex::from_persisted(data, config.clone());
+            index.set_metrics(self.metrics_arc());
+            loaded.push(SegmentIvf {
+                start,
+                end: start + covered,
+                index: Arc::new(index),
+            });
+        }
+        {
+            let tombstones = files.tombstones.load();
+            let mut p = self.pending.lock();
+            p.extend(
+                uncovered
+                    .into_iter()
+                    .chain(boundary..next_slot as u32)
+                    .filter(|slot| !tombstones.bit(*slot as usize)),
+            );
+        }
+        if missing {
+            self.metrics.record_index_load_fallback();
+        }
+        files.ivf_segments.store(Arc::new(loaded));
+        Ok(())
+    }
+    /// Build one IVF file per completed dense segment. Each segment owns its
+    /// own centroids and segment-local assignments.
+    fn rebuild_segment_ivf(
+        &self,
+        start: u32,
+        end: u32,
+        name: &str,
+        dim: usize,
+        metric: crate::types::DistanceMetric,
+        segment_slots: u32,
+        config: &IvfConfig,
+    ) -> Result<Option<SegmentIvf>> {
+        let files = self.data_arc();
+        let tombstones = files.tombstones.load();
+        let vsnap = files.vectors.snapshot();
+        let local: Vec<u32> = (start..end)
+            .filter(|slot| !tombstones.bit(*slot as usize))
+            .map(|slot| slot - start)
+            .collect();
+        if local.is_empty() {
+            return Ok(None);
+        }
+        let mut index = IvfIndex::build(
+            &IndexBuildParams::new(name, dim, metric, &local, &vsnap, segment_slots)
+                .with_dtype(files.vectors.dtype_meta())
+                .with_slot_base(start),
+            config,
+        )?;
+        index.set_metrics(self.metrics_arc());
+        persist::save_at(
+            &segment_ivf::file_path(&files.dir(), start),
+            &index.to_persisted(),
+        )?;
+        Ok(Some(SegmentIvf {
+            start,
+            end,
+            index: Arc::new(index),
+        }))
+    }
+    /// Build and publish an IVF index from the current live set.
+    ///
+    /// Heavy work (sampling + k-means) runs off the store lock under the
+    /// `build_mutex`, so compaction cannot interleave and slot numbers
+    /// stay stable. Publication happens atomically under the store write
+    /// lock: slots appended during the build are adopted, pending slots are
+    /// drained, and only afterwards does the index become visible, so probe
+    /// search never misses a point.
+    pub(super) fn build_ivf_index(&self, config: IvfConfig) -> Result<bool> {
+        let files = self.data_arc();
+        let _compact_guard = self.compact_mutex.lock();
+        let _guard = self.build_mutex.lock();
+
+        let (dim, metric, segment_slots, next_slot, name) = {
+            let inner = self.inner.read();
+            (
+                inner.meta.vector_size,
+                inner.meta.distance,
+                inner.meta.segment_slots,
+                inner.meta.next_slot,
+                inner.meta.collection.clone(),
+            )
+        };
+        let boundary = segments::immutable_end(next_slot, segment_slots);
+        if boundary == 0 {
+            return Ok(false);
+        }
+        let step = segment_slots.max(1);
+        let tombstones = files.tombstones.load();
+        let total = (0..boundary)
+            .filter(|slot| !tombstones.bit(*slot as usize))
+            .count();
+        drop(tombstones);
+        if (total as u64) < config.min_build_points.max(1) {
+            return Ok(false);
+        }
+
+        self.building.store(true, AtomicOrdering::Relaxed);
+        self.build_points_total
+            .store(total as u64, AtomicOrdering::Relaxed);
+        self.build_inserted.store(0, AtomicOrdering::Relaxed);
+        let build_started = Instant::now();
+        let mut built = Vec::new();
+        for start in (0..boundary).step_by(step as usize) {
+            let end = (start + step).min(boundary);
+            let live = {
+                let tombstones = files.tombstones.load();
+                (start..end)
+                    .filter(|slot| !tombstones.bit(*slot as usize))
+                    .count()
+            };
+            if let Some(segment) =
+                self.rebuild_segment_ivf(start, end, &name, dim, metric, segment_slots, &config)?
+            {
+                built.push(segment);
+            }
+            self.build_inserted
+                .fetch_add(live as u64, AtomicOrdering::Relaxed);
+        }
+        let published = !built.is_empty();
+        files.ivf_segments.store(Arc::new(built));
+        self.build_inserted
+            .store(total as u64, AtomicOrdering::Relaxed);
+        self.building.store(false, AtomicOrdering::Relaxed);
+        self.needs_rebuild
+            .store(self.pending_len() >= step as usize, AtomicOrdering::Relaxed);
+        if published {
+            self.metrics
+                .record_index_build(IndexTier::Ivf, build_started.elapsed());
+            tracing::info!(collection = %name, points = total, "IVF segment indexes published");
+        }
+        Ok(published)
+    }
+    /// Incorporate pending slots into segment-local IVF indexes. Completed
+    /// segments are rebuilt; the still-growing first segment keeps taking
+    /// incremental assignments, matching the HNSW drain's visibility rules.
+    pub(super) fn drain_pending_ivf(&self, config: IvfConfig) {
+        let files = self.data_arc();
+        let (dim, metric, segment_slots, next_slot, name) = {
+            let inner = self.inner.read();
+            (
+                inner.meta.vector_size,
+                inner.meta.distance,
+                inner.meta.segment_slots,
+                inner.meta.next_slot,
+                inner.meta.collection.clone(),
+            )
+        };
+        let boundary = segments::immutable_end(next_slot, segment_slots);
+        let pending: Vec<u32> = {
+            let mut p = self.pending.lock();
+            if p.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *p)
+        };
+        let step = segment_slots.max(1);
+        let _guard = self.build_mutex.lock();
+        let mut segments = (**files.ivf_segments.load()).clone();
+        let mut rebuild_starts: Vec<u32> = Vec::new();
+        let mut failed: Vec<u32> = Vec::new();
+
+        for &slot in &pending {
+            if (slot as u64) >= boundary as u64 {
+                continue;
+            }
+            let local_segment = slot / step * step;
+            if local_segment == 0 && slot < step {
+                if let Some(target) = segments.iter_mut().find(|s| s.start == 0) {
+                    if let Some(v) = Vectors::read_slot_cow(
+                        &files.vectors.snapshot(),
+                        slot as u64,
+                        segment_slots,
+                        dim,
+                        files.vectors.dtype_meta(),
+                    )
+                    .ok()
+                    .flatten()
+                    {
+                        target.index.assign_slot(slot - target.start, &v);
+                        target.index.note_upsert();
+                    }
+                    target.end = target.end.max(slot + 1);
+                    continue;
+                }
+            }
+            if !rebuild_starts.contains(&local_segment) {
+                rebuild_starts.push(local_segment);
+            }
+        }
+        for start in rebuild_starts {
+            let end = (start + step).min(boundary);
+            match self.rebuild_segment_ivf(start, end, &name, dim, metric, segment_slots, &config) {
+                Ok(Some(segment)) => {
+                    if let Some(existing) = segments.iter_mut().find(|s| s.start == start) {
+                        *existing = segment;
+                    } else {
+                        segments.push(segment);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "IVF segment rebuild failed");
+                    failed.extend(
+                        pending
+                            .iter()
+                            .copied()
+                            .filter(|slot| *slot >= start && *slot < end),
+                    );
+                }
+            }
+        }
+        segments.sort_by_key(|segment| segment.start);
+        files.ivf_segments.store(Arc::new(segments));
+        let retained: Vec<u32> = pending
+            .into_iter()
+            .filter(|slot| (*slot as u64) >= boundary as u64 || failed.contains(slot))
+            .collect();
+        let retained_len = retained.len();
+        self.pending.lock().extend(retained);
+        self.needs_rebuild
+            .store(retained_len >= step as usize, AtomicOrdering::Relaxed);
+    }
+    /// Measure the current drift ratio of the published IVF index.
+    pub(crate) fn measure_drift(&self, index: &IvfIndex) -> f64 {
+        let files = self.data_arc();
+        let (next_slot, segment_slots) = {
+            let inner = self.inner.read();
+            (inner.meta.next_slot as u32, inner.meta.segment_slots)
+        };
+        let samples = IvfIndex::sample_plan(index.config().sample_limit, next_slot);
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let tombstones = files.tombstones.load();
+        let vsnap = files.vectors.snapshot();
+        index.drift_ratio(
+            &samples,
+            &tombstones,
+            &vsnap,
+            segment_slots,
+            0,
+            files.vectors.dtype_meta(),
+        )
+    }
+
+    /// Published IVF index plus its configuration, for the maintenance
+    /// worker's drift checks. HNSW needs no equivalent: it has no global
+    /// training state to drift away from.
+    pub(crate) fn ivf_state(&self) -> Option<(Arc<IvfIndex>, IvfConfig)> {
+        let files = self.data_arc();
+        let segments = files.ivf_segments.load();
+        let Some(segment) = segments.first() else {
+            return None;
+        };
+        let config = self.inner.read().ivf_config.clone()?;
+        Some((Arc::clone(&segment.index), config))
+    }
+
+    pub(crate) fn record_drift(&self, ratio: f64) {
+        self.inner.write().last_drift_ratio = Some(ratio);
+    }
+}

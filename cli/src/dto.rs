@@ -120,14 +120,8 @@ impl QueryDto {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum TxnOpDto {
-    Upsert {
-        collection: String,
-        point: PointDto,
-    },
-    Delete {
-        collection: String,
-        id: String,
-    },
+    Upsert { collection: String, point: PointDto },
+    Delete { collection: String, id: String },
 }
 
 fn decode<T: DeserializeOwned>(command: &str, text: &str) -> Result<T> {

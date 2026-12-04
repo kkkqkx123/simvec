@@ -79,9 +79,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
 pub fn print_help(command: Option<&str>) {
     match command {
         Some(name) => {
-            if let Some((usage, summary)) = COMMANDS.iter().find(|(usage, _)| {
-                usage.split_whitespace().next() == Some(name)
-            }) {
+            if let Some((usage, summary)) = COMMANDS
+                .iter()
+                .find(|(usage, _)| usage.split_whitespace().next() == Some(name))
+            {
                 eprintln!("{usage}\n  {summary}");
             } else {
                 eprintln!("unknown command: {name}");
@@ -124,11 +125,7 @@ fn point_id(id: &str) -> PointId {
     PointId::from(id)
 }
 
-fn collection_config(
-    engine: &LocalVectorEngine,
-    output: &mut Output,
-    name: &str,
-) -> Result<()> {
+fn collection_config(engine: &LocalVectorEngine, output: &mut Output, name: &str) -> Result<()> {
     let config = engine
         .collection_config(name)?
         .ok_or_else(|| CliError::new(format!("collection not found: {name}")))?;
@@ -209,7 +206,12 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
             Ok(())
         }
         "update_vectors" => {
-            require(args, 3, 3, "update_vectors <collection> <id> <vectors_json>")?;
+            require(
+                args,
+                3,
+                3,
+                "update_vectors <collection> <id> <vectors_json>",
+            )?;
             let vectors = dto::vectors(command, &args[2])?;
             engine.update_named_vectors(&args[0], &point_id(&args[1]), vectors)?;
             Ok(())
@@ -257,56 +259,69 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
                 match token.as_str() {
                     "--limit" => {
                         limit = number_arg(
-                            iter.next()
-                                .ok_or_else(|| CliError::new(format!("{command}: --limit needs a value")))?,
+                            iter.next().ok_or_else(|| {
+                                CliError::new(format!("{command}: --limit needs a value"))
+                            })?,
                             command,
                         )? as usize;
                     }
                     "--offset" => {
                         offset = number_arg(
-                            iter.next()
-                                .ok_or_else(|| CliError::new(format!("{command}: --offset needs a value")))?,
+                            iter.next().ok_or_else(|| {
+                                CliError::new(format!("{command}: --offset needs a value"))
+                            })?,
                             command,
                         )? as usize;
                     }
                     "--radius" => {
-                        let raw = iter.next()
-                            .ok_or_else(|| CliError::new(format!("{command}: --radius needs a value")))?;
-                        radius = Some(raw.parse::<f32>()
-                            .map_err(|err| CliError::new(format!("{command}: invalid --radius {raw:?}: {err}")))?);
+                        let raw = iter.next().ok_or_else(|| {
+                            CliError::new(format!("{command}: --radius needs a value"))
+                        })?;
+                        radius = Some(raw.parse::<f32>().map_err(|err| {
+                            CliError::new(format!("{command}: invalid --radius {raw:?}: {err}"))
+                        })?);
                     }
                     "--max-results" => {
                         max_results = Some(number_arg(
-                            iter.next()
-                                .ok_or_else(|| CliError::new(format!("{command}: --max-results needs a value")))?,
+                            iter.next().ok_or_else(|| {
+                                CliError::new(format!("{command}: --max-results needs a value"))
+                            })?,
                             command,
                         )? as usize);
                     }
                     "--threshold" => {
-                        let raw = iter.next()
-                            .ok_or_else(|| CliError::new(format!("{command}: --threshold needs a value")))?;
-                        threshold = Some(raw.parse::<f32>()
-                            .map_err(|err| CliError::new(format!("{command}: invalid --threshold {raw:?}: {err}")))?);
+                        let raw = iter.next().ok_or_else(|| {
+                            CliError::new(format!("{command}: --threshold needs a value"))
+                        })?;
+                        threshold = Some(raw.parse::<f32>().map_err(|err| {
+                            CliError::new(format!("{command}: invalid --threshold {raw:?}: {err}"))
+                        })?);
                     }
                     "--no-threshold" => no_threshold = true,
                     other if other.starts_with("--") => {
-                        return Err(CliError::new(format!("{command}: unknown option {other:?}")));
+                        return Err(CliError::new(format!(
+                            "{command}: unknown option {other:?}"
+                        )));
                     }
                     other => {
                         let flag = flag_arg(other, command)?;
                         match positional {
                             0 => with_payload = flag,
                             1 => with_vector = flag,
-                            _ => return Err(CliError::new(format!("{command}: too many positional flags"))),
+                            _ => {
+                                return Err(CliError::new(format!(
+                                    "{command}: too many positional flags"
+                                )))
+                            }
                         }
                         positional += 1;
                     }
                 }
             }
             if radius.is_some() && threshold.is_some() {
-                return Err(CliError::new(
-                    format!("{command}: --radius and --threshold are mutually exclusive"),
-                ));
+                return Err(CliError::new(format!(
+                    "{command}: --radius and --threshold are mutually exclusive"
+                )));
             }
             let mut query = simvec::SearchQuery::new(vector, limit)
                 .with_offset(offset)
@@ -341,7 +356,12 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
             output.print_u64(engine.count_by_filter(&args[0], &filter)?)
         }
         "scroll" => {
-            require(args, 2, 5, "scroll <collection> <limit> [offset] [with_payload] [with_vector]")?;
+            require(
+                args,
+                2,
+                5,
+                "scroll <collection> <limit> [offset] [with_payload] [with_vector]",
+            )?;
             let limit = number_arg(&args[1], command)? as usize;
             let offset = args.get(2).map(|value| point_id(value));
             let with_payload = match args.get(3) {
@@ -352,13 +372,8 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
                 Some(value) => Some(flag_arg(value, command)?),
                 None => None,
             };
-            let (points, next) = engine.scroll(
-                &args[0],
-                limit,
-                offset.as_ref(),
-                with_payload,
-                with_vector,
-            )?;
+            let (points, next) =
+                engine.scroll(&args[0], limit, offset.as_ref(), with_payload, with_vector)?;
             output.print_json(&json!({
                 "points": points,
                 "next_offset": next.map(|id| id.to_string()),
@@ -457,9 +472,8 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
                 3,
                 "snapshot_incremental <collection> <base> <dest>",
             )?;
-            output.print_json(&engine.snapshot_collection_incremental(
-                &args[0], &args[1], &args[2],
-            )?)
+            output
+                .print_json(&engine.snapshot_collection_incremental(&args[0], &args[1], &args[2])?)
         }
         "verify_snapshot" => {
             require(args, 1, 1, "verify_snapshot <src>")?;
@@ -495,8 +509,8 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
         "set_default_hnsw" => {
             require(args, 1, 1, "set_default_hnsw <json>")?;
             let config = dto::value(command, &args[0])?;
-            let config = serde_json::from_value(config)
-                .map_err(|err| CliError::json(command, err))?;
+            let config =
+                serde_json::from_value(config).map_err(|err| CliError::json(command, err))?;
             engine.set_default_hnsw_config(config);
             Ok(())
         }
@@ -507,8 +521,8 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
         "set_default_ivf" => {
             require(args, 1, 1, "set_default_ivf <json>")?;
             let config = dto::value(command, &args[0])?;
-            let config = serde_json::from_value(config)
-                .map_err(|err| CliError::json(command, err))?;
+            let config =
+                serde_json::from_value(config).map_err(|err| CliError::json(command, err))?;
             engine.set_default_ivf_config(config);
             Ok(())
         }
@@ -519,8 +533,8 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
         "set_default_quant" => {
             require(args, 1, 1, "set_default_quant <json>")?;
             let config = dto::value(command, &args[0])?;
-            let config = serde_json::from_value(config)
-                .map_err(|err| CliError::json(command, err))?;
+            let config =
+                serde_json::from_value(config).map_err(|err| CliError::json(command, err))?;
             engine.set_default_quantization_config(config);
             Ok(())
         }

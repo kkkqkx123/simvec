@@ -38,7 +38,9 @@ pub fn run(args: Vec<String>) -> i32 {
                 1
             }
             Ok(mut shell) => {
-                shell.set_bail(batch || command.is_some() || !interactive && !std::io::stdin().is_terminal());
+                shell.set_bail(
+                    batch || command.is_some() || !interactive && !std::io::stdin().is_terminal(),
+                );
                 match command {
                     Some(line) => shell.execute_line(&line),
                     None if interactive || std::io::stdin().is_terminal() => {
@@ -85,9 +87,7 @@ fn parse_args(args: Vec<String>) -> std::result::Result<Invocation, CliError> {
             }
             other if path.is_none() => path = Some(other.to_string()),
             other if command.is_none() => command = Some(other.to_string()),
-            other => {
-                return Ok(Invocation::Invalid(format!("unexpected argument: {other}")))
-            }
+            other => return Ok(Invocation::Invalid(format!("unexpected argument: {other}"))),
         }
     }
     if batch && interactive {
@@ -96,7 +96,9 @@ fn parse_args(args: Vec<String>) -> std::result::Result<Invocation, CliError> {
         ));
     }
     let Some(path) = path else {
-        return Ok(Invocation::Invalid("engine directory is required".to_string()));
+        return Ok(Invocation::Invalid(
+            "engine directory is required".to_string(),
+        ));
     };
     Ok(Invocation::Run {
         path,

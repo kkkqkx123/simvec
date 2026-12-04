@@ -140,8 +140,9 @@ impl CollectionStore {
                 .with_payload
                 .unwrap_or(crate::types::DEFAULT_WITH_PAYLOAD);
         let ps_guard = need_payload.then(|| data.payload_store.load());
-        let payload_view: Option<&SegmentPayloadStore> =
-            ps_guard.as_ref().and_then(|guard| (**guard).as_ref().as_ref());
+        let payload_view: Option<&SegmentPayloadStore> = ps_guard
+            .as_ref()
+            .and_then(|guard| (**guard).as_ref().as_ref());
         let filtered = query.filter.is_some();
         let snap = SearchSnapshot {
             dim,

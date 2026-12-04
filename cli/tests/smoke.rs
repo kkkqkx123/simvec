@@ -24,7 +24,11 @@ fn one_shot_commands_cover_the_core_path() {
             "'{\"vector_size\":2,\"distance\":\"Cosine\",\"index\":\"Flat\"}'",
         ],
     );
-    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
 
     let upserted = invoke(
         root,
@@ -68,21 +72,47 @@ fn one_shot_search_vector_flags_cap_and_threshold() {
 
     let created = invoke(
         root,
-        &["create", "docs", "'{\"vector_size\":2,\"distance\":\"Cosine\",\"index\":\"Flat\"}'"],
+        &[
+            "create",
+            "docs",
+            "'{\"vector_size\":2,\"distance\":\"Cosine\",\"index\":\"Flat\"}'",
+        ],
     );
-    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
 
     // Five points with distinct scores against the probe vector [1,0].
     let points = "'[{\"id\":\"a\",\"vector\":[1,0]},{\"id\":\"b\",\"vector\":[0.9,0.1]},{\"id\":\"c\",\"vector\":[0.8,0.2]},{\"id\":\"d\",\"vector\":[0.1,0.9]},{\"id\":\"e\",\"vector\":[0,1]}]'";
     let upserted = invoke(root, &["upsert", "docs", points]);
-    assert!(upserted.status.success(), "{}", String::from_utf8_lossy(&upserted.stderr));
+    assert!(
+        upserted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&upserted.stderr)
+    );
 
     // --radius + --max-results 3 caps the result set at 3.
     let capped = invoke(
         root,
-        &["search_vector", "docs", "'[1,0]'", "--radius", "0.5", "--max-results", "3", "off", "off"],
+        &[
+            "search_vector",
+            "docs",
+            "'[1,0]'",
+            "--radius",
+            "0.5",
+            "--max-results",
+            "3",
+            "off",
+            "off",
+        ],
     );
-    assert!(capped.status.success(), "{}", String::from_utf8_lossy(&capped.stderr));
+    assert!(
+        capped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&capped.stderr)
+    );
     let body = String::from_utf8_lossy(&capped.stdout);
     let count = body.matches("\"id\"").count();
     assert_eq!(count, 3, "max-results must cap the page to 3: {body}");
@@ -90,9 +120,20 @@ fn one_shot_search_vector_flags_cap_and_threshold() {
     // --threshold with --radius is rejected (mutually exclusive).
     let conflict = invoke(
         root,
-        &["search_vector", "docs", "'[1,0]'", "--radius", "0.5", "--threshold", "0.2"],
+        &[
+            "search_vector",
+            "docs",
+            "'[1,0]'",
+            "--radius",
+            "0.5",
+            "--threshold",
+            "0.2",
+        ],
     );
-    assert!(!conflict.status.success(), "radius+threshold must be rejected");
+    assert!(
+        !conflict.status.success(),
+        "radius+threshold must be rejected"
+    );
 }
 
 #[test]

@@ -386,11 +386,7 @@ impl CollectionStore {
         payload_bytes: u64,
     ) -> u64 {
         let dim = inner.meta.vector_size;
-        let stride = self
-            .data_arc()
-            .vectors
-            .dtype_meta()
-            .bytes_per_vector(dim) as u64;
+        let stride = self.data_arc().vectors.dtype_meta().bytes_per_vector(dim) as u64;
         self.estimate_locked(inner)
             .saturating_add(fresh.saturating_mul(stride))
             .saturating_add(payload_bytes)
