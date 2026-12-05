@@ -286,43 +286,40 @@ impl CollectionStore {
             match op {
                 WalRecord::Upsert { point } => {
                     let id = PointId::from(point.id.as_str());
-                    if stale_for_id(inner, &id, lsn) {
+                    if inner.replaying && stale_for_id(inner, &id, lsn) {
                         continue;
                     }
                     let point = point.to_point()?;
                     // An overwrite moves the id to a new slot and tombstones
                     // the old one, so both segments have dirty bytes to flush.
                     let previous = inner.lookup_slot(&id);
-                    self.apply_upsert_locked(inner, &point, lsn)?;
+                    let slot =
+                        self.apply_upsert_locked(inner, &point, lsn, previous)?;
                     if let Some(old) = previous {
                         applied_slots.push(old);
                     }
-                    if let Some(slot) = inner.lookup_slot(&id) {
-                        applied_slots.push(slot);
-                    }
+                    applied_slots.push(slot);
                     touched.push(id);
                 }
                 WalRecord::Delete { point_id } => {
                     let id = PointId::from(point_id.as_str());
-                    if stale_for_id(inner, &id, lsn) {
+                    if inner.replaying && stale_for_id(inner, &id, lsn) {
                         continue;
                     }
-                    if let Some(slot) = inner.lookup_slot(&id) {
+                    if let Some(slot) = self.apply_delete_locked(inner, &id)? {
                         applied_slots.push(slot);
                     }
-                    self.apply_delete_locked(inner, &id)?;
                     touched.push(id);
                 }
                 WalRecord::DeleteBatch { point_ids } => {
                     for id in point_ids {
                         let id = PointId::from(id.as_str());
-                        if stale_for_id(inner, &id, lsn) {
+                        if inner.replaying && stale_for_id(inner, &id, lsn) {
                             continue;
                         }
-                        if let Some(slot) = inner.lookup_slot(&id) {
+                        if let Some(slot) = self.apply_delete_locked(inner, &id)? {
                             applied_slots.push(slot);
                         }
-                        self.apply_delete_locked(inner, &id)?;
                         touched.push(id);
                     }
                 }
@@ -414,13 +411,16 @@ impl CollectionStore {
         inner: &mut StoreInner,
         point: &VectorPoint,
         lsn: u64,
-    ) -> Result<()> {
+        previous: Option<u32>,
+    ) -> Result<u32> {
         validate_point(&inner.meta, point)?;
         let data = self.data_arc();
         let id = point.id.clone();
+        // Timing only splits the existing steps for measurement; the order
+        // and the error propagation stay exactly as before.
+        let keys_started = std::time::Instant::now();
         // The id keeps its water mark but not its slot. `reserved` only marks
         // presence for new ids, so a consumed reservation is cleared here.
-        let previous = inner.lookup_slot(&id);
         inner.reserved.remove_value(&id);
         let slot = match previous {
             Some(old) if inner.replaying => old,
@@ -439,7 +439,9 @@ impl CollectionStore {
             }
             None => self.publish_slot_locked(inner, &id, slot)?,
         }
-
+        self.metrics
+            .record_apply_upsert_keys(keys_started.elapsed());
+        let vector_started = std::time::Instant::now();
         data.vectors.write_slot(slot as u64, point.vector())?;
         // Mirror the vector into quantized storage when ready.
         if let Some(q) = data.quant.read().as_ref() {
@@ -461,7 +463,13 @@ impl CollectionStore {
                 }
             }
         }
+        self.metrics
+            .record_apply_upsert_vector(vector_started.elapsed());
+        let payload_started = std::time::Instant::now();
         self.write_payload_at(slot, point.payload.as_ref(), lsn)?;
+        self.metrics
+            .record_apply_upsert_payload(payload_started.elapsed());
+        let index_started = std::time::Instant::now();
         self.register_slot(slot, point.vector(), inner.meta.segment_slots);
         inner
             .filter_bitmap
@@ -469,7 +477,9 @@ impl CollectionStore {
         inner
             .payload_indexes
             .register_slot(slot, point.payload.as_ref());
-        Ok(())
+        self.metrics
+            .record_apply_upsert_index(index_started.elapsed());
+        Ok(slot)
     }
 
     /// Resolve a slot for the next upsert.
@@ -547,11 +557,16 @@ impl CollectionStore {
         Some(slot)
     }
 
-    pub(super) fn apply_delete_locked(&self, inner: &mut StoreInner, id: &PointId) -> Result<()> {
+    pub(super) fn apply_delete_locked(
+        &self,
+        inner: &mut StoreInner,
+        id: &PointId,
+    ) -> Result<Option<u32>> {
         if let Some(slot) = inner.remove_id(id) {
             self.apply_delete_slot_locked(inner, slot)?;
+            return Ok(Some(slot));
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn apply_delete_slot_locked(&self, inner: &mut StoreInner, slot: u32) -> Result<()> {

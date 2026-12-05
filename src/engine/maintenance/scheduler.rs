@@ -441,6 +441,28 @@ pub(super) fn sweep_hnsw(
                 .index_info()
                 .map_or(0, |info| info.built_at_live_count as usize);
             if CollectionStore::pending_warrants_rebuild(pending, nodes) {
+                // Ingestion backoff: wait until a whole segment of new live
+                // points has accumulated before paying for a full rebuild.
+                // The per-tick incremental drain still runs, so visibility
+                // converges without the rebuild; the final state is reached
+                // by an explicit optimize or build.
+                let built_at = store
+                    .index_info()
+                    .map_or(0, |info| info.built_at_live_count);
+                let live = store.count();
+                let segment_slots = store.meta().segment_slots as u64;
+                if segment_slots != 0 && live.saturating_sub(built_at) < segment_slots {
+                    tracing::debug!(
+                        collection = %name,
+                        pending,
+                        nodes,
+                        live,
+                        built_at,
+                        segment_slots,
+                        "HNSW rebuild deferred until one segment accumulates"
+                    );
+                    return;
+                }
                 tracing::info!(
                     collection = %name,
                     pending,

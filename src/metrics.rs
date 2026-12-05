@@ -194,6 +194,14 @@ pub struct Metrics {
     wal_flush_latency: PowerLatencyHistogram,
     /// Record-apply phase of one transaction (inside `apply_queued_txn`).
     apply_records_latency: PowerLatencyHistogram,
+    /// One upsert key/id publication inside `apply_upsert_locked`.
+    apply_upsert_keys_latency: PowerLatencyHistogram,
+    /// One upsert vector write inside `apply_upsert_locked`.
+    apply_upsert_vector_latency: PowerLatencyHistogram,
+    /// One upsert payload write inside `apply_upsert_locked`.
+    apply_upsert_payload_latency: PowerLatencyHistogram,
+    /// One upsert index registration inside `apply_upsert_locked`.
+    apply_upsert_index_latency: PowerLatencyHistogram,
 
     search_total: AtomicU64,
     search_exact: AtomicU64,
@@ -282,6 +290,30 @@ impl Metrics {
     /// Record one transaction's record-apply phase.
     pub fn record_apply_records(&self, elapsed: Duration) {
         self.apply_records_latency.record(elapsed.as_nanos() as u64);
+    }
+
+    /// Record one upsert key/id publication.
+    pub fn record_apply_upsert_keys(&self, elapsed: Duration) {
+        self.apply_upsert_keys_latency
+            .record(elapsed.as_nanos() as u64);
+    }
+
+    /// Record one upsert vector write.
+    pub fn record_apply_upsert_vector(&self, elapsed: Duration) {
+        self.apply_upsert_vector_latency
+            .record(elapsed.as_nanos() as u64);
+    }
+
+    /// Record one upsert payload write.
+    pub fn record_apply_upsert_payload(&self, elapsed: Duration) {
+        self.apply_upsert_payload_latency
+            .record(elapsed.as_nanos() as u64);
+    }
+
+    /// Record one upsert index registration.
+    pub fn record_apply_upsert_index(&self, elapsed: Duration) {
+        self.apply_upsert_index_latency
+            .record(elapsed.as_nanos() as u64);
     }
 
     /// Record one exact-search parallel scan stage.
@@ -460,6 +492,10 @@ impl Metrics {
             apply_queueing: self.apply_queueing_latency.summary(),
             wal_flush: self.wal_flush_latency.summary(),
             apply_records: self.apply_records_latency.summary(),
+            apply_upsert_keys: self.apply_upsert_keys_latency.summary(),
+            apply_upsert_vector: self.apply_upsert_vector_latency.summary(),
+            apply_upsert_payload: self.apply_upsert_payload_latency.summary(),
+            apply_upsert_index: self.apply_upsert_index_latency.summary(),
 
             search_total: self.search_total.load(Ordering::Relaxed),
             search_exact: self.search_exact.load(Ordering::Relaxed),
@@ -525,6 +561,14 @@ pub struct MetricsSnapshot {
     pub wal_flush: LatencySummary,
     /// Record-apply phase of one transaction.
     pub apply_records: LatencySummary,
+    /// One upsert key/id publication.
+    pub apply_upsert_keys: LatencySummary,
+    /// One upsert vector write.
+    pub apply_upsert_vector: LatencySummary,
+    /// One upsert payload write.
+    pub apply_upsert_payload: LatencySummary,
+    /// One upsert index registration.
+    pub apply_upsert_index: LatencySummary,
 
     // Searches.
     pub search_total: u64,

@@ -18,13 +18,15 @@ use super::{ScoredSlot, SearchSnapshot};
 /// Scoring inputs shared by every slot evaluation of one quantized scan:
 /// the payload filter plus the preprocessed query and the code snapshot it
 /// scores against. Bundles the values the hot `quant_scan_step` otherwise
-/// threads as separate parameters. The unused metric is intentionally not
-/// carried: quantized scoring compares codes, never raw vectors.
+/// threads as separate parameters. The metric and per-search norm serve
+/// only the exact fallback for slots without stored codes.
 pub(super) struct QuantScoring<'a> {
     pub query: &'a SearchQuery,
     pub q_snap: &'a [Arc<Mmap>],
     pub bytes_per_vector: usize,
     pub qq: &'a QuantQuery<'a>,
+    pub metric: crate::types::DistanceMetric,
+    pub query_norm: Option<f32>,
 }
 
 impl CollectionStore {
@@ -79,41 +81,43 @@ impl CollectionStore {
             .unwrap_or(0)
             .saturating_add(query.effective_limit());
         let quant_k = (k * oversample).min(next_slot as usize).max(k);
-
-        let heap: BinaryHeap<std::cmp::Reverse<ScoredSlot>> = (0..next_slot as u32)
+        let query_norm =
+            crate::distance::query_norm_for_search(metric, query.primary_vector());
+        let scoring = QuantScoring {
+            query,
+            q_snap: &q_snap_arc,
+            bytes_per_vector,
+            qq: &qq,
+            metric,
+            query_norm,
+        };
+        let (heap, fallback): (
+            BinaryHeap<std::cmp::Reverse<ScoredSlot>>,
+            Vec<(f32, u32)>,
+        ) = (0..next_slot as u32)
             .into_par_iter()
             .filter(|s| !snap.tombstones.bit(*s as usize))
             .fold(
-                || BinaryHeap::with_capacity(quant_k),
+                || (BinaryHeap::with_capacity(quant_k), Vec::new()),
                 |mut acc, s| {
-                    self.quant_scan_step(
-                        &mut acc,
-                        s,
-                        quant_k,
-                        &QuantScoring {
-                            query,
-                            q_snap: &q_snap_arc,
-                            bytes_per_vector,
-                            qq: &qq,
-                        },
-                        snap,
-                    );
+                    self.quant_scan_step(&mut acc.0, &mut acc.1, s, quant_k, &scoring, snap);
                     acc
                 },
             )
             .reduce(
-                || BinaryHeap::with_capacity(quant_k),
+                || (BinaryHeap::with_capacity(quant_k), Vec::new()),
                 |mut acc, other| {
-                    for item in other.into_iter() {
-                        if acc.len() < quant_k {
-                            acc.push(item);
-                        } else if let Some(std::cmp::Reverse(min)) = acc.peek() {
+                    for item in other.0.into_iter() {
+                        if acc.0.len() < quant_k {
+                            acc.0.push(item);
+                        } else if let Some(std::cmp::Reverse(min)) = acc.0.peek() {
                             if item.0 > *min {
-                                acc.pop();
-                                acc.push(item);
+                                acc.0.pop();
+                                acc.0.push(item);
                             }
                         }
                     }
+                    acc.1.extend(other.1);
                     acc
                 },
             );
@@ -122,10 +126,10 @@ impl CollectionStore {
             .into_iter()
             .map(|std::cmp::Reverse(s)| (s.score, s.slot))
             .collect();
-        // Already sorted by quant score; now rerank the limited set with exact
-        // vectors for guaranteed recall of the visible top-k.
-        // If heap empty, fall back to exact (no candidates pass filter).
-        if quant_candidates.is_empty() {
+        // Slots without stored codes fall back to exact distances so the
+        // quantized scan still covers the full live set.
+        // If both heaps are empty, no candidate passed the filter.
+        if quant_candidates.is_empty() && fallback.is_empty() {
             self.metrics
                 .record_search(SearchPath::Quantized, filtered, started.elapsed());
             return self.finish_scored(
@@ -151,36 +155,18 @@ impl CollectionStore {
         // (truncated to k). Quantized scores are internally consistent with
         // the metric; Binary Hamming is only coarsely monotonic in the true
         // distance, which `QuantizationSearchParams::rescore` documents.
+        // Exact-fallback slots keep their exact scores even in this mode so
+        // no live slot is silently dropped.
         let final_scored = if !rescore {
             quant_candidates.truncate(k);
+            quant_candidates.extend(fallback);
             quant_candidates
         } else {
-            // Rerank with exact distances for guaranteed recall of the
-            // visible top-k. The per-search query norm is reused here as
-            // well; scores still come from authoritative vectors.
-            let query_norm = crate::distance::query_norm_for_search(metric, query.primary_vector());
-            let mut reranked: Vec<(f32, u32)> = Vec::with_capacity(quant_candidates.len());
-            for (_, slot) in quant_candidates {
-                let Some(v) = Vectors::read_slot_cow(
-                    snap.vsnap,
-                    slot as u64,
-                    snap.segment_slots,
-                    snap.dim,
-                    snap.dtype_meta,
-                )
-                .ok()
-                .flatten() else {
-                    continue;
-                };
-                let dist = crate::distance::distance_with_query_norm(
-                    metric,
-                    query.primary_vector(),
-                    &v,
-                    query_norm,
-                );
-                let score = crate::distance::to_score(metric, dist);
-                reranked.push((score, slot));
-            }
+            // Rerank the code-ordered candidates with authoritative vectors
+            // through the shared exact rescorer, then merge the exact
+            // fallback slots that never had codes.
+            let mut reranked = self.rescore_exact(quant_candidates, true, query, snap);
+            reranked.extend(fallback);
             reranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             reranked
         };
@@ -213,6 +199,7 @@ impl CollectionStore {
     pub(super) fn quant_scan_step(
         &self,
         heap: &mut BinaryHeap<std::cmp::Reverse<ScoredSlot>>,
+        fallback: &mut Vec<(f32, u32)>,
         slot: u32,
         k: usize,
         scoring: &QuantScoring<'_>,
@@ -252,6 +239,27 @@ impl CollectionStore {
             snap.segment_slots,
             scoring.bytes_per_vector,
         ) else {
+            // No stored code covers this slot, so score it exactly to keep
+            // the full live set visible. The rescore pass leaves these
+            // exact scores unchanged.
+            let Some(v) = Vectors::read_slot_cow(
+                snap.vsnap,
+                slot as u64,
+                snap.segment_slots,
+                snap.dim,
+                snap.dtype_meta,
+            )
+            .ok()
+            .flatten() else {
+                return;
+            };
+            let dist = crate::distance::distance_with_query_norm(
+                scoring.metric,
+                scoring.query.primary_vector(),
+                &v,
+                scoring.query_norm,
+            );
+            fallback.push((crate::distance::to_score(scoring.metric, dist), slot));
             return;
         };
         // Hot path: preprocessed query + code bytes only, no locks.

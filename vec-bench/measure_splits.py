@@ -91,6 +91,10 @@ def mode_write(args) -> int:
                 "flush_ms": _diff_mean(m0["wal_flush"], m1["wal_flush"]),
                 "records_ms": _diff_mean(m0["apply_records"], m1["apply_records"]),
                 "apply_txn_ms": _diff_mean(m0["apply_txn"], m1["apply_txn"]),
+                "keys_ms": _diff_mean(m0.get("apply_upsert_keys", {}), m1.get("apply_upsert_keys", {})),
+                "vector_ms": _diff_mean(m0.get("apply_upsert_vector", {}), m1.get("apply_upsert_vector", {})),
+                "payload_ms": _diff_mean(m0.get("apply_upsert_payload", {}), m1.get("apply_upsert_payload", {})),
+                "index_ms": _diff_mean(m0.get("apply_upsert_index", {}), m1.get("apply_upsert_index", {})),
             })
             inserted += len(ids)
             n += 1
@@ -113,6 +117,10 @@ def mode_write(args) -> int:
                 "flush_ms": float(np.percentile([b["flush_ms"] for b in per_batch], 50)),
                 "records_ms": float(np.percentile(rec, 50)),
                 "apply_txn_ms": float(np.percentile([b["apply_txn_ms"] for b in per_batch], 50)),
+                "keys_ms": float(np.percentile([b["keys_ms"] for b in per_batch], 50)),
+                "vector_ms": float(np.percentile([b["vector_ms"] for b in per_batch], 50)),
+                "payload_ms": float(np.percentile([b["payload_ms"] for b in per_batch], 50)),
+                "index_ms": float(np.percentile([b["index_ms"] for b in per_batch], 50)),
             },
             "apply_records_growth": {
                 "first5_ms": float(np.mean(rec[:5])) if rec else 0.0,
@@ -122,6 +130,10 @@ def mode_write(args) -> int:
             "per_batch_records_ms": [float(v) for v in rec],
             "per_batch_flush_ms": [float(b["flush_ms"]) for b in per_batch],
             "per_batch_ffi_ms": [float(v) for v in ffi],
+            "per_batch_keys_ms": [float(b["keys_ms"]) for b in per_batch],
+            "per_batch_vector_ms": [float(b["vector_ms"]) for b in per_batch],
+            "per_batch_payload_ms": [float(b["payload_ms"]) for b in per_batch],
+            "per_batch_index_ms": [float(b["index_ms"]) for b in per_batch],
             "maintenance_overlap": {
                 k: final.get(k, 0) - base.get(k, 0)
                 for k in ("hnsw_builds", "checkpoints", "compactions")
