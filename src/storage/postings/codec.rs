@@ -236,7 +236,7 @@ pub(super) fn index_record_blocks(
                 "invalid posting bit width {bits}"
             )));
         }
-        let packed_len = (block_len * bits as usize + 7) / 8;
+        let packed_len = (block_len * bits as usize).div_ceil(8);
         if pos + packed_len > body.len() {
             return Err(VectorSearchError::CorruptData(
                 "short bitpacked block".into(),
@@ -315,7 +315,7 @@ pub(super) fn decode_indexed_block(
             "invalid posting bit width {bits}"
         )));
     }
-    let packed_len = (block_len * bits as usize + 7) / 8;
+    let packed_len = (block_len * bits as usize).div_ceil(8);
     let packed = body
         .get(pos..pos + packed_len)
         .ok_or_else(|| VectorSearchError::CorruptData("short bitpacked block".into()))?;
@@ -367,7 +367,7 @@ pub(super) fn pack_deltas(values: &[u32], bits: u8) -> Vec<u8> {
         return Vec::new();
     }
     let total_bits = values.len() * bits as usize;
-    let mut out = vec![0u8; (total_bits + 7) / 8];
+    let mut out = vec![0u8; total_bits.div_ceil(8)];
     for (i, &value) in values.iter().enumerate() {
         let base = i * bits as usize;
         for bit in 0..bits as usize {
@@ -387,7 +387,7 @@ pub(super) fn unpack_deltas(bytes: &[u8], n: usize, bits: u8) -> Result<Vec<u32>
     let total_bits = n
         .checked_mul(bits as usize)
         .ok_or_else(|| VectorSearchError::CorruptData("posting block bit count overflow".into()))?;
-    let needed = (total_bits + 7) / 8;
+    let needed = total_bits.div_ceil(8);
     if bytes.len() < needed {
         return Err(VectorSearchError::CorruptData(format!(
             "short bitpacked block: need {needed} bytes, have {}",
@@ -502,7 +502,7 @@ pub(super) fn decode_record(
                 "invalid posting bit width {bits}"
             )));
         }
-        let packed_len = (block_len * bits as usize + 7) / 8;
+        let packed_len = (block_len * bits as usize).div_ceil(8);
         if pos + packed_len > body.len() {
             return Err(VectorSearchError::CorruptData(
                 "short bitpacked block".into(),

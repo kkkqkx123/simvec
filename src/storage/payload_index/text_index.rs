@@ -190,9 +190,12 @@ impl TextIndex {
     }
 }
 
+/// Sorted `(doc, positions)` lists for one term.
+type TermPositions = Vec<(u32, Vec<u32>)>;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TextExport {
-    pub postings: Vec<(String, Vec<(u32, Vec<u32>)>)>,
+    pub postings: Vec<(String, TermPositions)>,
     pub lengths: Vec<(u32, u32)>,
     pub documents: Vec<(u32, TextDocument)>,
 }

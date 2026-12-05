@@ -219,7 +219,7 @@ pub(crate) fn save_hnsw_at(path: &Path, data: &PersistedHnsw) -> Result<()> {
     }
     let disk = PersistedHnswDisk {
         dim: data.dim,
-        distance: data.distance.clone(),
+        distance: data.distance,
         m: data.m,
         ef_construct: data.ef_construct,
         ef_search: data.ef_search,

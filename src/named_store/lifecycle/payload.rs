@@ -19,9 +19,11 @@ impl NamedStore {
     /// a checkpoint that follows a vector-only write does not grow the file.
     pub(super) fn checkpoint_payloads(&self, inner: &mut Inner) -> Result<()> {
         for point in inner.points.iter_mut().flatten() {
-            if point.payload.is_some() && point.payload_blob.is_none() {
-                let bytes = serde_json::to_vec(point.payload.as_ref().expect("checked above"))?;
-                point.payload_blob = Some(self.payloads.load().append(&bytes)?);
+            if let Some(payload) = point.payload.as_ref() {
+                if point.payload_blob.is_none() {
+                    let bytes = serde_json::to_vec(payload)?;
+                    point.payload_blob = Some(self.payloads.load().append(&bytes)?);
+                }
             }
         }
         self.payloads.load().sync()?;

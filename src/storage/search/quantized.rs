@@ -15,6 +15,18 @@ use crate::types::{PointId, SearchQuery, SearchResult};
 
 use super::{ScoredSlot, SearchSnapshot};
 
+/// Scoring inputs shared by every slot evaluation of one quantized scan:
+/// the payload filter plus the preprocessed query and the code snapshot it
+/// scores against. Bundles the values the hot `quant_scan_step` otherwise
+/// threads as separate parameters. The unused metric is intentionally not
+/// carried: quantized scoring compares codes, never raw vectors.
+pub(super) struct QuantScoring<'a> {
+    pub query: &'a SearchQuery,
+    pub q_snap: &'a [Arc<Mmap>],
+    pub bytes_per_vector: usize,
+    pub qq: &'a QuantQuery<'a>,
+}
+
 impl CollectionStore {
     pub(super) fn search_quantized(
         &self,
@@ -78,12 +90,13 @@ impl CollectionStore {
                         &mut acc,
                         s,
                         quant_k,
-                        metric,
-                        query,
-                        &q_snap_arc,
-                        bytes_per_vector,
+                        &QuantScoring {
+                            query,
+                            q_snap: &q_snap_arc,
+                            bytes_per_vector,
+                            qq: &qq,
+                        },
                         snap,
-                        &qq,
                     );
                     acc
                 },
@@ -197,18 +210,13 @@ impl CollectionStore {
 
     /// Hot inner-loop function; parameters are kept flat for zero-cost
     /// inlining in the parallel iterator closure.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn quant_scan_step(
         &self,
         heap: &mut BinaryHeap<std::cmp::Reverse<ScoredSlot>>,
         slot: u32,
         k: usize,
-        _metric: crate::types::DistanceMetric,
-        query: &SearchQuery,
-        q_snap: &[Arc<Mmap>],
-        bytes_per_vector: usize,
+        scoring: &QuantScoring<'_>,
         snap: &SearchSnapshot<'_>,
-        qq: &QuantQuery<'_>,
     ) {
         // Fast pre-filter via bitmap for equality payload conditions, when present.
         if let Some(mask) = snap.filter_mask {
@@ -221,7 +229,7 @@ impl CollectionStore {
         // still need to verify the full filter against payload. For pure
         // equality filters this double-checks but keeps correctness simple; the
         // bitmap already eliminated most non-matching slots cheaply.
-        if let Some(filter) = &query.filter {
+        if let Some(filter) = &scoring.query.filter {
             let Some(id) = Keys::read_key_str(snap.keysnap, slot as usize)
                 .ok()
                 .flatten()
@@ -238,13 +246,16 @@ impl CollectionStore {
                 return;
             }
         }
-        let Some(code) =
-            QuantStore::read_slot(q_snap, slot as u64, snap.segment_slots, bytes_per_vector)
-        else {
+        let Some(code) = QuantStore::read_slot(
+            scoring.q_snap,
+            slot as u64,
+            snap.segment_slots,
+            scoring.bytes_per_vector,
+        ) else {
             return;
         };
         // Hot path: preprocessed query + code bytes only, no locks.
-        let score = QuantStore::score_quantized_for_query(qq, code);
+        let score = QuantStore::score_quantized_for_query(scoring.qq, code);
         let item = ScoredSlot { score, slot };
         if heap.len() < k {
             heap.push(std::cmp::Reverse(item));

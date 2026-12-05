@@ -8,6 +8,7 @@ use super::super::segment_hnsw::{self, SegmentHnsw};
 use super::super::segments;
 use super::super::vectors::Vectors;
 use super::super::CollectionStore;
+use super::SegmentBuildSpec;
 use crate::error::Result;
 use crate::index::{persist, HnswIndex, IndexBuildParams};
 use crate::metrics::IndexTier;
@@ -21,14 +22,17 @@ impl CollectionStore {
     /// slot numbering.
     pub(in crate::storage) fn rebuild_segment_hnsw(
         &self,
-        start: u32,
-        end: u32,
-        name: &str,
-        dim: usize,
-        metric: crate::types::DistanceMetric,
-        segment_slots: u32,
+        spec: SegmentBuildSpec<'_>,
         config: &HnswConfig,
     ) -> Result<Option<SegmentHnsw>> {
+        let SegmentBuildSpec {
+            start,
+            end,
+            name,
+            dim,
+            metric,
+            segment_slots,
+        } = spec;
         let files = self.data_arc();
         let tombstones = files.tombstones.load();
         let vsnap = files.vectors.snapshot();
@@ -46,14 +50,14 @@ impl CollectionStore {
             config,
         )?;
         persist::save_hnsw_at(
-            &segment_hnsw::file_path(&files.dir(), start),
+            &segment_hnsw::file_path(files.dir(), start),
             &built.to_persisted(),
         )?;
         let quant = {
             let guard = files.quant.read();
             match guard.as_ref() {
                 Some(q) if q.is_ready() => q.write_segment_file(
-                    &super::super::quant::segment_file_path(&files.dir(), start),
+                    &super::super::quant::segment_file_path(files.dir(), start),
                     &vsnap,
                     segment_slots,
                     start,
@@ -67,7 +71,7 @@ impl CollectionStore {
             let guard = files.quant.read();
             guard.as_ref().map(|q| {
                 super::super::quant::QuantStore::load_segment_file(
-                    &super::super::quant::segment_file_path(&files.dir(), start),
+                    &super::super::quant::segment_file_path(files.dir(), start),
                     segment_slots,
                     q.bytes_per_vector(),
                 )
@@ -79,7 +83,7 @@ impl CollectionStore {
         // graph above only existed to run the build. A file this call just
         // wrote always opens; anything else degrades to no graph.
         let Some(frozen) = crate::index::hnsw::FrozenHnsw::open(
-            &segment_hnsw::file_path(&files.dir(), start),
+            &segment_hnsw::file_path(files.dir(), start),
             config,
         )?
         else {
@@ -119,7 +123,7 @@ impl CollectionStore {
             // heap unpack, no reverse edges. Damage still discards the file
             // and degrades that segment to exact scan.
             let Some(frozen) = crate::index::hnsw::FrozenHnsw::open(
-                &segment_hnsw::file_path(&files.dir(), start),
+                &segment_hnsw::file_path(files.dir(), start),
                 &config,
             )?
             else {
@@ -148,7 +152,7 @@ impl CollectionStore {
                 let guard = files.quant.read();
                 match guard.as_ref() {
                     Some(q) => super::super::quant::QuantStore::load_segment_file(
-                        &super::super::quant::segment_file_path(&files.dir(), start),
+                        &super::super::quant::segment_file_path(files.dir(), start),
                         segment_slots,
                         q.bytes_per_vector(),
                     )?,
@@ -226,9 +230,17 @@ impl CollectionStore {
                     .filter(|slot| !tombstones.bit(*slot as usize))
                     .count()
             };
-            if let Some(segment) =
-                self.rebuild_segment_hnsw(start, end, &name, dim, metric, segment_slots, &config)?
-            {
+            if let Some(segment) = self.rebuild_segment_hnsw(
+                SegmentBuildSpec {
+                    start,
+                    end,
+                    name: &name,
+                    dim,
+                    metric,
+                    segment_slots,
+                },
+                &config,
+            )? {
                 built.push(segment);
             }
             self.build_inserted
@@ -328,10 +340,12 @@ impl CollectionStore {
                         target.graph.insert_new(
                             slot - target.start,
                             &vector,
-                            &vsnap,
-                            segment_slots,
-                            target.start,
-                            files.vectors.dtype_meta(),
+                            &crate::index::hnsw::SegmentVectors {
+                                vectors: &vsnap,
+                                segment_slots,
+                                slot_base: target.start,
+                                dtype: files.vectors.dtype_meta(),
+                            },
                             &metrics,
                         );
                     }
@@ -346,8 +360,17 @@ impl CollectionStore {
 
         for start in rebuild_starts {
             let end = (start + step).min(boundary);
-            match self.rebuild_segment_hnsw(start, end, &name, dim, metric, segment_slots, &config)
-            {
+            match self.rebuild_segment_hnsw(
+                SegmentBuildSpec {
+                    start,
+                    end,
+                    name: &name,
+                    dim,
+                    metric,
+                    segment_slots,
+                },
+                &config,
+            ) {
                 Ok(Some(segment)) => {
                     if let Some(existing) = graphs.iter_mut().find(|s| s.start == start) {
                         *existing = segment;

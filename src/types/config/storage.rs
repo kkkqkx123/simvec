@@ -187,16 +187,22 @@ mod tests {
 
     #[test]
     fn maintenance_tuning_rejects_zero_pools_and_zero_tick() {
-        let mut config = StorageConfig::default();
-        config.maintenance_tick_secs = 0;
+        let config = StorageConfig {
+            maintenance_tick_secs: 0,
+            ..StorageConfig::default()
+        };
         assert!(config.validate().is_err());
-        let mut config = StorageConfig::default();
-        config.maintenance_checkpoint_workers = 0;
+        let config = StorageConfig {
+            maintenance_checkpoint_workers: 0,
+            ..StorageConfig::default()
+        };
         assert!(config.validate().is_err());
-        let mut config = StorageConfig::default();
-        config.maintenance_checkpoint_workers = 2;
-        config.maintenance_build_workers = 2;
-        config.maintenance_tick_secs = 5;
+        let config = StorageConfig {
+            maintenance_checkpoint_workers: 2,
+            maintenance_build_workers: 2,
+            maintenance_tick_secs: 5,
+            ..StorageConfig::default()
+        };
         config.validate().unwrap();
     }
 }

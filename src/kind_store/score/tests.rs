@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::storage::postings::Postings;
 
@@ -216,7 +215,7 @@ fn pruned_multiterm_respects_filter() {
         p.index(slot, &[5, 6], &[slot as f32 * 0.1, 0.5]).unwrap();
     }
     p.flush(Some(1)).unwrap();
-    let keep_even = |slot: u32| -> Result<bool> { Ok(slot % 2 == 0) };
+    let keep_even = |slot: u32| -> Result<bool> { Ok(slot.is_multiple_of(2)) };
     let mut exact_accept = keep_even;
     let exact = sparse_candidate_scores(
         &p,

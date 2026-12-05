@@ -45,6 +45,12 @@ pub fn hash(bytes: &[u8]) -> u32 {
 /// Incremental CRC32C, used by chained WAL records.
 pub struct Hasher(u32);
 
+impl Default for Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Hasher {
     /// Standard initial state.
     pub fn new() -> Self {

@@ -23,7 +23,7 @@ pub(super) struct ActiveSegment {
 pub(super) fn normalize_capacity(segment_bytes: u64) -> u64 {
     let min = SEG_HEADER_LEN + RECORD_ALIGN;
     let capacity = segment_bytes.max(1).max(min);
-    (capacity + RECORD_ALIGN - 1) / RECORD_ALIGN * RECORD_ALIGN
+    (capacity.div_ceil(RECORD_ALIGN)) * RECORD_ALIGN
 }
 /// Map one segment for reading. A zero-length file is an empty view rather
 /// than a mapping error, which keeps a crash-created segment tolerable.

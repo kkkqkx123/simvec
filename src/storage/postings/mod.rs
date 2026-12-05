@@ -175,13 +175,17 @@ fn segment_dir_name(seg_id: u32) -> String {
 }
 
 /// Persisted dictionary of a single segment: everything needed to answer a
+/// bucket -> (term -> record list). Kept for `MutableRam`; in `Mmap` mode
+/// the dictionary lives in `dict.bin` and this is empty.
+type TermChains = Vec<(u32, Vec<Chain>)>;
+
 /// lookup without reading the bucket files beyond their mapped bytes.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct SegmentMeta {
     buckets: Vec<(u32, u64)>,
     /// bucket -> (term -> record list). Kept for `MutableRam`; in `Mmap` mode
     /// the dictionary lives in `dict.bin` and this is empty.
-    terms: Vec<(u32, Vec<(u32, Vec<Chain>)>)>,
+    terms: Vec<(u32, TermChains)>,
     /// term -> distinct document count at the checkpoint.
     doc_freq: Vec<(u32, u32)>,
     /// Number of entries in `dict.bin` (`Mmap` mode); 0 for `MutableRam`.
@@ -346,6 +350,5 @@ pub struct Postings {
 /// no rewrite), scoped to one segment directory. Merging a term's accumulated
 /// records is deferred to [`merge_chains`] at the checkpoint, so a soft flush
 /// never rewrites a bucket while a writer waits.
-
 #[cfg(test)]
 mod tests;

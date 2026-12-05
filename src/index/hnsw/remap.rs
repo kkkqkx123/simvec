@@ -206,7 +206,7 @@ impl HnswIndex {
                             continue;
                         };
                         for &two_hop in gone.layer(0).read().iter() {
-                            if two_hop as u32 == old {
+                            if two_hop == old {
                                 continue;
                             }
                             if new_of_old

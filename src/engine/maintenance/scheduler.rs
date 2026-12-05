@@ -157,40 +157,49 @@ pub(super) fn requeue(tx: &Sender<MaintenanceJob>, job: MaintenanceJob) {
 /// Serial worker: serves the priority queue first and the bulk queue when it
 /// is empty. This is the whole pool exactly when `maintenance_build_workers`
 /// is zero, preserving the historical behavior.
-#[allow(clippy::too_many_arguments)]
+/// Shared worker state for maintenance threads: the registry every job runs
+/// against plus the queues and bookkeeping shared by all pool modes. Groups
+/// the handles thread entry points otherwise thread as separate parameters.
+pub(in crate::engine) struct MaintenanceWorkerCtx {
+    pub stores: StoreRegistry,
+    pub priority_tx: Sender<MaintenanceJob>,
+    pub bulk_tx: Sender<MaintenanceJob>,
+    pub in_flight: Arc<Mutex<HashSet<String>>>,
+    pub executing: Arc<Mutex<HashSet<String>>>,
+    pub tick: std::time::Duration,
+}
+
+/// Serial worker: serves the priority queue first and the bulk queue when it
+/// is empty. This is the whole pool exactly when `maintenance_build_workers`
+/// is zero, preserving the historical behavior.
 pub(in crate::engine) fn shared_maintenance_loop(
     priority_rx: Arc<Mutex<Receiver<MaintenanceJob>>>,
     bulk_rx: Arc<Mutex<Receiver<MaintenanceJob>>>,
-    stores: StoreRegistry,
-    priority_tx: Sender<MaintenanceJob>,
-    bulk_tx: Sender<MaintenanceJob>,
-    in_flight: Arc<Mutex<HashSet<String>>>,
-    executing: Arc<Mutex<HashSet<String>>>,
-    tick: std::time::Duration,
+    ctx: MaintenanceWorkerCtx,
 ) {
     let mut bulk_alive = true;
     let mut last_sweep = std::time::Instant::now();
     // Short poll so a `Shutdown` on either queue wakes the worker promptly
     // even while it blocks on the priority side.
-    let poll = std::time::Duration::from_millis(100).min(tick);
+    let poll = std::time::Duration::from_millis(100).min(ctx.tick);
     loop {
         match recv_shared(&priority_rx, poll) {
             Ok(MaintenanceJob::Shutdown) => break,
             Ok(job) => {
                 debug_assert!(job.is_priority());
-                if try_begin_collection(&executing, job.collection()) {
-                    run_job(&stores, job, &in_flight, &executing);
+                if try_begin_collection(&ctx.executing, job.collection()) {
+                    run_job(&ctx.stores, job, &ctx.in_flight, &ctx.executing);
                 } else {
-                    requeue(&priority_tx, job);
+                    requeue(&ctx.priority_tx, job);
                 }
                 continue;
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        if last_sweep.elapsed() >= tick {
-            drain_all_pending(&stores);
-            maintenance_sweep(&stores, &priority_tx, &bulk_tx, &in_flight);
+        if last_sweep.elapsed() >= ctx.tick {
+            drain_all_pending(&ctx.stores);
+            maintenance_sweep(&ctx.stores, &ctx.priority_tx, &ctx.bulk_tx, &ctx.in_flight);
             last_sweep = std::time::Instant::now();
         }
         if !bulk_alive {
@@ -199,14 +208,14 @@ pub(in crate::engine) fn shared_maintenance_loop(
         match bulk_rx.lock().try_recv() {
             Ok(MaintenanceJob::Shutdown) => break,
             Ok(job) => {
-                if checkpoint_queued(&in_flight, job.collection()) {
-                    requeue(&bulk_tx, job);
+                if checkpoint_queued(&ctx.in_flight, job.collection()) {
+                    requeue(&ctx.bulk_tx, job);
                     continue;
                 }
-                if try_begin_collection(&executing, job.collection()) {
-                    run_job(&stores, job, &in_flight, &executing);
+                if try_begin_collection(&ctx.executing, job.collection()) {
+                    run_job(&ctx.stores, job, &ctx.in_flight, &ctx.executing);
                 } else {
-                    requeue(&bulk_tx, job);
+                    requeue(&ctx.bulk_tx, job);
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -217,20 +226,14 @@ pub(in crate::engine) fn shared_maintenance_loop(
 
 /// Priority-pool worker: serves only checkpoint/drain jobs. The first thread
 /// also runs the idle-tick sweep; the rest only serve the queue.
-#[allow(clippy::too_many_arguments)]
 pub(in crate::engine) fn priority_maintenance_loop(
     rx: Arc<Mutex<Receiver<MaintenanceJob>>>,
-    stores: StoreRegistry,
-    priority_tx: Sender<MaintenanceJob>,
-    bulk_tx: Sender<MaintenanceJob>,
-    in_flight: Arc<Mutex<HashSet<String>>>,
-    executing: Arc<Mutex<HashSet<String>>>,
-    tick: std::time::Duration,
+    ctx: MaintenanceWorkerCtx,
     sweep: bool,
 ) {
     // Non-sweeping threads poll briefly so `Shutdown` stays responsive.
     let wait = if sweep {
-        tick
+        ctx.tick
     } else {
         std::time::Duration::from_millis(500)
     };
@@ -239,20 +242,20 @@ pub(in crate::engine) fn priority_maintenance_loop(
             Ok(MaintenanceJob::Shutdown) => {
                 // One `Shutdown` wakes one thread; forward it so every
                 // sibling sharing this receiver stops too.
-                let _ = priority_tx.send(MaintenanceJob::Shutdown);
+                let _ = ctx.priority_tx.send(MaintenanceJob::Shutdown);
                 break;
             }
             Ok(job) => {
-                if try_begin_collection(&executing, job.collection()) {
-                    run_job(&stores, job, &in_flight, &executing);
+                if try_begin_collection(&ctx.executing, job.collection()) {
+                    run_job(&ctx.stores, job, &ctx.in_flight, &ctx.executing);
                 } else {
-                    requeue(&priority_tx, job);
+                    requeue(&ctx.priority_tx, job);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
                 if sweep {
-                    drain_all_pending(&stores);
-                    maintenance_sweep(&stores, &priority_tx, &bulk_tx, &in_flight);
+                    drain_all_pending(&ctx.stores);
+                    maintenance_sweep(&ctx.stores, &ctx.priority_tx, &ctx.bulk_tx, &ctx.in_flight);
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,

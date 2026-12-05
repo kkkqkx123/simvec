@@ -186,12 +186,9 @@ impl Wal {
                 tail_crc = crc;
                 total_valid += valid;
             } else {
-                let valid = match walk_valid_prefix(dir, *name) {
-                    Ok(valid) => valid,
-                    // An unreadable segment file reads as empty here; replay
-                    // reports the damage with its segment context.
-                    Err(_) => 0,
-                };
+                // An unreadable segment file reads as empty here; replay
+                // reports the damage with its segment context.
+                let valid = walk_valid_prefix(dir, *name).unwrap_or_default();
                 total_valid += valid;
                 sealed_valid.push(valid);
             }
@@ -367,7 +364,6 @@ impl std::fmt::Debug for Wal {
 }
 
 /// Framed length of a record holding `data_len` payload bytes, 8-aligned.
-
 fn random_seed() -> u32 {
     // Cheap non-cryptographic seed: address entropy plus time. Uniqueness per
     // segment is what matters (a reused file fails CRC), not randomness.

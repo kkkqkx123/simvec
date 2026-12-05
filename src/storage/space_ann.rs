@@ -272,9 +272,11 @@ impl SpaceAnn {
             self.dim,
             self.metric,
             slots,
-            access,
-            u32::MAX, // segment width irrelevant: named sources have no quant
-            0,        // slot_base: graph node ids are global slots
+            &crate::index::hnsw::BuildAccess {
+                access,
+                segment_slots: u32::MAX, // segment width irrelevant: named sources have no quant
+                slot_base: 0,            // graph node ids are global slots
+            },
             None,
             &self.config,
         )?;
@@ -583,6 +585,7 @@ impl SpaceAnn {
             if let Some(quant) = self.quant.as_ref() {
                 if let Some(result) = quant.with_query(query, |qctx| {
                     let ctx = HnswSearchContext {
+                        query,
                         tombstones: None,
                         vectors: access,
                         segment_slots: u32::MAX,
@@ -596,13 +599,14 @@ impl SpaceAnn {
                         }),
                         query_norm,
                     };
-                    index.probe_candidates(query, ef, k, &ctx)
+                    index.probe_candidates(ef, k, &ctx)
                 })? {
                     return result;
                 }
             }
         }
         let ctx = HnswSearchContext {
+            query,
             tombstones: None,
             vectors: access,
             segment_slots: u32::MAX,
@@ -611,7 +615,7 @@ impl SpaceAnn {
             quant: None,
             query_norm,
         };
-        index.probe_candidates(query, ef, k, &ctx)
+        index.probe_candidates(ef, k, &ctx)
     }
 
     /// Whether a trained graph is available.

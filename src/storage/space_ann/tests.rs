@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::index::MmapVectorAccess;
 use memmap2::{Mmap, MmapOptions};
@@ -364,13 +363,16 @@ fn recall_at_k(
 /// Simulate compaction: keep the rows selected by `keep` and pack them into
 /// a dense prefix. Returns `(old_to_new, new_slots, new_rows)` where
 /// `new_rows` is expressed in the *new* slot numbering.
+/// Rows surviving compaction in the new slot numbering.
+type CompactedRows = Vec<(u32, Vec<f32>)>;
+
 fn compaction_view(
     owned: &[(u32, Vec<f32>)],
     keep: impl Fn(usize) -> bool,
-) -> (Vec<Option<u32>>, Vec<u32>, Vec<(u32, Vec<f32>)>) {
+) -> (Vec<Option<u32>>, Vec<u32>, CompactedRows) {
     let mut map = vec![None; owned.len()];
     let mut slots: Vec<u32> = Vec::new();
-    let mut rows: Vec<(u32, Vec<f32>)> = Vec::new();
+    let mut rows: CompactedRows = Vec::new();
     for (old, (_, vector)) in owned.iter().enumerate() {
         if !keep(old) {
             continue;

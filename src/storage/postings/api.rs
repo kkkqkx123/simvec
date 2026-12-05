@@ -113,19 +113,16 @@ impl Postings {
     /// Returns nothing; callers re-lock the map to borrow the segment.
     fn ensure_segment(&self, seg_id: u32) -> Result<()> {
         let mut segments = self.segments.lock();
-        if !segments.contains_key(&seg_id) {
+        if let std::collections::btree_map::Entry::Vacant(slot) = segments.entry(seg_id) {
             std::fs::create_dir_all(self.seg_dir(seg_id))?;
-            segments.insert(
-                seg_id,
-                Segment {
-                    state: Mutex::new(State {
-                        encoding: self.encoding,
-                        params: self.params,
-                        index_type: self.index_type,
-                        ..State::default()
-                    }),
-                },
-            );
+            slot.insert(Segment {
+                state: Mutex::new(State {
+                    encoding: self.encoding,
+                    params: self.params,
+                    index_type: self.index_type,
+                    ..State::default()
+                }),
+            });
         }
         Ok(())
     }
@@ -443,7 +440,7 @@ impl Postings {
         }
         for source in sources {
             match RecordStream::open(source.map, source.start, source.len, source.params) {
-                Ok(stream) => streams.push(TermStream::Record(stream)),
+                Ok(stream) => streams.push(TermStream::Record(Box::new(stream))),
                 Err(error) => {
                     tracing::warn!(term, error = %error, "posting record failed decode; skipping")
                 }

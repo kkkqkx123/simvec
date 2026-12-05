@@ -35,9 +35,11 @@ impl HnswIndex {
             params.dim,
             params.metric,
             params.slots,
-            &access,
-            params.segment_slots,
-            params.slot_base,
+            &BuildAccess {
+                access: &access,
+                segment_slots: params.segment_slots,
+                slot_base: params.slot_base,
+            },
             params.progress,
             config,
         )?;
@@ -49,15 +51,12 @@ impl HnswIndex {
     /// blob store rather than a duplicate `vectors.bin`. The insertion
     /// algorithm is identical to [`Self::build`]; only the vector source is
     /// swapped. `slots` are global slots; `access` resolves them directly.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_from_access(
         collection: &str,
         dim: usize,
         metric: crate::types::DistanceMetric,
         slots: &[u32],
-        access: &dyn VectorAccess,
-        segment_slots: u32,
-        slot_base: u32,
+        source: &BuildAccess<'_>,
         progress: Option<&AtomicU64>,
         config: &HnswConfig,
     ) -> Result<Self> {
@@ -75,8 +74,14 @@ impl HnswIndex {
         // build, at most every 10k slots on huge corpora.
         let milestone = (total / 10).max(10_000);
         let insert_one = |index: &Self, slot: u32| {
-            if let Some(v) = access.get((slot + slot_base) as u64) {
-                index.insert_with_access(slot, &v, access, segment_slots, slot_base);
+            if let Some(v) = source.access.get((slot + source.slot_base) as u64) {
+                index.insert_with_access(
+                    slot,
+                    &v,
+                    source.access,
+                    source.segment_slots,
+                    source.slot_base,
+                );
             }
             if let Some(progress) = progress {
                 let done = progress.fetch_add(1, Ordering::Relaxed) + 1;
@@ -166,24 +171,29 @@ impl HnswIndex {
         self.insert_with_dtype(
             slot,
             vector,
-            vectors,
-            segment_slots,
-            slot_base,
-            crate::storage::vectors::VectorDtypeMeta::default(),
+            &SegmentVectors {
+                vectors,
+                segment_slots,
+                slot_base,
+                dtype: crate::storage::vectors::VectorDtypeMeta::default(),
+            },
         );
     }
 
-    pub(crate) fn insert_with_dtype(
-        &self,
-        slot: u32,
-        vector: &[f32],
-        vectors: &[Arc<memmap2::Mmap>],
-        segment_slots: u32,
-        slot_base: u32,
-        dtype: crate::storage::vectors::VectorDtypeMeta,
-    ) {
-        let access = MmapVectorAccess::new_with_dtype(vectors, segment_slots, self.dim, dtype);
-        self.insert_with_access(slot, vector, &access, segment_slots, slot_base);
+    pub(crate) fn insert_with_dtype(&self, slot: u32, vector: &[f32], source: &SegmentVectors<'_>) {
+        let access = MmapVectorAccess::new_with_dtype(
+            source.vectors,
+            source.segment_slots,
+            self.dim,
+            source.dtype,
+        );
+        self.insert_with_access(
+            slot,
+            vector,
+            &access,
+            source.segment_slots,
+            source.slot_base,
+        );
     }
 
     /// Insert a point resolving its neighbors' vectors through [`VectorAccess`].
@@ -223,7 +233,21 @@ impl HnswIndex {
             drop(claim);
         }
 
-        self.connect_slot(slot, level, &node, vector, access, segment_slots, slot_base);
+        self.connect_slot(
+            slot,
+            level,
+            &node,
+            &HnswSearchContext {
+                query: vector,
+                tombstones: None,
+                vectors: access,
+                segment_slots,
+                slot_base,
+                filter_mask: None,
+                quant: None,
+                query_norm: None,
+            },
+        );
 
         if level > self.entry.read().map_or(0, |e| e.level) {
             // Publish the new higher entry under the promotion lock,
@@ -241,16 +265,7 @@ impl HnswIndex {
     /// to the graph using `vector`. Shared by fresh inserts and in-place
     /// replacements: the entry-point claim is deliberately left to the caller
     /// so a replacement, which keeps its level, never moves the entry.
-    fn connect_slot(
-        &self,
-        slot: u32,
-        level: u8,
-        node: &Arc<Node>,
-        vector: &[f32],
-        access: &dyn VectorAccess,
-        segment_slots: u32,
-        slot_base: u32,
-    ) {
+    fn connect_slot(&self, slot: u32, level: u8, node: &Arc<Node>, ctx: &HnswSearchContext<'_>) {
         // Snapshot the entry once. It may move upward while this connects;
         // descending from the stale (still valid) snapshot only risks missing
         // newer shortcuts, never correctness.
@@ -259,7 +274,8 @@ impl HnswIndex {
         };
 
         let Some(entry_dist) =
-            access.distance_to((entry.slot + slot_base) as u64, vector, self.metric)
+            ctx.vectors
+                .distance_to((entry.slot + ctx.slot_base) as u64, ctx.query, self.metric)
         else {
             return;
         };
@@ -274,39 +290,20 @@ impl HnswIndex {
             let Some(&start) = ep.first() else {
                 return;
             };
-            let best = self.greedy_step(
-                vector,
-                start,
-                lc,
-                access,
-                segment_slots,
-                None,
-                slot_base,
-                None,
-            );
+            let best = self.greedy_step(ctx, start, lc);
             ep = vec![best];
             lc -= 1;
         }
 
         // Phase 2: search + connect on each layer down to the ground.
         for layer in (0..=level.min(entry.level)).rev() {
-            let result = self.search_layer(
-                vector,
-                &ep,
-                self.ef_construct,
-                layer,
-                &HnswSearchContext {
-                    tombstones: None,
-                    vectors: access,
-                    segment_slots,
-                    slot_base,
-                    filter_mask: None,
-                    quant: None,
-                    query_norm: None,
-                },
+            let result = self.search_layer(&ep, self.ef_construct, layer, ctx);
+            let selected = self.select_neighbors(
+                &result.live,
+                self.layer_cap(layer),
+                ctx.vectors,
+                ctx.slot_base,
             );
-            let selected =
-                self.select_neighbors(&result.live, self.layer_cap(layer), access, slot_base);
             let previous = {
                 let mut adjacency =
                     timed_write_lock(self.lock_metrics.as_deref(), node.layer(layer));
@@ -317,7 +314,14 @@ impl HnswIndex {
             let new: Vec<u32> = selected.iter().map(|c| c.slot).collect();
             self.record_neighbor_change(slot, layer, &previous, &new);
             for cand in &selected {
-                self.link_neighbor(cand.slot, slot, cand.dist, layer, access, slot_base);
+                self.link_neighbor(
+                    cand.slot,
+                    slot,
+                    cand.dist,
+                    layer,
+                    ctx.vectors,
+                    ctx.slot_base,
+                );
             }
             ep = result.live;
         }
@@ -349,7 +353,21 @@ impl HnswIndex {
         // still clears `slot`'s adjacency and reverse lists at the end.
         self.heal_deleted_with_access(slot, access, slot_base, |_| false);
         // Reconnect with the new vector, preserving the node's level.
-        self.connect_slot(slot, node.level, &node, vector, access, u32::MAX, slot_base);
+        self.connect_slot(
+            slot,
+            node.level,
+            &node,
+            &HnswSearchContext {
+                query: vector,
+                tombstones: None,
+                vectors: access,
+                segment_slots: u32::MAX,
+                slot_base,
+                filter_mask: None,
+                quant: None,
+                query_norm: None,
+            },
+        );
     }
 
     /// Paper Algorithm 4 (SELECT-NEIGHBORS-HEURISTIC) with pgvector's

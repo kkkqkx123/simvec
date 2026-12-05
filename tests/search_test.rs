@@ -196,7 +196,7 @@ fn test_manhattan_topk_and_threshold() {
     // Scores must be 1/(1+sqrt(l1)) and descending.
     for r in &results {
         let pid: u64 = r.id.to_string().parse().unwrap();
-        let l1 = naive::distance(DistanceMetric::Manhattan, &query, &unit(pid, 8).vector());
+        let l1 = naive::distance(DistanceMetric::Manhattan, &query, unit(pid, 8).vector());
         let expected_score = 1.0 / (1.0 + l1.sqrt());
         assert!(
             (r.score - expected_score).abs() < 1e-4,

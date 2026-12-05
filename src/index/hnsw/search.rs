@@ -1,12 +1,10 @@
-use crate::error::Result;
-use crate::index::hnsw::{HnswQuantCtx, HnswSearchContext};
-use crate::index::VectorAccess;
-
 use super::*;
+use crate::error::Result;
+use crate::index::hnsw::HnswSearchContext;
 
 thread_local! {
     static GREEDY_NEIGHBORS: std::cell::RefCell<Vec<u32>> =
-        std::cell::RefCell::new(Vec::new());
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl HnswIndex {
@@ -14,22 +12,13 @@ impl HnswIndex {
     /// quantized context is present, exact vector distance otherwise.
     /// Returns internal distance (smaller = nearer), matching `self.distance`.
     #[inline]
-    pub(super) fn cand_dist(
-        &self,
-        query: &[f32],
-        qctx: Option<&HnswQuantCtx<'_>>,
-        access: &dyn VectorAccess,
-        segment_slots: u32,
-        slot: u32,
-        slot_base: u32,
-        query_norm: Option<f32>,
-    ) -> Option<f32> {
-        let global = slot + slot_base;
-        if let Some(q) = qctx {
+    pub(super) fn cand_dist(&self, ctx: &HnswSearchContext<'_>, slot: u32) -> Option<f32> {
+        let global = slot + ctx.slot_base;
+        if let Some(q) = ctx.quant.as_ref() {
             let code = crate::storage::quant::QuantStore::read_slot(
                 q.snapshot,
                 (slot + q.slot_base) as u64,
-                segment_slots,
+                ctx.segment_slots,
                 q.bytes_per_vector,
             )?;
             return Some(
@@ -41,23 +30,18 @@ impl HnswIndex {
         // dense mmap keeps its zero-copy borrow via the default impl.
         // Cosine reuses the per-search query norm (one norm per search
         // instead of one per candidate); other metrics ignore it.
-        access.distance_to_with_query_norm(global as u64, query, query_norm, self.metric)
+        ctx.vectors.distance_to_with_query_norm(
+            global as u64,
+            ctx.query,
+            ctx.query_norm,
+            self.metric,
+        )
     }
 
     /// Greedy descent with `ef = 1`: repeatedly move to the closest neighbor
     /// until no improvement. Equivalent to running paper Algorithm 2 with
     /// `ef = 1`, which is what pgvector uses between upper layers.
-    pub(super) fn greedy_step(
-        &self,
-        query: &[f32],
-        start: Cand,
-        layer: u8,
-        access: &dyn VectorAccess,
-        segment_slots: u32,
-        qctx: Option<&HnswQuantCtx<'_>>,
-        slot_base: u32,
-        query_norm: Option<f32>,
-    ) -> Cand {
+    pub(super) fn greedy_step(&self, ctx: &HnswSearchContext<'_>, start: Cand, layer: u8) -> Cand {
         let mut best = start;
         loop {
             let Some(node) = self.node(best.slot) else {
@@ -72,15 +56,7 @@ impl HnswIndex {
                 buf.extend_from_slice(&node.layer(layer).read());
                 let mut improved = false;
                 for &slot in buf.iter() {
-                    let Some(dist) = self.cand_dist(
-                        query,
-                        qctx,
-                        access,
-                        segment_slots,
-                        slot,
-                        slot_base,
-                        query_norm,
-                    ) else {
+                    let Some(dist) = self.cand_dist(ctx, slot) else {
                         continue;
                     };
                     if (Cand { dist, slot }).cmp(&best) == std::cmp::Ordering::Less {
@@ -122,7 +98,6 @@ impl HnswIndex {
     /// the neighborhood is reloaded once to avoid using a torn adjacency list.
     pub(super) fn search_layer(
         &self,
-        query: &[f32],
         entries: &[Cand],
         ef: usize,
         layer: u8,
@@ -130,13 +105,12 @@ impl HnswIndex {
     ) -> SearchLayerResult {
         QUERY_SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
-            self.search_layer_with_scratch(query, entries, ef, layer, ctx, &mut scratch)
+            self.search_layer_with_scratch(entries, ef, layer, ctx, &mut scratch)
         })
     }
 
     pub(super) fn search_layer_with_scratch(
         &self,
-        query: &[f32],
         entries: &[Cand],
         ef: usize,
         layer: u8,
@@ -233,15 +207,7 @@ impl HnswIndex {
                     continue;
                 }
                 visited_count += 1;
-                let Some(dist) = self.cand_dist(
-                    query,
-                    ctx.quant.as_ref(),
-                    ctx.vectors,
-                    ctx.segment_slots,
-                    slot,
-                    ctx.slot_base,
-                    ctx.query_norm,
-                ) else {
+                let Some(dist) = self.cand_dist(ctx, slot) else {
                     continue;
                 };
                 let cand = Cand { dist, slot };
@@ -281,7 +247,6 @@ impl HnswIndex {
     /// better), unsorted; shared post-processing stays in `CollectionStore`.
     pub(crate) fn probe_candidates(
         &self,
-        query: &[f32],
         ef: usize,
         k: usize,
         ctx: &HnswSearchContext<'_>,
@@ -289,15 +254,7 @@ impl HnswIndex {
         let Some(entry) = *self.entry.read() else {
             return Ok(Vec::new());
         };
-        let Some(dist) = self.cand_dist(
-            query,
-            ctx.quant.as_ref(),
-            ctx.vectors,
-            ctx.segment_slots,
-            entry.slot,
-            ctx.slot_base,
-            ctx.query_norm,
-        ) else {
+        let Some(dist) = self.cand_dist(ctx, entry.slot) else {
             return Ok(Vec::new());
         };
 
@@ -307,20 +264,11 @@ impl HnswIndex {
         };
         let mut lc = entry.level;
         while lc > 0 {
-            best = self.greedy_step(
-                query,
-                best,
-                lc,
-                ctx.vectors,
-                ctx.segment_slots,
-                ctx.quant.as_ref(),
-                ctx.slot_base,
-                ctx.query_norm,
-            );
+            best = self.greedy_step(ctx, best, lc);
             lc -= 1;
         }
 
-        let w = self.search_layer(query, &[best], ef.max(k), 0, ctx);
+        let w = self.search_layer(&[best], ef.max(k), 0, ctx);
         Ok(w.live
             .into_iter()
             .map(|c| {
@@ -345,7 +293,6 @@ impl HnswIndex {
     /// doubling `ef`.
     pub(crate) fn probe_candidates_iterative(
         &self,
-        query: &[f32],
         ef: usize,
         k: usize,
         max_iterations: usize,
@@ -355,15 +302,7 @@ impl HnswIndex {
         let Some(entry) = *self.entry.read() else {
             return Ok(Vec::new());
         };
-        let Some(dist) = self.cand_dist(
-            query,
-            ctx.quant.as_ref(),
-            ctx.vectors,
-            ctx.segment_slots,
-            entry.slot,
-            ctx.slot_base,
-            ctx.query_norm,
-        ) else {
+        let Some(dist) = self.cand_dist(ctx, entry.slot) else {
             return Ok(Vec::new());
         };
 
@@ -373,16 +312,7 @@ impl HnswIndex {
         };
         let mut lc = entry.level;
         while lc > 0 {
-            best = self.greedy_step(
-                query,
-                best,
-                lc,
-                ctx.vectors,
-                ctx.segment_slots,
-                ctx.quant.as_ref(),
-                ctx.slot_base,
-                ctx.query_norm,
-            );
+            best = self.greedy_step(ctx, best, lc);
             lc -= 1;
         }
 
@@ -392,7 +322,7 @@ impl HnswIndex {
         let mut visited_total: u64 = 0;
 
         for _ in 0..max_iterations {
-            let result = self.search_layer(query, &current_entries, ef, 0, ctx);
+            let result = self.search_layer(&current_entries, ef, 0, ctx);
             all_results.extend(result.live);
             all_discarded.extend(result.discarded);
             visited_total += result.visited as u64;

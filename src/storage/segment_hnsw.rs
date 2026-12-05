@@ -16,15 +16,18 @@ use std::sync::Arc;
 use memmap2::Mmap;
 
 use crate::error::Result;
-use crate::index::hnsw::FrozenHnsw;
+use crate::index::hnsw::{FrozenHnsw, SegmentVectors};
 use crate::index::HnswIndex;
 use crate::types::HnswConfig;
 
 /// Serving graph of one segment: resident view until the first mutation.
+/// The frozen variant is boxed: a memory-mapped resident view dwarfs the
+/// shared heap pointer, and every dispatch goes through method calls that
+/// auto-deref.
 #[derive(Clone)]
 pub(super) enum SegmentGraph {
     Resident {
-        frozen: FrozenHnsw,
+        frozen: Box<FrozenHnsw>,
         config: HnswConfig,
     },
     Materialized {
@@ -161,10 +164,7 @@ impl SegmentGraph {
         &mut self,
         slot: u32,
         vector: &[f32],
-        vectors: &[Arc<Mmap>],
-        segment_slots: u32,
-        slot_base: u32,
-        dtype: crate::storage::vectors::VectorDtypeMeta,
+        source: &SegmentVectors<'_>,
         metrics: &Arc<crate::metrics::Metrics>,
     ) {
         // A resident segment that already covers `slot` cannot take a truly
@@ -178,7 +178,7 @@ impl SegmentGraph {
         let Ok(index) = self.ensure_materialized(metrics) else {
             return;
         };
-        index.insert_with_dtype(slot, vector, vectors, segment_slots, slot_base, dtype);
+        index.insert_with_dtype(slot, vector, source);
     }
 
     /// Delete healing for one slot. Materializes a resident segment first;
@@ -186,35 +186,30 @@ impl SegmentGraph {
     pub(super) fn heal_deleted_with_dtype(
         &mut self,
         slot: u32,
-        vectors: &[Arc<Mmap>],
-        segment_slots: u32,
-        slot_base: u32,
+        source: &SegmentVectors<'_>,
         deleted: impl Fn(u32) -> bool,
-        dtype: crate::storage::vectors::VectorDtypeMeta,
         metrics: &Arc<crate::metrics::Metrics>,
     ) {
         let Ok(index) = self.ensure_materialized(metrics) else {
             return;
         };
-        index.heal_deleted_with_dtype(slot, vectors, segment_slots, slot_base, deleted, dtype);
+        index.heal_deleted_with_dtype(slot, source, deleted);
     }
 
     pub(super) fn probe_candidates(
         &self,
-        query: &[f32],
         ef: usize,
         k: usize,
         ctx: &crate::index::hnsw::HnswSearchContext<'_>,
     ) -> Result<Vec<(f32, u32)>> {
         match self {
-            SegmentGraph::Resident { frozen, .. } => frozen.probe_candidates(query, ef, k, ctx),
-            SegmentGraph::Materialized { index } => index.probe_candidates(query, ef, k, ctx),
+            SegmentGraph::Resident { frozen, .. } => frozen.probe_candidates(ef, k, ctx),
+            SegmentGraph::Materialized { index } => index.probe_candidates(ef, k, ctx),
         }
     }
 
     pub(super) fn probe_candidates_iterative(
         &self,
-        query: &[f32],
         ef: usize,
         k: usize,
         max_iterations: usize,
@@ -222,16 +217,11 @@ impl SegmentGraph {
         ctx: &crate::index::hnsw::HnswSearchContext<'_>,
     ) -> Result<Vec<(f32, u32)>> {
         match self {
-            SegmentGraph::Resident { frozen, .. } => frozen.probe_candidates_iterative(
-                query,
-                ef,
-                k,
-                max_iterations,
-                max_scan_tuples,
-                ctx,
-            ),
+            SegmentGraph::Resident { frozen, .. } => {
+                frozen.probe_candidates_iterative(ef, k, max_iterations, max_scan_tuples, ctx)
+            }
             SegmentGraph::Materialized { index } => {
-                index.probe_candidates_iterative(query, ef, k, max_iterations, max_scan_tuples, ctx)
+                index.probe_candidates_iterative(ef, k, max_iterations, max_scan_tuples, ctx)
             }
         }
     }
@@ -260,7 +250,10 @@ impl SegmentHnsw {
         Self {
             start,
             end,
-            graph: SegmentGraph::Resident { frozen, config },
+            graph: SegmentGraph::Resident {
+                frozen: Box::new(frozen),
+                config,
+            },
             quant,
         }
     }

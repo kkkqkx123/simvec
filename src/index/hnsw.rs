@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
 
+use crate::index::VectorAccess;
 use crate::metrics::Metrics;
 use crate::storage::TombstoneBits;
 use crate::types::{DistanceMetric, HnswConfig};
@@ -60,7 +61,31 @@ pub(crate) struct HnswQuantCtx<'a> {
     pub query: &'a crate::storage::quant::QuantQuery<'a>,
 }
 
+/// Column addressing for one segment's vectors: the mapped files plus the
+/// width, base and encoding needed to resolve slots. Bundles the raw
+/// arguments every dtype-based mutation entry point needs to build its
+/// [`MmapVectorAccess`].
+pub(crate) struct SegmentVectors<'a> {
+    pub vectors: &'a [Arc<memmap2::Mmap>],
+    pub segment_slots: u32,
+    pub slot_base: u32,
+    pub dtype: crate::storage::vectors::VectorDtypeMeta,
+}
+
+/// Vector source for an access-based index build: the resolver plus the
+/// segment addressing every insert/connect call needs alongside it.
+/// Complements [`SegmentVectors`] (raw columns) for callers that already
+/// resolved their vectors into a [`VectorAccess`].
+pub(crate) struct BuildAccess<'a> {
+    pub access: &'a dyn VectorAccess,
+    pub segment_slots: u32,
+    pub slot_base: u32,
+}
+
 pub(crate) struct HnswSearchContext<'a> {
+    /// Query vector for this search. Owned by the caller; every probe in
+    /// the search scores candidates against this one slice.
+    pub query: &'a [f32],
     pub tombstones: Option<&'a TombstoneBits>,
     /// Authoritative vector source for graph traversal. Dense collections
     /// pass an `MmapVectorAccess`; named dense spaces pass a blob-backed

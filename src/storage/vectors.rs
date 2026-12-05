@@ -40,7 +40,7 @@ impl VectorDtypeMeta {
             VectorDataType::F32 => dim * 4,
             VectorDataType::F16 => dim * 2,
             VectorDataType::Uint8 => dim,
-            VectorDataType::Binary => (dim + 7) / 8,
+            VectorDataType::Binary => dim.div_ceil(8),
             VectorDataType::Turbo => 0,
         }
     }
@@ -92,14 +92,7 @@ impl VectorSegment {
         let len = segment_bytes(dim, slots, dtype);
         file.set_len(len)?;
         file.sync_all()?;
-        Ok(Self::from_file(
-            file,
-            path.to_path_buf(),
-            dim,
-            slots,
-            dtype,
-            len,
-        )?)
+        Self::from_file(file, path.to_path_buf(), dim, slots, dtype, len)
     }
 
     fn open(path: &Path, dim: usize, slots: u32, dtype: VectorDtypeMeta) -> Result<Self> {

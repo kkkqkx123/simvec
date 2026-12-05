@@ -11,7 +11,15 @@ impl NamedStore {
         index: &crate::types::IndexConfig,
         storage: &crate::types::StorageConfig,
     ) -> Result<Arc<Self>> {
-        Self::create_with_quota(dir, name, spaces, max_points, None, None, index, storage)
+        Self::create_with_quota(
+            dir,
+            name,
+            spaces,
+            max_points,
+            crate::types::QuotaLimits::default(),
+            index,
+            storage,
+        )
     }
 
     /// Create with explicit byte quotas. The original arity stays as a
@@ -21,15 +29,14 @@ impl NamedStore {
         name: &str,
         spaces: &BTreeMap<String, VectorSpaceConfig>,
         max_points: Option<u64>,
-        soft_bytes: Option<u64>,
-        max_bytes: Option<u64>,
+        quotas: crate::types::QuotaLimits,
         index: &crate::types::IndexConfig,
         storage: &crate::types::StorageConfig,
     ) -> Result<Arc<Self>> {
         let mut config = CollectionConfig::with_named(spaces.clone());
         config.max_points = max_points;
-        config.soft_bytes = soft_bytes;
-        config.max_bytes = max_bytes;
+        config.soft_bytes = quotas.soft_bytes;
+        config.max_bytes = quotas.max_bytes;
         config.index = index.clone();
         config.validate_kind()?;
         config.validate_quota()?;
@@ -58,8 +65,8 @@ impl NamedStore {
                 })
                 .collect(),
             max_points,
-            soft_bytes,
-            max_bytes,
+            soft_bytes: quotas.soft_bytes,
+            max_bytes: quotas.max_bytes,
         };
         let bytes = postcard::to_stdvec(&meta)?;
         std::fs::write(dir.join("named.bin"), &bytes)?;
@@ -80,8 +87,8 @@ impl NamedStore {
             space_order.clone(),
             max_points,
         );
-        manifest.soft_bytes = soft_bytes;
-        manifest.max_bytes = max_bytes;
+        manifest.soft_bytes = quotas.soft_bytes;
+        manifest.max_bytes = quotas.max_bytes;
         spaces_meta::write(&data_dir, &manifest)?;
         let blobs = create_space_blobs(&data_dir, &meta.spaces)?;
         let multi = create_multi_arenas(&data_dir, &meta.spaces)?;
@@ -100,8 +107,8 @@ impl NamedStore {
             spaces: meta.spaces,
             space_order,
             max_points,
-            soft_bytes,
-            max_bytes,
+            soft_bytes: quotas.soft_bytes,
+            max_bytes: quotas.max_bytes,
             inner: Mutex::new(Inner::default()),
             wal,
             storage: storage.clone(),

@@ -62,7 +62,7 @@ pub(crate) struct BlobInput {
 }
 
 fn aligned(len: usize) -> usize {
-    (len + ALIGN as usize - 1) / ALIGN as usize * ALIGN as usize
+    (len.div_ceil(ALIGN as usize)) * ALIGN as usize
 }
 
 fn shard_path(dir: &Path, shard: u64) -> PathBuf {

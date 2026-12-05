@@ -308,14 +308,22 @@ fn is_wal_scratch(name: &str) -> bool {
     name == ".spare" || name == ".spare.tmp"
 }
 
+/// Output accumulator for one snapshot copy pass: the manifest rows plus
+/// the count of unchanged files claimed from the base snapshot. Groups the
+/// two `&mut` outputs every `copy_snapshot_file` recursion level otherwise
+/// threads through as separate arguments.
+pub(crate) struct SnapshotFileSink<'a> {
+    pub files: &'a mut Vec<SnapshotFile>,
+    pub reused: &'a mut usize,
+}
+
 pub(crate) fn copy_snapshot_file(
     src: &Path,
     dest_root: &Path,
     rel: &str,
     version: u64,
     base: Option<&(&Path, SnapshotInfo)>,
-    files: &mut Vec<SnapshotFile>,
-    reused: &mut usize,
+    sink: &mut SnapshotFileSink<'_>,
     wal: Option<&WalCopy<'_>>,
 ) -> Result<()> {
     if src.is_dir() {
@@ -332,16 +340,7 @@ pub(crate) fn copy_snapshot_file(
             } else {
                 format!("{rel}/{name}")
             };
-            copy_snapshot_file(
-                &entry.path(),
-                dest_root,
-                &child,
-                version,
-                base,
-                files,
-                reused,
-                wal,
-            )?;
+            copy_snapshot_file(&entry.path(), dest_root, &child, version, base, sink, wal)?;
         }
         return Ok(());
     }
@@ -390,9 +389,9 @@ pub(crate) fn copy_snapshot_file(
             None => copy_snapshot_bytes(src, &target)?,
         }
     } else {
-        *reused += 1;
+        *sink.reused += 1;
     }
-    files.push(SnapshotFile {
+    sink.files.push(SnapshotFile {
         path: rel.to_string(),
         version,
         len,

@@ -395,7 +395,7 @@ fn push_f32s(out: &mut Vec<u8>, values: &[f32]) {
 }
 
 fn as_f32s(bytes: &[u8]) -> Option<&[f32]> {
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let ptr = bytes.as_ptr();
@@ -404,7 +404,7 @@ fn as_f32s(bytes: &[u8]) -> Option<&[f32]> {
 }
 
 fn as_u32s(bytes: &[u8]) -> Option<&[u32]> {
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let ptr = bytes.as_ptr();

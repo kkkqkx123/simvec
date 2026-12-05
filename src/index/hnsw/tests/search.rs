@@ -17,10 +17,10 @@ pub(super) fn test_probe_respects_tombstones() {
     let tombstones = TombstoneBits::from_bits(bits);
     let hits = index
         .probe_candidates(
-            &[50.0; DIM],
             64,
             100,
             &HnswSearchContext {
+                query: &[50.0; DIM],
                 tombstones: Some(&tombstones),
                 vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
                 segment_slots: 128,
@@ -37,10 +37,10 @@ pub(super) fn test_probe_respects_tombstones() {
     // back without any structural repair.
     let hits = index
         .probe_candidates(
-            &[50.0; DIM],
             64,
             100,
             &HnswSearchContext {
+                query: &[50.0; DIM],
                 tombstones: Some(&all_live(data.len())),
                 vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
                 segment_slots: 128,
@@ -81,7 +81,6 @@ pub(super) fn test_search_layer_result_never_exceeds_ef_with_dead_nodes() {
     // Enter from the last node (a live blob-1 member next to the dead zone).
     let entry_slot = (data.len() - 1) as u32;
     let out = index.search_layer(
-        &[50.0; DIM],
         &[Cand {
             dist: index.distance(&[50.0; DIM], &vectors[entry_slot as usize]),
             slot: entry_slot,
@@ -89,6 +88,7 @@ pub(super) fn test_search_layer_result_never_exceeds_ef_with_dead_nodes() {
         4,
         0,
         &HnswSearchContext {
+            query: &[50.0; DIM],
             tombstones: Some(&tombstones),
             vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
             segment_slots: 128,
@@ -144,10 +144,10 @@ pub(super) fn test_recall_against_exact_scan() {
 
     let hits = index
         .probe_candidates(
-            &q,
             32,
             5,
             &HnswSearchContext {
+                query: &q,
                 tombstones: Some(&all_live(n)),
                 vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
                 segment_slots: 128,
@@ -199,6 +199,7 @@ pub(super) fn test_iterative_scan_improves_recall() {
     let truth: HashSet<u32> = exact[..5].iter().map(|&(_, s)| s).collect();
 
     let ctx = HnswSearchContext {
+        query: &q,
         tombstones: Some(&all_live(n)),
         vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
         segment_slots: 128,
@@ -210,12 +211,12 @@ pub(super) fn test_iterative_scan_improves_recall() {
 
     // One-shot with small ef.
     let small_ef = 4;
-    let oneshot = index.probe_candidates(&q, small_ef, 5, &ctx).unwrap();
+    let oneshot = index.probe_candidates(small_ef, 5, &ctx).unwrap();
     let oneshot_found = oneshot.iter().filter(|&&(_, s)| truth.contains(&s)).count();
 
     // Iterative scan with the same small ef, 3 iterations.
     let iterative = index
-        .probe_candidates_iterative(&q, small_ef, 5, 3, None, &ctx)
+        .probe_candidates_iterative(small_ef, 5, 3, None, &ctx)
         .unwrap();
     let iterative_found = iterative
         .iter()
@@ -255,7 +256,9 @@ pub(super) fn test_iterative_scan_tuple_budget_truncates() {
     )
     .unwrap();
 
+    let q = vec![5.0f32; DIM];
     let ctx = HnswSearchContext {
+        query: &q,
         tombstones: Some(&all_live(n)),
         vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
         segment_slots: 128,
@@ -264,15 +267,14 @@ pub(super) fn test_iterative_scan_tuple_budget_truncates() {
         quant: None,
         query_norm: None,
     };
-    let q = vec![5.0f32; DIM];
 
     // A one-node budget stops the expansion after the first pass; an
     // unbounded budget may keep resuming from discarded candidates.
     let bounded = index
-        .probe_candidates_iterative(&q, 4, 50, 8, Some(1), &ctx)
+        .probe_candidates_iterative(4, 50, 8, Some(1), &ctx)
         .unwrap();
     let unbounded = index
-        .probe_candidates_iterative(&q, 4, 50, 8, None, &ctx)
+        .probe_candidates_iterative(4, 50, 8, None, &ctx)
         .unwrap();
     assert!(!bounded.is_empty(), "first pass must still return results");
     assert!(

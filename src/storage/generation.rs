@@ -230,6 +230,7 @@ impl CollectionLock {
             // the rename.
             let file = OpenOptions::new()
                 .create(true)
+                .truncate(false)
                 .read(true)
                 .write(true)
                 .open(root.join(".lock"))?;
@@ -247,7 +248,7 @@ impl CollectionLock {
                     root.display()
                 )));
             }
-            locks.insert(key.clone(), LockEntry { file, users: 1 });
+            locks.insert(key, LockEntry { file, users: 1 });
             Ok(Self { key })
         }
         #[cfg(not(unix))]

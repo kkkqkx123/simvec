@@ -587,11 +587,13 @@ impl CollectionStore {
         let seg_start = swapped[position].start;
         swapped[position].graph.heal_deleted_with_dtype(
             slot - seg_start,
-            &vectors,
-            inner.meta.segment_slots,
-            seg_start,
+            &crate::index::hnsw::SegmentVectors {
+                vectors: &vectors,
+                segment_slots: inner.meta.segment_slots,
+                slot_base: seg_start,
+                dtype,
+            },
             |global| tombstones.bit(global as usize),
-            dtype,
             &metrics,
         );
         data.hnsw_segments.store(Arc::new(swapped));

@@ -22,10 +22,10 @@ pub(super) fn test_insert_and_probe_finds_blobs() {
         let q = *center;
         let mut hits = index
             .probe_candidates(
-                &q,
                 24,
                 10,
                 &HnswSearchContext {
+                    query: &q,
                     tombstones: Some(&all_live(data.len())),
                     vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
                     segment_slots: 128,
@@ -69,10 +69,10 @@ pub(super) fn test_incremental_insert_reaches_graph() {
 
     let hits = index
         .probe_candidates(
-            &[-100.0; DIM],
             64,
             5,
             &HnswSearchContext {
+                query: &[-100.0; DIM],
                 tombstones: Some(&all_live(vectors.len())),
                 vectors: &crate::index::MmapVectorAccess::new(&mmaps2, 256, DIM),
                 segment_slots: 256,
@@ -199,10 +199,10 @@ pub(super) fn test_multiworker_build_registers_all_and_keeps_recall() {
 
     let hits = index
         .probe_candidates(
-            &q,
             32,
             5,
             &HnswSearchContext {
+                query: &q,
                 tombstones: Some(&all_live(n)),
                 vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
                 segment_slots: 128,
@@ -339,10 +339,10 @@ pub(super) fn test_concurrent_insert_and_probe_exercises_version_reload() {
             while !reader_stop.load(std::sync::atomic::Ordering::Relaxed) {
                 for _ in 0..50 {
                     let _ = reader_index.probe_candidates(
-                        &[50.0; DIM],
                         8,
                         5,
                         &HnswSearchContext {
+                            query: &[50.0; DIM],
                             tombstones: Some(&all_live(total_slots)),
                             vectors: &crate::index::MmapVectorAccess::new(&reader_mmaps, 256, DIM),
                             segment_slots: 256,
@@ -370,10 +370,10 @@ pub(super) fn test_concurrent_insert_and_probe_exercises_version_reload() {
         .store(true, std::sync::atomic::Ordering::Release);
     let hits = index
         .probe_candidates(
-            &[50.0; DIM],
             8,
             5,
             &HnswSearchContext {
+                query: &[50.0; DIM],
                 tombstones: Some(&all_live(total_slots)),
                 vectors: &crate::index::MmapVectorAccess::new(&mmaps, total_slots as u32, DIM),
                 segment_slots: total_slots as u32,

@@ -357,10 +357,10 @@ impl NamedStore {
 
     /// Sparse spaces in declaration order, with their indices.
     fn sparse_spaces(&self) -> impl Iterator<Item = (&str, u16)> {
-        self.spaces.iter().filter_map(|(name, meta)| {
-            (meta.kind == VectorKind::Sparse)
-                .then(|| (name.as_str(), self.order_of(name).unwrap_or(0)))
-        })
+        self.spaces
+            .iter()
+            .filter(|&(_, meta)| meta.kind == VectorKind::Sparse)
+            .map(|(name, _)| (name.as_str(), self.order_of(name).unwrap_or(0)))
     }
 
     /// Postings of one space, if it is sparse.

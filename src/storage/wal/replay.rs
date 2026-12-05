@@ -61,7 +61,7 @@ impl Wal {
             // allocated densely by the commit queue, so holes cannot occur.
             if !last_segment {
                 if let Some(next) = segments.get(index + 1) {
-                    let expected = segment_last_txn.checked_add(1).unwrap_or(u64::MAX);
+                    let expected = segment_last_txn.saturating_add(1);
                     if *next != expected {
                         return Err(VectorSearchError::CorruptData(format!(
                             "wal segments are not contiguous: {} ends at lsn {}, next segment starts at {}",
@@ -110,7 +110,7 @@ pub(super) fn read_segment_bytes(
             path.display()
         )));
     }
-    if &bytes[0..4] != SEG_MAGIC {
+    if bytes[0..4] != SEG_MAGIC {
         if last_segment && bytes.iter().all(|b| *b == 0) {
             // Fully preallocated but never headed: a crash between file
             // creation and header write. Treat as an empty tail; the next
@@ -209,7 +209,7 @@ pub(super) fn walk_tail_prefix(dir: &Path, name: u64) -> (u64, Option<u32>) {
         return (0, None);
     };
     if bytes.len() < SEG_HEADER_LEN as usize
-        || &bytes[0..4] != SEG_MAGIC
+        || bytes[0..4] != SEG_MAGIC
         || u32::from_le_bytes(bytes[4..8].try_into().expect("version slice")) != SEG_VERSION
         || u64::from_le_bytes(bytes[12..20].try_into().expect("first-lsn slice")) != name
     {
@@ -260,7 +260,7 @@ pub(super) fn walk_valid_prefix(dir: &Path, name: u64) -> Result<u64> {
         return Ok(0);
     };
     if bytes.len() < SEG_HEADER_LEN as usize
-        || &bytes[0..4] != SEG_MAGIC
+        || bytes[0..4] != SEG_MAGIC
         || u32::from_le_bytes(bytes[4..8].try_into().expect("version slice")) != SEG_VERSION
     {
         return Ok(0);

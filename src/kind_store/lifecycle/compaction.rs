@@ -23,7 +23,7 @@ impl KindStore {
 
         // Open the staged files before publication: a failure here must not
         // leave a manifest pointing at a generation the process cannot serve.
-        let staged_seg_root = spaces_meta::segment_dir(&staged.path(), KIND_SPACE, 0)
+        let staged_seg_root = spaces_meta::segment_dir(staged.path(), KIND_SPACE, 0)
             .parent()
             .expect("segment dir has a parent")
             .to_path_buf();
@@ -125,7 +125,7 @@ impl KindStore {
         lsn: u64,
     ) -> Result<StagedKindState> {
         let dir = staged.path();
-        let staging_seg_root = spaces_meta::segment_dir(&dir, KIND_SPACE, 0)
+        let staging_seg_root = spaces_meta::segment_dir(dir, KIND_SPACE, 0)
             .parent()
             .expect("segment dir has a parent")
             .to_path_buf();
@@ -183,10 +183,10 @@ impl KindStore {
                 };
                 {
                     let new_reader = staging_blobs.reader();
-                    if let Some(view) = new_reader.view(blob) {
-                        if let crate::types::VectorView::Sparse { indices, values } = view {
-                            postings.index(slot, indices, values)?;
-                        }
+                    if let Some(crate::types::VectorView::Sparse { indices, values }) =
+                        new_reader.view(blob)
+                    {
+                        postings.index(slot, indices, values)?;
                     }
                 }
                 reverse.insert(&point.id, slot);
@@ -253,7 +253,7 @@ impl KindStore {
             },
         );
         spaces_meta::write(
-            &dir,
+            dir,
             &SpacesManifest::new(
                 &self.name,
                 staged.id(),

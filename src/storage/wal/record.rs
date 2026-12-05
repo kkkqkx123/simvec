@@ -193,7 +193,7 @@ pub(super) const MAX_REF: BlobRefSpec = BlobRefSpec {
     kind: u8::MAX,
 };
 pub(super) fn record_total_len(data_len: usize) -> u64 {
-    ((RECORD_HEADER_LEN as usize + data_len + RECORD_ALIGN as usize - 1) / RECORD_ALIGN as usize
+    ((RECORD_HEADER_LEN as usize + data_len).div_ceil(RECORD_ALIGN as usize)
         * RECORD_ALIGN as usize) as u64
 }
 /// Chained CRC: `prev` is the previous record's CRC (or the segment seed),

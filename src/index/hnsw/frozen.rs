@@ -18,19 +18,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::Result;
 use crate::index::persist::{HnswLinkOverlay, MmapHnswLinks};
-use crate::index::VectorAccess;
 use crate::types::{DistanceMetric, HnswConfig};
 
-use super::{
-    Cand, HnswQuantCtx, HnswQueryScratch, HnswSearchContext, SearchLayerResult, QUERY_SCRATCH,
-};
+use super::{Cand, HnswQueryScratch, HnswSearchContext, SearchLayerResult, QUERY_SCRATCH};
 
 thread_local! {
     /// Per-thread greedy-descent neighbor buffer for the frozen probe,
     /// mirroring the heap path's reuse discipline without sharing its
     /// buffer across the two backing implementations.
     static FROZEN_GREEDY_NEIGHBORS: std::cell::RefCell<Vec<u32>> =
-        std::cell::RefCell::new(Vec::new());
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Segment-local frozen graph: topology from the file, parameters resolved
@@ -204,29 +201,25 @@ impl FrozenHnsw {
     /// heap path: quantized codes when a quant context is present, exact
     /// vectors otherwise.
     #[inline]
-    fn cand_dist(
-        &self,
-        query: &[f32],
-        qctx: Option<&HnswQuantCtx<'_>>,
-        access: &dyn VectorAccess,
-        segment_slots: u32,
-        slot: u32,
-        slot_base: u32,
-        query_norm: Option<f32>,
-    ) -> Option<f32> {
-        let global = slot + slot_base;
-        if let Some(q) = qctx {
+    fn cand_dist(&self, ctx: &HnswSearchContext<'_>, slot: u32) -> Option<f32> {
+        let global = slot + ctx.slot_base;
+        if let Some(q) = ctx.quant.as_ref() {
             let code = crate::storage::quant::QuantStore::read_slot(
                 q.snapshot,
                 (slot + q.slot_base) as u64,
-                segment_slots,
+                ctx.segment_slots,
                 q.bytes_per_vector,
             )?;
             return Some(
                 crate::storage::quant::QuantStore::distance_quantized_for_query(q.query, code),
             );
         }
-        access.distance_to_with_query_norm(global as u64, query, query_norm, self.metric)
+        ctx.vectors.distance_to_with_query_norm(
+            global as u64,
+            ctx.query,
+            ctx.query_norm,
+            self.metric,
+        )
     }
 
     /// Copy one adjacency list into the per-thread scratch buffer. The
@@ -250,17 +243,7 @@ impl FrozenHnsw {
         Ok(())
     }
 
-    fn greedy_step(
-        &self,
-        query: &[f32],
-        start: Cand,
-        layer: u8,
-        access: &dyn VectorAccess,
-        segment_slots: u32,
-        qctx: Option<&HnswQuantCtx<'_>>,
-        slot_base: u32,
-        query_norm: Option<f32>,
-    ) -> Cand {
+    fn greedy_step(&self, ctx: &HnswSearchContext<'_>, start: Cand, layer: u8) -> Cand {
         let mut best = start;
         loop {
             if best.slot as usize >= self.view.node_count() {
@@ -276,15 +259,7 @@ impl FrozenHnsw {
                 }
                 let mut improved = false;
                 for &slot in buf.iter() {
-                    let Some(dist) = self.cand_dist(
-                        query,
-                        qctx,
-                        access,
-                        segment_slots,
-                        slot,
-                        slot_base,
-                        query_norm,
-                    ) else {
+                    let Some(dist) = self.cand_dist(ctx, slot) else {
                         continue;
                     };
                     if (Cand { dist, slot }).cmp(&best) == std::cmp::Ordering::Less {
@@ -302,7 +277,6 @@ impl FrozenHnsw {
 
     fn search_layer_with_scratch(
         &self,
-        query: &[f32],
         entries: &[Cand],
         ef: usize,
         layer: u8,
@@ -369,15 +343,7 @@ impl FrozenHnsw {
                     continue;
                 }
                 visited_count += 1;
-                let Some(dist) = self.cand_dist(
-                    query,
-                    ctx.quant.as_ref(),
-                    ctx.vectors,
-                    ctx.segment_slots,
-                    slot,
-                    ctx.slot_base,
-                    ctx.query_norm,
-                ) else {
+                let Some(dist) = self.cand_dist(ctx, slot) else {
                     continue;
                 };
                 let cand = Cand { dist, slot };
@@ -409,7 +375,6 @@ impl FrozenHnsw {
 
     fn search_layer(
         &self,
-        query: &[f32],
         entries: &[Cand],
         ef: usize,
         layer: u8,
@@ -417,7 +382,7 @@ impl FrozenHnsw {
     ) -> SearchLayerResult {
         QUERY_SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
-            self.search_layer_with_scratch(query, entries, ef, layer, ctx, &mut scratch)
+            self.search_layer_with_scratch(entries, ef, layer, ctx, &mut scratch)
         })
     }
 
@@ -426,7 +391,6 @@ impl FrozenHnsw {
     /// scores, unsorted.
     pub(crate) fn probe_candidates(
         &self,
-        query: &[f32],
         ef: usize,
         k: usize,
         ctx: &HnswSearchContext<'_>,
@@ -435,35 +399,18 @@ impl FrozenHnsw {
             return Ok(Vec::new());
         };
         let level = level as u8;
-        let Some(dist) = self.cand_dist(
-            query,
-            ctx.quant.as_ref(),
-            ctx.vectors,
-            ctx.segment_slots,
-            slot,
-            ctx.slot_base,
-            ctx.query_norm,
-        ) else {
+        let Some(dist) = self.cand_dist(ctx, slot) else {
             return Ok(Vec::new());
         };
 
         let mut best = Cand { dist, slot };
         let mut lc = level;
         while lc > 0 {
-            best = self.greedy_step(
-                query,
-                best,
-                lc,
-                ctx.vectors,
-                ctx.segment_slots,
-                ctx.quant.as_ref(),
-                ctx.slot_base,
-                ctx.query_norm,
-            );
+            best = self.greedy_step(ctx, best, lc);
             lc -= 1;
         }
 
-        let w = self.search_layer(query, &[best], ef.max(k), 0, ctx);
+        let w = self.search_layer(&[best], ef.max(k), 0, ctx);
         Ok(w.live
             .into_iter()
             .map(|c| {
@@ -478,7 +425,6 @@ impl FrozenHnsw {
     /// Iterative kNN: identical resume discipline to the heap path.
     pub(crate) fn probe_candidates_iterative(
         &self,
-        query: &[f32],
         ef: usize,
         k: usize,
         max_iterations: usize,
@@ -489,31 +435,14 @@ impl FrozenHnsw {
             return Ok(Vec::new());
         };
         let level = level as u8;
-        let Some(dist) = self.cand_dist(
-            query,
-            ctx.quant.as_ref(),
-            ctx.vectors,
-            ctx.segment_slots,
-            slot,
-            ctx.slot_base,
-            ctx.query_norm,
-        ) else {
+        let Some(dist) = self.cand_dist(ctx, slot) else {
             return Ok(Vec::new());
         };
 
         let mut best = Cand { dist, slot };
         let mut lc = level;
         while lc > 0 {
-            best = self.greedy_step(
-                query,
-                best,
-                lc,
-                ctx.vectors,
-                ctx.segment_slots,
-                ctx.quant.as_ref(),
-                ctx.slot_base,
-                ctx.query_norm,
-            );
+            best = self.greedy_step(ctx, best, lc);
             lc -= 1;
         }
 
@@ -523,7 +452,7 @@ impl FrozenHnsw {
         let mut visited_total: u64 = 0;
 
         for _ in 0..max_iterations {
-            let result = self.search_layer(query, &current_entries, ef, 0, ctx);
+            let result = self.search_layer(&current_entries, ef, 0, ctx);
             all_results.extend(result.live);
             all_discarded.extend(result.discarded);
             visited_total += result.visited as u64;
@@ -635,28 +564,29 @@ mod tests {
 
         let tombstones = all_live(vectors.len());
         let access = MmapVectorAccess::new(&mmaps, 128, DIM);
-        let ctx = HnswSearchContext {
-            tombstones: Some(&tombstones),
-            vectors: &access,
-            segment_slots: 128,
-            slot_base: 0,
-            filter_mask: None,
-            quant: None,
-            query_norm: None,
-        };
         for center in [
             [0.0f32; DIM],
             [50.0; DIM],
             vectors[3].clone().try_into().unwrap(),
         ] {
-            let want = heap.probe_candidates(&center, 24, 10, &ctx).unwrap();
-            let got = frozen.probe_candidates(&center, 24, 10, &ctx).unwrap();
+            let ctx = HnswSearchContext {
+                query: &center,
+                tombstones: Some(&tombstones),
+                vectors: &access,
+                segment_slots: 128,
+                slot_base: 0,
+                filter_mask: None,
+                quant: None,
+                query_norm: None,
+            };
+            let want = heap.probe_candidates(24, 10, &ctx).unwrap();
+            let got = frozen.probe_candidates(24, 10, &ctx).unwrap();
             assert_eq!(scored_key(&got), scored_key(&want), "plain probe differs");
             let want_it = heap
-                .probe_candidates_iterative(&center, 12, 10, 3, None, &ctx)
+                .probe_candidates_iterative(12, 10, 3, None, &ctx)
                 .unwrap();
             let got_it = frozen
-                .probe_candidates_iterative(&center, 12, 10, 3, None, &ctx)
+                .probe_candidates_iterative(12, 10, 3, None, &ctx)
                 .unwrap();
             assert_eq!(
                 scored_key(&got_it),
@@ -690,7 +620,9 @@ mod tests {
 
         let tombstones = all_live(vectors.len());
         let access = MmapVectorAccess::new(&mmaps, 128, DIM);
+        let center = [0.0f32; DIM];
         let ctx = HnswSearchContext {
+            query: &center,
             tombstones: Some(&tombstones),
             vectors: &access,
             segment_slots: 128,
@@ -699,9 +631,8 @@ mod tests {
             quant: None,
             query_norm: None,
         };
-        let center = [0.0f32; DIM];
-        let want = frozen.probe_candidates(&center, 24, 10, &ctx).unwrap();
-        let got = restored.probe_candidates(&center, 24, 10, &ctx).unwrap();
+        let want = frozen.probe_candidates(24, 10, &ctx).unwrap();
+        let got = restored.probe_candidates(24, 10, &ctx).unwrap();
         assert_eq!(scored_key(&got), scored_key(&want));
     }
 

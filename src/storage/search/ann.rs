@@ -98,6 +98,7 @@ impl CollectionStore {
                 _ => None,
             };
             let ctx = HnswSearchContext {
+                query: query.primary_vector(),
                 tombstones: Some(snap.tombstones),
                 vectors: &access,
                 segment_slots: snap.segment_slots,
@@ -107,7 +108,6 @@ impl CollectionStore {
                 query_norm,
             };
             candidates.extend(segment.graph.probe_candidates_iterative(
-                query.primary_vector(),
                 ef,
                 query.effective_limit(),
                 segment.graph.iterative_rounds(),
@@ -153,6 +153,7 @@ impl CollectionStore {
                 _ => None,
             };
             let ctx = HnswSearchContext {
+                query: query.primary_vector(),
                 tombstones: Some(snap.tombstones),
                 vectors: &access,
                 segment_slots: snap.segment_slots,
@@ -161,12 +162,11 @@ impl CollectionStore {
                 quant: quant_ctx,
                 query_norm,
             };
-            candidates.extend(segment.graph.probe_candidates(
-                query.primary_vector(),
-                ef,
-                query.effective_limit(),
-                &ctx,
-            )?);
+            candidates.extend(
+                segment
+                    .graph
+                    .probe_candidates(ef, query.effective_limit(), &ctx)?,
+            );
         }
         Ok(candidates)
     }

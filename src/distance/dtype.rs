@@ -116,7 +116,7 @@ pub fn decode_typed_into(
         VectorDataType::F32 => dim.saturating_mul(4),
         VectorDataType::F16 => dim.saturating_mul(2),
         VectorDataType::Uint8 => dim,
-        VectorDataType::Binary => (dim + 7) / 8,
+        VectorDataType::Binary => dim.div_ceil(8),
         VectorDataType::Turbo => {
             return Err(VectorSearchError::InvalidConfig(
                 "turbo vectors have no defined encoding".to_string(),
@@ -136,15 +136,21 @@ pub fn decode_typed_into(
         VectorDataType::F32 => {
             out.extend(
                 bytes
-                    .chunks_exact(4)
-                    .map(|chunk| f32::from_le_bytes(chunk.try_into().expect("4 bytes"))),
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f32::from_le_bytes),
             );
         }
         VectorDataType::F16 => {
             out.extend(
-                bytes.chunks_exact(2).map(|chunk| {
-                    f16_to_f32(u16::from_le_bytes(chunk.try_into().expect("2 bytes")))
-                }),
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(|chunk| f16_to_f32(u16::from_le_bytes(chunk))),
             );
         }
         VectorDataType::Uint8 => {
@@ -216,7 +222,7 @@ pub fn encode_typed(values: &[f32], dtype: VectorDataType, params: QuantParams) 
             Ok(out)
         }
         VectorDataType::Binary => {
-            let mut out = vec![0u8; (values.len() + 7) / 8];
+            let mut out = vec![0u8; values.len().div_ceil(8)];
             for (i, value) in values.iter().enumerate() {
                 if *value > 0.0 {
                     out[i / 8] |= 1 << (i % 8);

@@ -8,7 +8,7 @@ use std::time::Duration;
 use parking_lot::{Mutex, RwLock};
 
 use super::maintenance::{
-    bulk_maintenance_loop, priority_maintenance_loop, shared_maintenance_loop,
+    bulk_maintenance_loop, priority_maintenance_loop, shared_maintenance_loop, MaintenanceWorkerCtx,
 };
 use super::{LocalVectorEngine, MaintenanceJob, SpaceHandle};
 use crate::error::{Result, VectorSearchError};
@@ -127,12 +127,14 @@ impl LocalVectorEngine {
                         shared_maintenance_loop(
                             priority_rx,
                             bulk_rx,
-                            worker_stores,
-                            worker_priority,
-                            worker_bulk,
-                            worker_in_flight,
-                            worker_executing,
-                            tick,
+                            MaintenanceWorkerCtx {
+                                stores: worker_stores,
+                                priority_tx: worker_priority,
+                                bulk_tx: worker_bulk,
+                                in_flight: worker_in_flight,
+                                executing: worker_executing,
+                                tick,
+                            },
                         );
                     }
                 })
@@ -155,12 +157,14 @@ impl LocalVectorEngine {
                         move || {
                             priority_maintenance_loop(
                                 worker_rx,
-                                worker_stores,
-                                worker_priority,
-                                worker_bulk,
-                                worker_in_flight,
-                                worker_executing,
-                                tick,
+                                MaintenanceWorkerCtx {
+                                    stores: worker_stores,
+                                    priority_tx: worker_priority,
+                                    bulk_tx: worker_bulk,
+                                    in_flight: worker_in_flight,
+                                    executing: worker_executing,
+                                    tick,
+                                },
                                 sweep,
                             );
                         }
@@ -245,8 +249,10 @@ impl LocalVectorEngine {
                 name,
                 &spaces,
                 config.max_points,
-                config.soft_bytes,
-                config.max_bytes,
+                crate::types::QuotaLimits {
+                    soft_bytes: config.soft_bytes,
+                    max_bytes: config.max_bytes,
+                },
                 &config.index,
                 &self.storage,
             )?;

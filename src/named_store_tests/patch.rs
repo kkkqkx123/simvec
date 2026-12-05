@@ -35,7 +35,7 @@ fn patch_keeps_slot_live_count_and_updates_postings() {
         VectorPoint::with_named("p", "text", VectorData::dense(vec![1.0, 0.0, 0.0, 0.0]));
     for i in 0..5 {
         point = point.with_named_vector(
-            &format!("s{i}"),
+            format!("s{i}"),
             VectorData::sparse(vec![1, 2], vec![1.0, 1.0]),
         );
     }
@@ -106,10 +106,8 @@ fn patch_does_not_reinvert_untouched_spaces() {
     let mut point =
         VectorPoint::with_named("p", "text", VectorData::dense(vec![1.0, 0.0, 0.0, 0.0]));
     for i in 0..5 {
-        point = point.with_named_vector(
-            &format!("s{i}"),
-            VectorData::sparse(vec![10 + i], vec![1.0]),
-        );
+        point =
+            point.with_named_vector(format!("s{i}"), VectorData::sparse(vec![10 + i], vec![1.0]));
     }
     store.upsert_batch(&[point]).unwrap();
     store.checkpoint().unwrap();
@@ -235,7 +233,7 @@ fn patch_replay_is_deterministic() {
                 .with_named_vector("s0", VectorData::sparse(vec![1, 2], vec![1.0, 1.0]));
         for i in 1..5 {
             point =
-                point.with_named_vector(&format!("s{i}"), VectorData::sparse(vec![1], vec![1.0]));
+                point.with_named_vector(format!("s{i}"), VectorData::sparse(vec![1], vec![1.0]));
         }
         store.upsert_batch(&[point]).unwrap();
         store

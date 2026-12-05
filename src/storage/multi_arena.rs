@@ -105,7 +105,7 @@ impl MultiArena {
     /// Write (or overwrite) one point's sub-vectors, returning the byte range
     /// inside `vectors.bin` as a `BlobRef` whose `len` is the sub-vector count.
     pub(crate) fn put(&self, slot: u32, dim: usize, values: &[f32]) -> Result<BlobRef> {
-        if dim == 0 || values.len() % dim != 0 {
+        if dim == 0 || !values.len().is_multiple_of(dim) {
             return Err(VectorSearchError::InvalidConfig(
                 "multi arena expects a non-empty, dimension-aligned vector".to_string(),
             ));
@@ -142,7 +142,7 @@ impl MultiArena {
         if state
             .map
             .as_ref()
-            .map_or(true, |map| (map.len() as u64) < state.vec_len)
+            .is_none_or(|map| (map.len() as u64) < state.vec_len)
         {
             state.map = map_all(&self.vectors, state.vec_len)?;
         }
@@ -235,7 +235,7 @@ fn garbage_from_offsets(offsets: &std::fs::File, slots: u64, vec_len: u64) -> Re
 }
 
 /// Borrow one point's sub-vectors out of an arena mapping.
-pub(crate) fn multi_slice<'a>(map: &'a Mmap, blob: BlobRef, dim: usize) -> Option<&'a [f32]> {
+pub(crate) fn multi_slice(map: &Mmap, blob: BlobRef, dim: usize) -> Option<&[f32]> {
     if dim == 0 {
         return None;
     }

@@ -211,10 +211,7 @@ pub(crate) fn sparse_candidate_scores_pruned(
         cursors.iter_mut().map(|cursor| cursor.next()).collect();
     let mut failure: Option<VectorSearchError> = None;
 
-    loop {
-        let Some(min_slot) = current.iter().flatten().map(|(slot, _)| *slot).min() else {
-            break;
-        };
+    while let Some(min_slot) = current.iter().flatten().map(|(slot, _)| *slot).min() {
         if heap.len() >= top_k {
             // Sound upper bound for `min_slot` and everything after it: each
             // cursor still holds its current posting plus the tail behind it,

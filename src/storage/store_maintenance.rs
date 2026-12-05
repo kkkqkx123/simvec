@@ -479,12 +479,14 @@ impl CollectionStore {
             if !segment.graph.covers_all(len) || drift > 0.25 || segment.graph.stale_ratio() > 0.25
             {
                 if let Some(rebuilt) = self.rebuild_segment_hnsw(
-                    segment.start,
-                    segment.end,
-                    &name,
-                    dim,
-                    metric,
-                    segment_slots,
+                    crate::storage::index_lifecycle::SegmentBuildSpec {
+                        start: segment.start,
+                        end: segment.end,
+                        name: &name,
+                        dim,
+                        metric,
+                        segment_slots,
+                    },
                     &config,
                 )? {
                     graphs.push(rebuilt);
@@ -499,11 +501,13 @@ impl CollectionStore {
                     if tombstones.bit(slot as usize) {
                         segment.graph.heal_deleted_with_dtype(
                             slot - segment.start,
-                            &vectors,
-                            segment_slots,
-                            segment.start,
+                            &crate::index::hnsw::SegmentVectors {
+                                vectors: &vectors,
+                                segment_slots,
+                                slot_base: segment.start,
+                                dtype,
+                            },
                             |global| tombstones.bit(global as usize),
-                            dtype,
                             &metrics,
                         );
                     }

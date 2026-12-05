@@ -8,6 +8,7 @@ use super::super::segment_ivf::{self, SegmentIvf};
 use super::super::segments;
 use super::super::vectors::Vectors;
 use super::super::CollectionStore;
+use super::SegmentBuildSpec;
 use crate::error::Result;
 use crate::index::{persist, IndexBuildParams, IvfIndex};
 use crate::metrics::IndexTier;
@@ -33,7 +34,7 @@ impl CollectionStore {
         let mut uncovered: Vec<u32> = Vec::new();
         for start in (0..boundary).step_by(step as usize) {
             let end = (start + step).min(boundary);
-            let Some(data) = persist::load_at(&segment_ivf::file_path(&files.dir(), start))? else {
+            let Some(data) = persist::load_at(&segment_ivf::file_path(files.dir(), start))? else {
                 missing = true;
                 uncovered.extend(start..end);
                 continue;
@@ -77,14 +78,17 @@ impl CollectionStore {
     /// own centroids and segment-local assignments.
     fn rebuild_segment_ivf(
         &self,
-        start: u32,
-        end: u32,
-        name: &str,
-        dim: usize,
-        metric: crate::types::DistanceMetric,
-        segment_slots: u32,
+        spec: SegmentBuildSpec<'_>,
         config: &IvfConfig,
     ) -> Result<Option<SegmentIvf>> {
+        let SegmentBuildSpec {
+            start,
+            end,
+            name,
+            dim,
+            metric,
+            segment_slots,
+        } = spec;
         let files = self.data_arc();
         let tombstones = files.tombstones.load();
         let vsnap = files.vectors.snapshot();
@@ -103,7 +107,7 @@ impl CollectionStore {
         )?;
         index.set_metrics(self.metrics_arc());
         persist::save_at(
-            &segment_ivf::file_path(&files.dir(), start),
+            &segment_ivf::file_path(files.dir(), start),
             &index.to_persisted(),
         )?;
         Ok(Some(SegmentIvf {
@@ -163,9 +167,17 @@ impl CollectionStore {
                     .filter(|slot| !tombstones.bit(*slot as usize))
                     .count()
             };
-            if let Some(segment) =
-                self.rebuild_segment_ivf(start, end, &name, dim, metric, segment_slots, &config)?
-            {
+            if let Some(segment) = self.rebuild_segment_ivf(
+                SegmentBuildSpec {
+                    start,
+                    end,
+                    name: &name,
+                    dim,
+                    metric,
+                    segment_slots,
+                },
+                &config,
+            )? {
                 built.push(segment);
             }
             self.build_inserted
@@ -244,7 +256,17 @@ impl CollectionStore {
         }
         for start in rebuild_starts {
             let end = (start + step).min(boundary);
-            match self.rebuild_segment_ivf(start, end, &name, dim, metric, segment_slots, &config) {
+            match self.rebuild_segment_ivf(
+                SegmentBuildSpec {
+                    start,
+                    end,
+                    name: &name,
+                    dim,
+                    metric,
+                    segment_slots,
+                },
+                &config,
+            ) {
                 Ok(Some(segment)) => {
                     if let Some(existing) = segments.iter_mut().find(|s| s.start == start) {
                         *existing = segment;
@@ -304,9 +326,7 @@ impl CollectionStore {
     pub(crate) fn ivf_state(&self) -> Option<(Arc<IvfIndex>, IvfConfig)> {
         let files = self.data_arc();
         let segments = files.ivf_segments.load();
-        let Some(segment) = segments.first() else {
-            return None;
-        };
+        let segment = segments.first()?;
         let config = self.inner.read().ivf_config.clone()?;
         Some((Arc::clone(&segment.index), config))
     }

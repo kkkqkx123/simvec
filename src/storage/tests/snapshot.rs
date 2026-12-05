@@ -144,9 +144,7 @@ fn test_snapshot_manifest_rejects_escaping_paths() {
     });
     crate::storage::snapshot::write_info(&snap_dir.join("snapshot.json"), &tampered).unwrap();
 
-    let err = verify_snapshot(&snap_dir)
-        .err()
-        .expect("escaping manifest path must fail");
+    let err = verify_snapshot(&snap_dir).expect_err("escaping manifest path must fail");
     assert!(err.to_string().contains("escapes"));
 }
 

@@ -18,6 +18,18 @@ pub use self::vectors::*;
 
 pub type CollectionName = String;
 
+/// Byte quota pair for collection creation: crossing the soft limit only
+/// warns and degrades background work, while growth past the hard limit
+/// fails. Groups the two quota arguments creation entry points otherwise
+/// thread as separate parameters; `None` on either side means no limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuotaLimits {
+    #[serde(default)]
+    pub soft_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CollectionConfig {
     pub vector_size: usize,

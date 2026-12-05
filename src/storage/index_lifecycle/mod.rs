@@ -9,6 +9,7 @@
 //! - Publication happens under the store write lock: slots appended during
 //!   the build are adopted and `pending` is drained *before* the index
 //!   becomes visible, so approximate search never misses a point.
+//!
 //! Only completed segments enter the graph; slots in the partial tail segment
 //! stay in `pending` and are exact-scanned until a rebuild promotes the
 //! completed segment. A full tail segment's worth of pending slots schedules
@@ -31,6 +32,18 @@ use crate::types::{HnswConfig, IndexConfig, IndexInfo, IndexKind, IvfConfig};
 
 mod hnsw;
 mod ivf;
+
+/// Segment range plus the build inputs shared by every per-segment index
+/// rebuild. Groups the six values callers otherwise thread through each
+/// `rebuild_segment_*` entry point.
+pub(in crate::storage) struct SegmentBuildSpec<'a> {
+    pub start: u32,
+    pub end: u32,
+    pub name: &'a str,
+    pub dim: usize,
+    pub metric: crate::types::DistanceMetric,
+    pub segment_slots: u32,
+}
 
 impl CollectionStore {
     /// Whether a pending backlog of `pending` slots warrants a full HNSW
@@ -171,10 +184,12 @@ impl CollectionStore {
                         target.graph.insert_new(
                             slot - target.start,
                             vector,
-                            &vsnap,
-                            segment_slots,
-                            target.start,
-                            dtype,
+                            &crate::index::hnsw::SegmentVectors {
+                                vectors: &vsnap,
+                                segment_slots,
+                                slot_base: target.start,
+                                dtype,
+                            },
                             &metrics,
                         );
                         target.end = slot + 1;

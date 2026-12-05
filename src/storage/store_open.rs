@@ -268,14 +268,12 @@ impl CollectionStore {
         let dir_lock = CollectionLock::acquire(dir)?;
         let generation = Generation::open(dir)?;
         let data_dir = generation.path();
-        for name in &["meta.bin"] {
-            let path = data_dir.join(name);
-            if !path.exists() {
-                return Err(VectorSearchError::CollectionIncomplete {
-                    dir: data_dir.clone(),
-                    file: name.to_string(),
-                });
-            }
+        let path = data_dir.join("meta.bin");
+        if !path.exists() {
+            return Err(VectorSearchError::CollectionIncomplete {
+                dir: data_dir.clone(),
+                file: "meta.bin".to_string(),
+            });
         }
         let mut meta = Meta::load(&data_dir)?;
         // `meta.bin` is written before the generation manifest. If a crash

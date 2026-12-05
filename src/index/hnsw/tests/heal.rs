@@ -35,10 +35,10 @@ fn test_healing_removes_deleted_neighbor_without_rebuild() {
 
     let hits = index
         .probe_candidates(
-            &[0.0; DIM],
             32,
             8,
             &HnswSearchContext {
+                query: &[0.0; DIM],
                 tombstones: Some(&tombstones),
                 vectors: &crate::index::MmapVectorAccess::new(&mmaps, 256, DIM),
                 segment_slots: 256,

@@ -9,6 +9,7 @@
 //! segment-wide rebuild is needed for a single delete.
 
 use std::sync::atomic::Ordering;
+#[cfg(test)]
 use std::sync::Arc;
 
 use super::*;
@@ -32,26 +33,29 @@ impl HnswIndex {
     ) {
         self.heal_deleted_with_dtype(
             slot,
-            vectors,
-            segment_slots,
-            slot_base,
+            &SegmentVectors {
+                vectors,
+                segment_slots,
+                slot_base,
+                dtype: crate::storage::vectors::VectorDtypeMeta::default(),
+            },
             deleted,
-            crate::storage::vectors::VectorDtypeMeta::default(),
         );
     }
 
     pub(crate) fn heal_deleted_with_dtype(
         &self,
         slot: u32,
-        vectors: &[Arc<memmap2::Mmap>],
-        segment_slots: u32,
-        slot_base: u32,
+        source: &SegmentVectors<'_>,
         deleted: impl Fn(u32) -> bool,
-        dtype: crate::storage::vectors::VectorDtypeMeta,
     ) {
-        let access =
-            crate::index::MmapVectorAccess::new_with_dtype(vectors, segment_slots, self.dim, dtype);
-        self.heal_deleted_with_access(slot, &access, slot_base, deleted);
+        let access = crate::index::MmapVectorAccess::new_with_dtype(
+            source.vectors,
+            source.segment_slots,
+            self.dim,
+            source.dtype,
+        );
+        self.heal_deleted_with_access(slot, &access, source.slot_base, deleted);
     }
 
     /// Repair邻里 after `slot` becomes non-live, resolving vectors through

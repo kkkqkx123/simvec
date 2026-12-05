@@ -61,7 +61,6 @@ pub(crate) struct IndexBuildParams<'a> {
 }
 
 impl<'a> IndexBuildParams<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         collection: &'a str,
         dim: usize,

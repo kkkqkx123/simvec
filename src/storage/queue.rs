@@ -414,8 +414,7 @@ impl CommitQueue {
         // The record is durable but not applied: replay must reconstruct it.
         super::fault::fault_point("wal_after_append");
         for (index, ticket) in batch.iter().enumerate() {
-            let outcome =
-                store.apply_queued_txn(base + index as u64, &ticket.ops, Some(self));
+            let outcome = store.apply_queued_txn(base + index as u64, &ticket.ops, Some(self));
             // Applied but not acknowledged: the caller must still see the
             // transaction after a crash, and replay must not double-count it.
             super::fault::fault_point("apply_before_ack");
@@ -577,13 +576,10 @@ fn worker_main(queue: Arc<CommitQueue>, store: Weak<CollectionStore>) {
         stopped_cleanly: false,
     };
     set_commit_worker(true);
-    loop {
+    while let Some(batch) = queue.take_batch() {
         // Take the batch before upgrading the weak reference: an idle worker
         // must not keep its store alive, or the store's Drop could never run
         // to shut the worker down.
-        let Some(batch) = queue.take_batch() else {
-            break;
-        };
         let Some(store) = store.upgrade() else {
             break;
         };

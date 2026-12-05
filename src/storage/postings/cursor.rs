@@ -201,10 +201,12 @@ impl PendingStream {
     }
 }
 
-/// One ascending source inside a term cursor.
+/// One ascending source inside a term cursor. The record variant is boxed:
+/// file-backed streams dwarf the in-memory pending list, and every dispatch
+/// goes through method calls that auto-deref.
 pub(super) enum TermStream {
     Pending(PendingStream),
-    Record(RecordStream),
+    Record(Box<RecordStream>),
 }
 
 impl TermStream {
@@ -276,10 +278,10 @@ impl PostingCursor {
         for (i, stream) in self.streams.iter().enumerate() {
             match (stream.head(), best) {
                 (Some(_), None) => best = Some(i),
-                (Some((slot, _)), Some(b)) => {
-                    if slot < self.streams[b].head().map_or(u32::MAX, |(s, _)| s) {
-                        best = Some(i);
-                    }
+                (Some((slot, _)), Some(b))
+                    if slot < self.streams[b].head().map_or(u32::MAX, |(s, _)| s) =>
+                {
+                    best = Some(i);
                 }
                 _ => {}
             }

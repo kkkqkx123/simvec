@@ -96,7 +96,7 @@ pub(crate) use self::id_map::IdMap;
 use self::keys::Keys;
 use self::quant::QuantStore;
 use self::queue::CommitQueue;
-use self::snapshot::{copy_snapshot_file, WalCopy};
+use self::snapshot::{copy_snapshot_file, SnapshotFileSink, WalCopy};
 use self::vectors::Vectors;
 
 use crate::error::{Result, VectorSearchError};
@@ -522,6 +522,10 @@ impl CollectionStore {
         std::fs::create_dir_all(dest)?;
         let mut files = Vec::new();
         let mut reused_files = 0;
+        let mut sink = SnapshotFileSink {
+            files: &mut files,
+            reused: &mut reused_files,
+        };
         let mut copy = |src: &Path, rel: &str| -> Result<()> {
             copy_snapshot_file(
                 src,
@@ -529,8 +533,7 @@ impl CollectionStore {
                 rel,
                 generation.id(),
                 base.as_ref(),
-                &mut files,
-                &mut reused_files,
+                &mut sink,
                 None,
             )
         };
@@ -553,8 +556,7 @@ impl CollectionStore {
             "wal",
             generation.id(),
             base.as_ref(),
-            &mut files,
-            &mut reused_files,
+            &mut sink,
             Some(&wal_copy),
         )?;
 

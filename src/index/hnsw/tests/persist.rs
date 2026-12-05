@@ -27,10 +27,10 @@ pub(super) fn test_persisted_roundtrip_preserves_topology() {
     let q = vec![50.0; DIM];
     let a = original
         .probe_candidates(
-            &q,
             32,
             10,
             &HnswSearchContext {
+                query: &q,
                 tombstones: Some(&all_live(data.len())),
                 vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
                 segment_slots: 128,
@@ -43,10 +43,10 @@ pub(super) fn test_persisted_roundtrip_preserves_topology() {
         .unwrap();
     let b = restored
         .probe_candidates(
-            &q,
             32,
             10,
             &HnswSearchContext {
+                query: &q,
                 tombstones: Some(&all_live(data.len())),
                 vectors: &crate::index::MmapVectorAccess::new(&mmaps, 128, DIM),
                 segment_slots: 128,

@@ -12,6 +12,16 @@ use crate::types::{PointId, SearchQuery, SearchResult};
 
 use super::{ScoredSlot, SearchSnapshot};
 
+/// Scoring inputs shared by every slot evaluation of one exact scan: the
+/// metric, the query and its precomputed norm (one norm per search instead
+/// of one per slot). Bundles the three values callers otherwise thread
+/// through each `exact_scan_step` call.
+pub(super) struct ExactScoring<'a> {
+    pub metric: crate::types::DistanceMetric,
+    pub query: &'a SearchQuery,
+    pub query_norm: Option<f32>,
+}
+
 impl CollectionStore {
     /// Parallel exact scan with streaming top-K over every live slot.
     /// The parallel heap avoids materializing the full (score, slot) set,
@@ -43,7 +53,17 @@ impl CollectionStore {
                     // the filter mask and the payload view; the ANN segment
                     // slices are never touched, so the shared snapshot is
                     // passed through instead of being rebuilt per slot.
-                    self.exact_scan_step(&mut acc, s, k, metric, query, query_norm, snap);
+                    self.exact_scan_step(
+                        &mut acc,
+                        s,
+                        k,
+                        &ExactScoring {
+                            metric,
+                            query,
+                            query_norm,
+                        },
+                        snap,
+                    );
                     acc
                 },
             )
@@ -88,11 +108,10 @@ impl CollectionStore {
         heap: &mut BinaryHeap<std::cmp::Reverse<ScoredSlot>>,
         slot: u32,
         k: usize,
-        metric: crate::types::DistanceMetric,
-        query: &SearchQuery,
-        query_norm: Option<f32>,
+        scoring: &ExactScoring<'_>,
         snap: &SearchSnapshot<'_>,
     ) {
+        let ExactScoring { query, .. } = scoring;
         let SearchSnapshot {
             keysnap,
             payload_view,
@@ -137,12 +156,12 @@ impl CollectionStore {
             return;
         };
         let dist = crate::distance::distance_with_query_norm(
-            metric,
+            scoring.metric,
             query.primary_vector(),
             &v,
-            query_norm,
+            scoring.query_norm,
         );
-        let score = crate::distance::to_score(metric, dist);
+        let score = crate::distance::to_score(scoring.metric, dist);
         let item = ScoredSlot { score, slot };
         if heap.len() < k {
             heap.push(std::cmp::Reverse(item));

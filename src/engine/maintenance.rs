@@ -15,7 +15,7 @@ use crate::storage::CollectionStore;
 use crate::types::IndexConfig;
 use scheduler::maintenance_sweep;
 pub(in crate::engine) use scheduler::{
-    bulk_maintenance_loop, priority_maintenance_loop, shared_maintenance_loop,
+    bulk_maintenance_loop, priority_maintenance_loop, shared_maintenance_loop, MaintenanceWorkerCtx,
 };
 
 impl LocalVectorEngine {
@@ -103,7 +103,7 @@ impl LocalVectorEngine {
                 healthy: !named.is_poisoned(),
                 persisted_lsn: lsn,
                 wal_blob_bytes: named.wal_blob_bytes(),
-                gate_wait_ms: (named.gate_wait_us() / 1000) as u64,
+                gate_wait_ms: named.gate_wait_us() / 1000,
                 error: named.maintenance_error(),
                 segments: Vec::new(),
                 by_space,
@@ -126,7 +126,7 @@ impl LocalVectorEngine {
                 healthy: !kind.is_poisoned(),
                 persisted_lsn: lsn,
                 wal_blob_bytes: kind.wal_blob_bytes(),
-                gate_wait_ms: (kind.gate_wait_us() / 1000) as u64,
+                gate_wait_ms: kind.gate_wait_us() / 1000,
                 error: kind.maintenance_error(),
                 segments: Vec::new(),
                 by_space,
@@ -386,6 +386,5 @@ impl LocalVectorEngine {
 /// collection at a time, no matter how many pool threads exist. Returns
 /// whether the caller now owns the slot; a loser re-queues its job instead
 /// of running it, so gates that assumed the old single worker stay safe.
-
 #[cfg(test)]
 mod worker_tests;

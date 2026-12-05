@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::types::{GeoPoint, GeoRadius, MinShouldCondition, RangeCondition, ValuesCountCondition};
 use serde_json::json;

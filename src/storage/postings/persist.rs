@@ -229,7 +229,6 @@ pub(super) fn append_bucket(
 }
 
 /// Recompute per-term distinct document counts from flushed and pending
-
 /// Build the persisted dictionary of one segment from its in-memory state.
 pub(super) fn state_to_meta(state: &State) -> SegmentMeta {
     // In Mmap mode the term dictionary is published via dict.bin; the heap
@@ -371,10 +370,12 @@ pub(super) fn load_segment_state(
             index_type.as_name()
         )));
     }
-    let mut state = State::default();
-    state.encoding = encoding;
-    state.params = *params;
-    state.index_type = index_type;
+    let mut state = State {
+        encoding,
+        params: *params,
+        index_type,
+        ..State::default()
+    };
     for (bucket_id, len) in &meta.buckets {
         if *len == 0 {
             continue;

@@ -378,7 +378,7 @@ impl NamedStore {
                 .collect(),
         };
         snapshot::write(&dir.join("named_snapshot.bin"), &snapshot)?;
-        self.write_spaces_manifest(&dir, staged.id(), lsn)?;
+        self.write_spaces_manifest(dir, staged.id(), lsn)?;
         Ok(StagedNamedState {
             points,
             reverse,

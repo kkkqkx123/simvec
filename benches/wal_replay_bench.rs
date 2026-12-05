@@ -64,10 +64,12 @@ fn dir_bytes(dir: &std::path::Path) -> u64 {
 fn build_fixture(live: u64, blob: bool) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().join("bench");
-    let mut storage = simvec::types::StorageConfig::default();
-    // Small log segments force multi-segment replay, which is what an
-    // offset index would accelerate.
-    storage.wal_segment_bytes = 64 * 1024;
+    let storage = simvec::types::StorageConfig {
+        // Small log segments force multi-segment replay, which is what an
+        // offset index would accelerate.
+        wal_segment_bytes: 64 * 1024,
+        ..simvec::types::StorageConfig::default()
+    };
     let store = CollectionStore::create_with_storage_and_slots(
         &root,
         "bench",

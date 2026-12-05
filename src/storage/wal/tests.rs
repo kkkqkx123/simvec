@@ -1,4 +1,3 @@
-
 use super::record::{record_total_len, WalTxnOnDisk};
 use super::segment::map_segment;
 use super::*;

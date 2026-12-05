@@ -504,10 +504,7 @@ impl KindStore {
         };
         let mut points = Vec::new();
         let mut cursor = None;
-        for slot in start_slot as usize..inner.points.len() {
-            let Some(point) = inner.points[slot].as_ref() else {
-                continue;
-            };
+        for point in inner.points.iter().skip(start_slot as usize).flatten() {
             if let Some(filter) = filter {
                 if !filter::matches(filter, &point.id, point.payload.as_ref())? {
                     continue;
