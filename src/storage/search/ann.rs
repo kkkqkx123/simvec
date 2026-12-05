@@ -81,6 +81,12 @@ impl CollectionStore {
                 .effective_limit()
                 .saturating_mul(snap.hnsw_segments.len().max(1)),
         );
+        let access = MmapVectorAccess::new_with_dtype(
+            snap.vsnap,
+            snap.segment_slots,
+            snap.dim,
+            snap.dtype_meta,
+        );
         for segment in snap.hnsw_segments {
             let quant_ctx = match (quant, segment.quant.as_ref()) {
                 (Some((encoded, bytes)), Some(snapshot)) => Some(HnswQuantCtx {
@@ -91,12 +97,6 @@ impl CollectionStore {
                 }),
                 _ => None,
             };
-            let access = MmapVectorAccess::new_with_dtype(
-                snap.vsnap,
-                snap.segment_slots,
-                snap.dim,
-                snap.dtype_meta,
-            );
             let ctx = HnswSearchContext {
                 tombstones: Some(snap.tombstones),
                 vectors: &access,
@@ -136,6 +136,12 @@ impl CollectionStore {
                 .effective_limit()
                 .saturating_mul(snap.hnsw_segments.len().max(1)),
         );
+        let access = MmapVectorAccess::new_with_dtype(
+            snap.vsnap,
+            snap.segment_slots,
+            snap.dim,
+            snap.dtype_meta,
+        );
         for segment in snap.hnsw_segments {
             let quant_ctx = match (quant, segment.quant.as_ref()) {
                 (Some((encoded, bytes)), Some(snapshot)) => Some(HnswQuantCtx {
@@ -146,12 +152,6 @@ impl CollectionStore {
                 }),
                 _ => None,
             };
-            let access = MmapVectorAccess::new_with_dtype(
-                snap.vsnap,
-                snap.segment_slots,
-                snap.dim,
-                snap.dtype_meta,
-            );
             let ctx = HnswSearchContext {
                 tombstones: Some(snap.tombstones),
                 vectors: &access,

@@ -11,6 +11,11 @@ use crate::types::{Payload, PointId, VectorPoint};
 use super::store_open::{count_ops, validate_admission_locked, validate_point};
 use super::*;
 
+/// Applied ops between liveness reports to a waiting writer. Small enough
+/// that even a slow applier advances the stall deadline every few seconds,
+/// large enough that the water-mark write stays noise next to the op itself.
+const PROGRESS_OPS: usize = 128;
+
 /// Whether this id already has a water mark at or above `lsn`.
 fn stale_for_id(inner: &StoreInner, id: &PointId, lsn: u64) -> bool {
     inner
@@ -123,13 +128,22 @@ impl CollectionStore {
 
     /// Apply one queued transaction. Runs on the commit-queue worker, in lsn
     /// order, after the transaction's WAL batch is durable.
-    pub(crate) fn apply_queued_txn(&self, lsn: u64, ops: &[WalRecord]) -> Result<()> {
+    ///
+    /// `queue` carries the liveness water mark: every [`PROGRESS_OPS`] applied
+    /// records advances it, so a large but healthy transaction extends the
+    /// writer's stall deadline instead of tripping it. Replay passes `None`.
+    pub(crate) fn apply_queued_txn(
+        &self,
+        lsn: u64,
+        ops: &[WalRecord],
+        queue: Option<&CommitQueue>,
+    ) -> Result<()> {
         let started = std::time::Instant::now();
         let data = self.data_arc();
         let prev_capacity = self.inner.read().meta.slot_capacity;
         {
             let mut inner = self.inner.write();
-            self.apply_records_locked(&mut inner, lsn, ops)?;
+            self.apply_records_locked(&mut inner, lsn, ops, queue)?;
             // The lsn comes from the queue's monotonic counter, so this only
             // ever advances; replay applies the same records in the same order
             // and converges on the same water mark.
@@ -231,6 +245,7 @@ impl CollectionStore {
         inner: &mut StoreInner,
         lsn: u64,
         ops: &[WalRecord],
+        queue: Option<&CommitQueue>,
     ) -> Result<()> {
         // Second line of defence after the generation water mark: a segment
         // put back by hand can carry lsns the store has already applied.
@@ -257,7 +272,15 @@ impl CollectionStore {
         // that transaction later still sees the version and is skipped.
         let mut touched: Vec<PointId> = Vec::new();
         let mut applied_slots: Vec<u32> = Vec::new();
-        for op in ops {
+        for (applied, op) in ops.iter().enumerate() {
+            // A large transaction applies for a long time without settling
+            // anything; report progress in chunks so the writer's stall
+            // deadline measures applier liveness, not transaction size.
+            if applied % PROGRESS_OPS == 0 {
+                if let Some(queue) = queue {
+                    queue.note_progress();
+                }
+            }
             match op {
                 WalRecord::Upsert { point } => {
                     let id = PointId::from(point.id.as_str());

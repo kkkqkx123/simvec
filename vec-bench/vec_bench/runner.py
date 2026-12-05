@@ -6,9 +6,12 @@ the comparison. COSINE datasets are searched with each engine's native cosine
 handling (simvec normalizes on the fly), so no pre-normalization is applied.
 """
 
+import datetime
 import json
 import logging
+import os
 import pathlib
+import socket
 import time
 
 import numpy as np
@@ -18,6 +21,94 @@ from .datasets import DATASETS, GT_FILE, TEST_FILE, download, dataset_files, dat
 from .metrics import recall_at_k, summarize_latencies
 
 log = logging.getLogger(__name__)
+
+# Repeatability gate (§0): back-to-back repeats of one config report the median
+# and the relative spread (max-min)/median. A spread above the threshold on any
+# tracked metric marks the conclusion unusable: check same-machine load and
+# rerun instead of merging any optimization.
+REPEAT_SPREAD_THRESHOLD = 0.15
+_HOST = socket.gethostname()
+
+
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def _dir_bytes(path) -> int | None:
+    """Recursive size of a local data dir; None when server-side or unreadable."""
+    if path is None:
+        return None
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    return None
+    except OSError:
+        return None
+    return total
+
+
+def _median(xs: list[float]) -> float:
+    if not xs:
+        return 0.0
+    ordered = sorted(xs)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return float(ordered[mid])
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def _spread(xs: list[float]) -> float | None:
+    """Relative spread (max-min)/median; None when empty or median is zero."""
+    if not xs:
+        return None
+    med = _median(xs)
+    if med == 0.0:
+        return None
+    return (max(xs) - min(xs)) / abs(med)
+
+
+def _repeat_track(r: dict) -> dict:
+    return {
+        "insert_vec_per_s": r.get("insert_vec_per_s", 0.0),
+        "insert_seconds": r.get("insert_seconds", 0.0),
+        "p50_ms": (r.get("latency") or {}).get("p50_ms") or 0.0,
+        "p95_ms": (r.get("latency") or {}).get("p95_ms") or 0.0,
+        "recall_mean": (r.get("recall") or {}).get("mean") or 0.0,
+    }
+
+
+def summarize_repeats(runs: list[dict], threshold: float = REPEAT_SPREAD_THRESHOLD) -> dict:
+    """Median + spread gate over back-to-back repeats of one config."""
+    tracked = [_repeat_track(r) for r in runs]
+    keys = list(tracked[0]) if tracked else []
+    median = {k: _median([t[k] for t in tracked]) for k in keys}
+    spread = {k: _spread([t[k] for t in tracked]) for k in keys}
+    judged = {k: v for k, v in spread.items() if v is not None}
+    worst = max(judged.values()) if judged else 0.0
+    hosts = sorted({r.get("host") for r in runs})
+    dates = sorted({r.get("date_utc") for r in runs})
+    if any(r.get("smoke") for r in runs):
+        verdict = "smoke-only"
+    elif len(hosts) > 1 or len(dates) > 1:
+        verdict = "unusable-mixed"
+    elif worst > threshold:
+        verdict = "unusable-spread"
+    else:
+        verdict = "usable"
+    return {
+        "repeats": len(runs),
+        "threshold": threshold,
+        "median": median,
+        "spread": spread,
+        "worst_spread": worst,
+        "verdict": verdict,
+        "hosts": hosts,
+        "dates": dates,
+    }
 
 
 def ensure_downloaded(name: str, data_root: pathlib.Path) -> pathlib.Path:
@@ -105,6 +196,8 @@ def run(
     bulk_load: bool = False,
 ) -> dict:
     """Run the full insert -> optimize -> search benchmark for one backend."""
+    started = _utc_now()
+    smoke = max_train is not None or max_queries is not None
     ds_dir = ensure_downloaded(name, data_root)
     meta = DATASETS[name]
     dim, metric = meta["dim"], meta["metric"]
@@ -129,6 +222,7 @@ def run(
     t0 = time.perf_counter()
     backend.optimize()
     optimize_s = time.perf_counter() - t0
+    dir_bytes = _dir_bytes(backend.data_dir())
 
     # ---- search phase ----
     queries = read_queries(ds_dir)
@@ -158,6 +252,10 @@ def run(
         "backend": backend.name,
         "dataset": name,
         "metric": metric,
+        "host": _HOST,
+        "started_at_utc": started,
+        "date_utc": started[:10],
+        "smoke": smoke,
         "k": eff_k,
         "max_train": max_train,
         "bulk_load": bool(bulk_load or params.get("bulk_load", False)),
@@ -165,6 +263,7 @@ def run(
         "index_params": params.get("index", {}),
         "search_params": params.get("search", {}),
         **({"mode": params["mode"]} if "mode" in params else {}),
+        "dir_bytes": dir_bytes,
         "num_queries": len(queries),
         "inserted": inserted,
         "insert_seconds": insert_s,
@@ -195,6 +294,8 @@ def run_sweep(
     bulk_load: bool = False,
 ) -> list[dict]:
     """Insert once, then time each query config in `search_configs`."""
+    started = _utc_now()
+    smoke = max_train is not None or max_queries is not None
     ds_dir = ensure_downloaded(name, data_root)
     meta = DATASETS[name]
     dim, metric = meta["dim"], meta["metric"]
@@ -218,6 +319,7 @@ def run_sweep(
     t0 = time.perf_counter()
     backend.optimize()
     optimize_s = time.perf_counter() - t0
+    dir_bytes = _dir_bytes(backend.data_dir())
 
     queries = read_queries(ds_dir)
     if max_queries is not None:
@@ -246,6 +348,10 @@ def run_sweep(
             "backend": backend.name,
             "dataset": name,
             "metric": metric,
+            "host": _HOST,
+            "started_at_utc": started,
+            "date_utc": started[:10],
+            "smoke": smoke,
             "k": eff_k,
             "max_train": max_train,
             "bulk_load": bool(bulk_load or params.get("bulk_load", False)),
@@ -253,6 +359,7 @@ def run_sweep(
             "index_params": params.get("index", {}),
             "search_params": params.get("search", {}),
             **({"mode": params["mode"]} if "mode" in params else {}),
+            "dir_bytes": dir_bytes,
             "sweep_index": sweep_index,
             "sweep_total": len(search_configs),
             "num_queries": len(queries),

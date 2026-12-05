@@ -8,7 +8,13 @@ import sys
 
 from .backends import BACKEND_NAMES, make_backend
 from .datasets import DATASETS, dataset_dir_name, download
-from .runner import run, run_sweep, save_result
+from .runner import (
+    REPEAT_SPREAD_THRESHOLD,
+    run,
+    run_sweep,
+    save_result,
+    summarize_repeats,
+)
 
 log = logging.getLogger("vec_bench")
 
@@ -50,61 +56,163 @@ def _parse_json_search_list(raw: str | None, flag: str) -> list[dict] | None:
     return parsed
 
 
+def _backend_kwargs(args: argparse.Namespace) -> dict:
+    return {
+        "dsn": args.dsn,
+        "url": args.qdrant_url,
+        "index_params": _parse_json_params(args.index_params, "--index-params"),
+        "search_params": _parse_json_params(args.search_params, "--search-params"),
+    }
+
+
+def _save_summary(doc: dict, out_dir: pathlib.Path) -> pathlib.Path:
+    import time as _time
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = _time.strftime("%Y%m%d-%H%M%S")
+    path = out_dir / f"{doc['backend']}-{doc['dataset']}-{stamp}-repeat{doc['repeats']}.json"
+    path.write_text(json.dumps(doc, indent=2, ensure_ascii=False))
+    return path
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     from .runner import ensure_downloaded
 
-    backend = make_backend(
-        args.backend,
-        args.work_root,
-        {
-            "dsn": args.dsn,
-            "url": args.qdrant_url,
-            "index_params": _parse_json_params(args.index_params, "--index-params"),
-            "search_params": _parse_json_params(args.search_params, "--search-params"),
-        },
-    )
+    if args.repeat < 1:
+        raise SystemExit("--repeat must be >= 1")
     sweep = _parse_json_search_list(args.sweep_search_params, "--sweep-search-params")
-    try:
-        ensure_downloaded(args.dataset, args.data_root)
-        if sweep is not None:
-            results = run_sweep(
+    ensure_downloaded(args.dataset, args.data_root)
+    # Repeats are independent back-to-back runs: always start from a fresh
+    # dir, even when --keep is given (keep only applies to a single run).
+    drop_old = True if args.repeat > 1 else not args.keep
+    if sweep is not None:
+        sweeps: list[list[dict]] = []
+        for rep in range(args.repeat):
+            backend = make_backend(args.backend, args.work_root, _backend_kwargs(args))
+            try:
+                results = run_sweep(
+                    backend,
+                    args.dataset,
+                    args.data_root,
+                    sweep,
+                    k=args.k,
+                    max_queries=args.max_queries,
+                    max_train=args.max_train,
+                    insert_batch=args.insert_batch,
+                    warmup=args.warmup,
+                    drop_old=drop_old,
+                    bulk_load=args.bulk_load,
+                )
+            finally:
+                close = getattr(backend, "close", None)
+                if close:
+                    close()
+            if args.repeat > 1:
+                for result in results:
+                    result["repeat_index"] = rep
+                    result["repeat_total"] = args.repeat
+                    path = save_result(result, args.out)
+                    log.info("repeat %d result written to %s", rep, path)
+            sweeps.append(results)
+        if args.repeat == 1:
+            for result in sweeps[0]:
+                path = save_result(result, args.out)
+                log.info("result written to %s", path)
+                print(result)
+            return 0
+        gears = []
+        for gear_index in range(len(sweeps[0])):
+            gear_runs = [sweeps[rep][gear_index] for rep in range(args.repeat)]
+            summary = summarize_repeats(gear_runs, args.spread_threshold)
+            first = gear_runs[0]
+            gears.append({
+                "sweep_index": gear_index,
+                "k": first.get("k"),
+                "index_params": first.get("index_params", {}),
+                "search_params": first.get("search_params", {}),
+                **summary,
+            })
+            log.info("gear %d verdict=%s worst_spread=%.3f",
+                     gear_index, summary["verdict"], summary["worst_spread"])
+        doc = {
+            "summary": "repeat-median-sweep",
+            "backend": sweeps[0][0]["backend"],
+            "dataset": args.dataset,
+            "repeats": args.repeat,
+            "threshold": args.spread_threshold,
+            "smoke": any(r.get("smoke") for s in sweeps for r in s),
+            "verdict": _worst_verdict(g["verdict"] for g in gears),
+            "gears": gears,
+            "runs": sweeps,
+        }
+        path = _save_summary(doc, args.out)
+        log.info("repeat summary written to %s", path)
+        print(json.dumps({k: doc[k] for k in (
+            "summary", "backend", "dataset", "repeats", "verdict")}, indent=2))
+        for gear in gears:
+            print(f"gear {gear['sweep_index']}: verdict={gear['verdict']} "
+                  f"worst_spread={gear['worst_spread']:.3f} "
+                  f"median={gear['median']}")
+        return 0 if doc["verdict"] in ("usable", "smoke-only") else 2
+    results_single: list[dict] = []
+    for rep in range(args.repeat):
+        backend = make_backend(args.backend, args.work_root, _backend_kwargs(args))
+        try:
+            result = run(
                 backend,
                 args.dataset,
                 args.data_root,
-                sweep,
                 k=args.k,
                 max_queries=args.max_queries,
                 max_train=args.max_train,
                 insert_batch=args.insert_batch,
                 warmup=args.warmup,
-                drop_old=not args.keep,
+                drop_old=drop_old,
                 bulk_load=args.bulk_load,
             )
-            for result in results:
-                path = save_result(result, args.out)
-                log.info("result written to %s", path)
-                print(result)
-            return 0
-        result = run(
-            backend,
-            args.dataset,
-            args.data_root,
-            k=args.k,
-            max_queries=args.max_queries,
-            max_train=args.max_train,
-            insert_batch=args.insert_batch,
-            warmup=args.warmup,
-            drop_old=not args.keep,
-            bulk_load=args.bulk_load,
-        )
-    finally:
-        close = getattr(backend, "close", None)
-        if close:
-            close()
-    path = save_result(result, args.out)
-    log.info("result written to %s", path)
-    print(result)
-    return 0
+        finally:
+            close = getattr(backend, "close", None)
+            if close:
+                close()
+        if args.repeat > 1:
+            result["repeat_index"] = rep
+            result["repeat_total"] = args.repeat
+            path = save_result(result, args.out)
+            log.info("repeat %d result written to %s", rep, path)
+        results_single.append(result)
+    if args.repeat == 1:
+        path = save_result(results_single[0], args.out)
+        log.info("result written to %s", path)
+        print(results_single[0])
+        return 0
+    summary = summarize_repeats(results_single, args.spread_threshold)
+    first = results_single[0]
+    doc = {
+        "summary": "repeat-median",
+        "backend": first["backend"],
+        "dataset": args.dataset,
+        "k": first.get("k"),
+        "index_params": first.get("index_params", {}),
+        "search_params": first.get("search_params", {}),
+        "repeats": args.repeat,
+        "threshold": args.spread_threshold,
+        "smoke": any(r.get("smoke") for r in results_single),
+        **summary,
+        "verdict": summary["verdict"],
+        "runs": results_single,
+    }
+    path = _save_summary(doc, args.out)
+    log.info("repeat summary written to %s", path)
+    print(json.dumps({k: doc[k] for k in (
+        "summary", "backend", "dataset", "repeats", "verdict",
+        "median", "spread", "worst_spread")}, indent=2))
+    return 0 if doc["verdict"] in ("usable", "smoke-only") else 2
+
+
+def _worst_verdict(verdicts) -> str:
+    order = {"usable": 0, "smoke-only": 1, "unusable-mixed": 2, "unusable-spread": 3}
+    ranked = sorted(verdicts, key=lambda v: order.get(v, 9))
+    return ranked[-1] if ranked else "usable"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -152,6 +260,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--bulk-load", action="store_true",
                        help="simvec only: suppress background maintenance during inserts, "
                             "then build once (insert timing excludes the build)")
+    p_run.add_argument("--repeat", type=int, default=1,
+                       help="back-to-back repeats of the same config (default 1). "
+                            "With N>1 the median is reported and a relative spread "
+                            "above --spread-threshold marks the conclusion unusable; "
+                            "repeats always start from a fresh dir")
+    p_run.add_argument("--spread-threshold", type=float,
+                       default=REPEAT_SPREAD_THRESHOLD,
+                       help="relative spread (max-min)/median above which a repeated "
+                            "conclusion is unusable (default %(default)s)")
     p_run.set_defaults(func=cmd_run)
     return parser
 

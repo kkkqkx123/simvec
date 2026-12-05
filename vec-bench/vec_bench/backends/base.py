@@ -37,6 +37,10 @@ class Backend(ABC):
         """Index/search parameters for this run; recorded into result JSON."""
         return {}
 
+    def data_dir(self):
+        """Local data directory for this backend, or None when server-side."""
+        return None
+
     def set_bulk_loading(self, enabled: bool) -> None:
         """Open or close the bulk-load window; no-op when unsupported."""
         return None

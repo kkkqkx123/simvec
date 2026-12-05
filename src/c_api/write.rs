@@ -224,27 +224,17 @@ pub unsafe extern "C" fn simvec_upsert_batch_raw(
             std::slice::from_raw_parts(vectors, vectors_len)
         };
         let mut points = Vec::with_capacity(count);
-        for (row, id) in ids.into_iter().enumerate() {
-            let start = match row.checked_mul(dim) {
-                Some(start) => start,
-                None => {
-                    return handle.fail_code(
-                        simvec_error_code_t::SIMVEC_MISUSE,
-                        "row offset overflows".to_string(),
-                    );
-                }
+        // `vectors_len == count * dim` was validated above, so the row
+        // iterator yields exactly one `dim` chunk per id in order.
+        let mut chunks = flat.chunks_exact(dim);
+        for id in ids {
+            let Some(row) = chunks.next() else {
+                return handle.fail_code(
+                    simvec_error_code_t::SIMVEC_MISUSE,
+                    "row slice out of bounds".to_string(),
+                );
             };
-            let end = match start.checked_add(dim) {
-                Some(end) if end <= flat.len() => end,
-                _ => {
-                    return handle.fail_code(
-                        simvec_error_code_t::SIMVEC_MISUSE,
-                        "row slice out of bounds".to_string(),
-                    );
-                }
-            };
-            let row_vec = flat[start..end].to_vec();
-            points.push(VectorPoint::new(id, row_vec));
+            points.push(VectorPoint::new(id, row.to_vec()));
         }
         match handle.engine.upsert_batch(collection, &points) {
             Ok(()) => handle.ok(),

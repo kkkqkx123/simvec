@@ -395,7 +395,10 @@ class Engine:
         pass it explicitly. The hot path is ``with_payload=False`` plus
         ``with_vector=False`` (ids and scores only, minimal result JSON).
         When vectors are needed, prefer fetching ids first and reading back
-        only the hits actually consumed instead of echoing every candidate.
+        only the hits actually consumed instead of echoing every candidate;
+        when vectors for many hits are needed at once, prefer
+        `search_vector_packed` (one binary buffer) over `with_vector=True`
+        JSON echo.
         """
         data, size = _vector_array(vector)
         out = ctypes.c_void_p()

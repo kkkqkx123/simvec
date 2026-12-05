@@ -47,6 +47,37 @@ fn waiter_times_out_instead_of_hanging() {
 }
 
 #[test]
+fn worker_progress_extends_the_stall_deadline() {
+    let queue = Arc::new(CommitQueue::new());
+    let completion = Arc::new(Completion::with_progress(Arc::clone(&queue.progress)));
+    // Report liveness past the fixed budget: the waiter must still be
+    // blocked afterwards, proving the deadline follows progress instead
+    // of the wait start. Once bumping stops, a full budget with zero
+    // progress must still time out.
+    let bumper = {
+        let queue = Arc::clone(&queue);
+        std::thread::spawn(move || {
+            for _ in 0..6 {
+                std::thread::sleep(Duration::from_millis(50));
+                queue.note_progress();
+            }
+        })
+    };
+    let start = Instant::now();
+    let waiter = std::thread::spawn(move || completion.wait(Duration::from_millis(200)));
+    bumper.join().unwrap();
+    let outcome = waiter.join().unwrap();
+    assert!(
+        outcome.is_err(),
+        "zero progress for a full budget must time out"
+    );
+    assert!(
+        start.elapsed() >= Duration::from_millis(500),
+        "the waiter must survive past the fixed 200ms budget while progress is reported"
+    );
+}
+
+#[test]
 fn wait_returns_the_settled_outcome_immediately() {
     let completion = Arc::new(Completion::new());
     completion.settle(Err(VectorSearchError::Internal("boom".to_string())));

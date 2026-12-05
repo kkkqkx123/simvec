@@ -42,6 +42,10 @@ class QdrantBackend(Backend):
             "search": {"hnsw_ef": 256, **self._search_params},
         }
 
+    def data_dir(self):
+        # Server mode stores data remotely; the local scratch dir says nothing.
+        return None if self._url else self._workdir
+
     def setup(self, dim: int, metric: str, drop_old: bool) -> None:
         from qdrant_client import QdrantClient, models
 

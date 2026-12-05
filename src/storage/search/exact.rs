@@ -39,26 +39,11 @@ impl CollectionStore {
             .fold(
                 || BinaryHeap::with_capacity(k),
                 |mut acc, s| {
-                    self.exact_scan_step(
-                        &mut acc,
-                        s,
-                        k,
-                        metric,
-                        query,
-                        query_norm,
-                        &SearchSnapshot {
-                            dim: snap.dim,
-                            segment_slots: snap.segment_slots,
-                            dtype_meta: snap.dtype_meta,
-                            tombstones: snap.tombstones,
-                            vsnap: snap.vsnap,
-                            keysnap: snap.keysnap,
-                            filter_mask: snap.filter_mask,
-                            payload_view: snap.payload_view,
-                            hnsw_segments: &[],
-                            ivf_segments: &[],
-                        },
-                    );
+                    // The exact path only reads keys, vectors, tombstones,
+                    // the filter mask and the payload view; the ANN segment
+                    // slices are never touched, so the shared snapshot is
+                    // passed through instead of being rebuilt per slot.
+                    self.exact_scan_step(&mut acc, s, k, metric, query, query_norm, snap);
                     acc
                 },
             )
@@ -87,22 +72,9 @@ impl CollectionStore {
 
         self.metrics
             .record_search(SearchPath::Exact, filtered, started.elapsed());
-        self.finish_scored(
-            candidates,
-            query,
-            &SearchSnapshot {
-                dim: snap.dim,
-                segment_slots: snap.segment_slots,
-                dtype_meta: snap.dtype_meta,
-                tombstones: snap.tombstones,
-                vsnap: snap.vsnap,
-                keysnap: snap.keysnap,
-                filter_mask: None,
-                payload_view: snap.payload_view,
-                hnsw_segments: &[],
-                ivf_segments: &[],
-            },
-        )
+        // `finish_scored` ignores the filter mask and the ANN segment
+        // slices, so the shared snapshot is reused as is.
+        self.finish_scored(candidates, query, snap)
     }
 
     /// Single live-slot evaluation for the streaming exact scan.

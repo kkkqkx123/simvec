@@ -473,7 +473,7 @@ impl CollectionStore {
         let mut inner = self.inner.write();
         inner.replaying = true;
         for txn in &txns {
-            if let Err(err) = self.apply_records_locked(&mut inner, txn.txn_id, &txn.ops) {
+            if let Err(err) = self.apply_records_locked(&mut inner, txn.txn_id, &txn.ops, None) {
                 inner.replaying = false;
                 return Err(err);
             }

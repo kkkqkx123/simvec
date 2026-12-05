@@ -74,7 +74,7 @@ python -m vec_bench run --backend qdrant --dataset cohere_small_100k \
 
 | 后端 | `--index-params` 键 | `--search-params` 键 |
 |---|---|---|
-| simvec | `type`: `hnsw`（默认）/ `flat` / `ivf`；`hnsw` 下 `m` / `ef_construct` / `ef_search` 等（以 `src/types/config/index.rs` 的 `Default` 为底覆盖）；`ivf` 下 `lists` / `default_nprobe` 等；`quantization` 直透为 `quantization_config`，如 `{"quant_type": {"Scalar": {"quantile": 0.99}}}` | `ef_search`（走带 `search_mode.KNN` 的通用查询）、`nprobe`（ivf） |
+| simvec | `type`: `hnsw`（默认）/ `flat` / `ivf`；`hnsw` 下 `m` / `ef_construct` / `ef_search` 等（以 `src/types/config/index.rs` 的 `Default` 为底覆盖）；`ivf` 下 `lists` / `default_nprobe` 等；`quantization` 直透为 `quantization_config`，如 `{"quant_type": {"Scalar": {"quantile": 0.99}}}` | `k` / `with_payload` / `with_vector`（回包开关）；`channel`: `packed`（默认，二进制通道）/ `json`（一组 JSON 对照档）；`ef_search`（走带 `search_mode.KNN` 的通用查询）、`nprobe`（ivf；两者固定走通用查询通道） |
 | qdrant | `m` / `ef_construct` / `on_disk` | `hnsw_ef`（默认 256；本地嵌入模式为精确搜索，查询参数仅服务端生效） |
 | pgvector | `type`: `hnsw`（默认）/ `ivfflat`；`hnsw` 下 `m` / `ef_construction`；`ivfflat` 下 `lists` / `probes`（`probes` 经会话参数生效）；构建加速 `maintenance_work_mem`（如 `"1GB"`）/ `max_parallel_maintenance_workers`（建索引前会话 SET） | `ef_search`（默认 256，经 `SET hnsw.ef_search` 生效） |
 
@@ -120,3 +120,44 @@ devs 服务器上数据集同步与离线 Python 环境见
 
 同一数据集、同一 k 下，对每个后端跑 2–3 档索引参数（如 ef_search 128/256/512）
 画 recall-latency 曲线；结果 JSON 中记录了全部参数，可直接并排比较。
+HNSW 曲线固定数据集与 k，建图参数取三档 × `--sweep-search-params` 扫 `ef_search`，
+并排比较要求召回对齐后再看延迟，不以单点 p50 排名为结论。
+
+## 重复性门、通道与曲线口径（12-05 后续计划）
+
+结论先过标尺，再谈优化（`docs/plan/retest-verdict-followup-plan.md` §0）：
+
+- 同一配置背靠背连跑三次取中位数：`--repeat 3`（默认 1，不改变单次行为）。
+  汇总文件 `*-repeat3.json` 内含跟踪项中位数、相对极差 `(max-min)/median`、
+  `worst_spread` 与 `verdict`；`insert_vec_per_s` / `p50_ms` / `p95_ms` /
+  `recall_mean` 任一项极差超过 `--spread-threshold`（默认 0.15）即判
+  `unusable-spread`，命令以 exit 2 退出，先查同机负载再重跑，不合入任何优化。
+- 同一结论必须同机同日背靠背 A/B：对照与候选交替执行，不跨日期、不跨机器比较；
+  结果固定记录 `host` / `started_at_utc` / `date_utc`，混机或混日的汇总直接判
+  `unusable-mixed`。
+- 冒烟只看完成性：`--max-train` / `--max-queries` 截断的运行记 `smoke: true`，
+  汇总判 `smoke-only`，不进结论；全量结论只用无截断的档。
+- 目录体积固定记录：`dir_bytes`（服务端后端记 `null`，比较时单独注明）；
+  构建耗时（`optimize_seconds`）、召回均值（`recall.mean`）、目录体积三列
+  缺一视为口径不全。
+
+回包默认走打包通道（后续计划 §3）：simvec 评测后端无回包与回向量档默认走
+`search_vector_packed` 二进制通道（结果记 `"channel": "packed"`）；载荷回显档
+走 JSON（`"channel": "json-vector"`），`ef_search` / `nprobe` 调参档走通用查询
+（`"channel": "json-generic"`）；`{"channel": "json"}` 只保留一组 JSON 对照档。
+调用方默认只取标识与分数，向量另行批量取或走打包通道；绑定默认行为不变，
+只改文档推荐顺序（见 `Engine.search_vector` 文档）。
+
+写入分解探针（后续计划 §1）：`insert_profile.py` 在公开绑定层面分段计时
+（Python 标识编码 / JSON 编码 / 向量编码 / FFI 整块，另单计时 `drain_pending`
+与 `optimize`），引擎内提交队列等待、WAL 落盘、应用回放三分需 Rust 侧临时计时
+（不动存储语义，本轮不做）。批量形态走连续缓冲（`upsert_batch_raw`，评测后端
+默认），逐行字典形态只作兼容保留：
+
+```bash
+cd vec-bench
+python insert_profile.py --dataset openai_small_50k \
+  --data-root /tmp/vec-bench/dataset --insert-batches 1000,5000
+```
+
+默认值保持串行（`max_indexing_threads` 缺省），并行档只作可调档位，不承诺加速比。

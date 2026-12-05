@@ -28,12 +28,33 @@ class SimvecBackend(Backend):
         self._search_params = dict(search_params or {})
         self._engine = None
 
+    def resolve_channel(self) -> str:
+        """Effective result channel for the current search params.
+
+        `packed` (binary buffer) is the default: ids/scores and optionally
+        vectors arrive without JSON. `json-vector` is the `search_vector`
+        JSON path (kept for payload echo and as the explicit JSON control
+        gear via `{"channel": "json"}`); `json-generic` is the generic
+        `search` path, the only one expressing `ef_search`/`nprobe`.
+        Recorded into result JSON so the channel morphology stays comparable.
+        """
+        params = self._search_params or {}
+        if params.get("ef_search") is not None or params.get("nprobe") is not None:
+            return "json-generic"
+        if params.get("with_payload", False):
+            return "json-vector"
+        if params.get("channel", "packed") == "json":
+            return "json-vector"
+        return "packed"
+
     def params(self) -> dict:
         index = dict(self._index_params) or {"type": "hnsw"}
         index.setdefault("type", "hnsw")
+        search = dict(self._search_params)
+        search["channel"] = self.resolve_channel()
         return {
             "index": index,
-            "search": dict(self._search_params),
+            "search": search,
             "bulk_load": bool(getattr(self, "_bulk_load", False)),
         }
 
@@ -42,6 +63,9 @@ class SimvecBackend(Backend):
         setter = getattr(self._engine, "set_bulk_loading", None)
         if setter is not None and self._engine is not None:
             setter(self._collection, bool(enabled))
+
+    def data_dir(self):
+        return self._workdir
 
     def set_search_params(self, params: dict) -> None:
         self._search_params = dict(params or {})
@@ -143,16 +167,22 @@ class SimvecBackend(Backend):
 
     def search(self, query: np.ndarray, k: int) -> list[int]:
         # Orthogonal tail gears reuse the sweep caliber without new flags:
-        # a sweep entry may override `k`/`with_payload`/`with_vector` so one
-        # insert can time k=10 vs k=100 and payload/vector on/off at the same
-        # k (same dataset same k comparison). Defaults keep the historical
-        # behavior (k from the runner, no payload/vector echo).
+        # a sweep entry may override `k`/`with_payload`/`with_vector`/`channel`
+        # so one insert can time k=10 vs k=100 and payload/vector on/off at the
+        # same k (same dataset same k comparison). Defaults take k from the
+        # runner with no payload/vector echo over the packed channel;
+        # `{"channel": "json"}` keeps one JSON control gear.
         params = self._search_params or {}
         effective_k = int(params.get("k", k))
         with_payload = bool(params.get("with_payload", False))
         with_vector = bool(params.get("with_vector", False))
         ef_search = params.get("ef_search")
         nprobe = params.get("nprobe")
+        if self.resolve_channel() == "packed":
+            res = self._engine.search_vector_packed(
+                self._collection, query, effective_k, with_vector=with_vector,
+            )
+            return [int(i) for i in res["ids"]]
         if ef_search is None and nprobe is None:
             hits = self._engine.search_vector(
                 self._collection, query, effective_k,

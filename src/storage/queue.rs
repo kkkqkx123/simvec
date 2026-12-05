@@ -51,24 +51,27 @@ use parking_lot::{Condvar, Mutex};
 use super::{set_applying, set_commit_worker, CollectionStore, WalRecord};
 use crate::error::{Result, VectorSearchError};
 
-/// How long a writer waits for its own transaction before giving up.
+/// How long a writer tolerates a stalled applier before giving up.
 ///
-/// The worker settles every ticket it takes, so reaching this timeout means
-/// the applier is stuck or dead; failing the write is the only recovery that
-/// leaves the collection usable for reads.
+/// This bounds *stall*, not service: the deadline only expires while the
+/// worker makes no progress (no batch taken, no WAL flush, no ticket
+/// settled, no applied ops). A slow but alive applier — long serial graph
+/// inserts, fsync stalls, a contended machine — keeps extending it; only a
+/// stuck or dead applier trips it, and failing the write is the only
+/// recovery that leaves the collection usable for reads.
 ///
 /// This is the base budget for a small transaction. Large `insert-batch`
 /// values legitimately need more: devs measures ~5ms per point (1000-point
 /// batches average ~5s for openai_small_50k), so a 5000-point batch needs
-/// ~25s plus variance and trips the base budget. Use
-/// [`timeout_for_ops`] for the effective per-transaction wait.
+/// ~25s plus variance. Use [`timeout_for_ops`] for the effective
+/// per-transaction stall bound.
 pub(crate) const APPLY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Effective wait for a transaction of `ops_len` records.
+/// Effective stall bound for a transaction of `ops_len` records.
 ///
 /// Base budget plus 10ms per record (2x the measured ~5ms per point) so
-/// larger batches do not time out while still failing fast on a stuck
-/// worker for small writes. The worker still poisons and fails waiters
+/// larger batches tolerate proportionally longer stalls while still failing
+/// fast on a stuck worker. The worker still poisons and fails waiters
 /// immediately on panic or apply error, independent of this bound.
 #[inline]
 pub(crate) fn timeout_for_ops(ops_len: usize) -> Duration {
@@ -76,16 +79,32 @@ pub(crate) fn timeout_for_ops(ops_len: usize) -> Duration {
 }
 
 /// Completion slot shared between one writer and the queue worker.
+///
+/// `progress` is the queue's liveness water mark, shared so the waiter can
+/// tell a slow applier (deadline extends) from a stuck one (deadline
+/// expires). Standalone completions (`new`) have no queue to observe and
+/// keep the plain fixed-deadline behavior.
 pub(crate) struct Completion {
     outcome: Mutex<Option<Result<()>>>,
     settled: Condvar,
+    progress: Option<Arc<Mutex<Instant>>>,
 }
 
 impl Completion {
+    #[cfg(test)]
     fn new() -> Self {
         Self {
             outcome: Mutex::new(None),
             settled: Condvar::new(),
+            progress: None,
+        }
+    }
+
+    fn with_progress(progress: Arc<Mutex<Instant>>) -> Self {
+        Self {
+            outcome: Mutex::new(None),
+            settled: Condvar::new(),
+            progress: Some(progress),
         }
     }
 
@@ -94,26 +113,44 @@ impl Completion {
         self.settled.notify_all();
     }
 
-    /// Block until the worker settles this ticket, or until `timeout`.
+    /// Block until the worker settles this ticket, or until `timeout`
+    /// elapses with no worker progress.
     pub(crate) fn wait(&self, timeout: Duration) -> Result<()> {
         let mut outcome = self.outcome.lock();
         if outcome.is_none() {
-            let deadline = Instant::now() + timeout;
+            // Slice the wait so worker progress can extend the deadline: a
+            // stall longer than `timeout` with zero progress means the
+            // applier is stuck or dead.
+            let slice = Duration::from_secs(1).min(timeout);
+            if slice.is_zero() {
+                return Err(Self::timed_out());
+            }
+            let mut last_progress = Instant::now();
             loop {
-                if self.settled.wait_until(&mut outcome, deadline).timed_out() {
+                self.settled.wait_for(&mut outcome, slice);
+                if outcome.is_some() {
                     break;
                 }
-                if outcome.is_some() {
+                if let Some(latest) = self.latest_progress() {
+                    last_progress = last_progress.max(latest);
+                }
+                if Instant::now().duration_since(last_progress) >= timeout {
                     break;
                 }
             }
         }
         match outcome.take() {
             Some(outcome) => outcome,
-            None => Err(VectorSearchError::Internal(
-                "commit queue apply timed out".to_string(),
-            )),
+            None => Err(Self::timed_out()),
         }
+    }
+
+    fn latest_progress(&self) -> Option<Instant> {
+        self.progress.as_ref().map(|progress| *progress.lock())
+    }
+
+    fn timed_out() -> VectorSearchError {
+        VectorSearchError::Internal("commit queue apply timed out".to_string())
     }
 }
 
@@ -233,11 +270,16 @@ pub(crate) struct CommitQueue {
     work: Condvar,
     /// Signalled when the last in-flight transaction is applied.
     drained: Condvar,
+    /// Liveness water mark: the worker advances it every time it takes a
+    /// batch, finishes a WAL flush, settles a ticket or applies a chunk of
+    /// ops. Waiters extend their stall deadline while it moves.
+    progress: Arc<Mutex<Instant>>,
 }
 
 impl CommitQueue {
     pub(crate) fn new() -> Self {
         Self {
+            progress: Arc::new(Mutex::new(Instant::now())),
             state: Mutex::new(QueueState {
                 queue: VecDeque::new(),
                 waiters: Vec::new(),
@@ -271,7 +313,7 @@ impl CommitQueue {
         store: &Weak<CollectionStore>,
         ops: Vec<WalRecord>,
     ) -> Result<Arc<Completion>> {
-        let completion = Arc::new(Completion::new());
+        let completion = Arc::new(Completion::with_progress(Arc::clone(&queue.progress)));
         let mut state = queue.state.lock();
         if state.poisoned {
             return Err(VectorSearchError::Internal(
@@ -318,7 +360,11 @@ impl CommitQueue {
                 return None;
             }
             if !state.queue.is_empty() {
-                return Some(std::mem::take(&mut state.queue).into_iter().collect());
+                let batch: Vec<Ticket> = std::mem::take(&mut state.queue).into_iter().collect();
+                drop(state);
+                // The worker is alive and took work: stall deadlines extend.
+                self.note_progress();
+                return Some(batch);
             }
             self.work.wait(&mut state);
         }
@@ -363,10 +409,13 @@ impl CommitQueue {
             return;
         }
         store.metrics().record_wal_flush(batch.len());
+        // The batch is durable: a finished flush is genuine worker progress.
+        self.note_progress();
         // The record is durable but not applied: replay must reconstruct it.
         super::fault::fault_point("wal_after_append");
         for (index, ticket) in batch.iter().enumerate() {
-            let outcome = store.apply_queued_txn(base + index as u64, &ticket.ops);
+            let outcome =
+                store.apply_queued_txn(base + index as u64, &ticket.ops, Some(self));
             // Applied but not acknowledged: the caller must still see the
             // transaction after a crash, and replay must not double-count it.
             super::fault::fault_point("apply_before_ack");
@@ -387,6 +436,9 @@ impl CommitQueue {
     /// Settle one ticket: drop its waiter registration, drop the in-flight
     /// count and wake a quiescing maintenance pass once the queue is empty.
     fn settle(&self, completion: &Arc<Completion>, outcome: Result<()>) {
+        // Every settled ticket is worker advancement, including failures:
+        // a failing worker still proves it is alive.
+        self.note_progress();
         let drained = {
             let mut state = self.state.lock();
             state.waiters.retain(|w| !Arc::ptr_eq(w, completion));
@@ -420,6 +472,11 @@ impl CommitQueue {
             waiter.settle(Err(internal(&message)));
         }
         self.work.notify_all();
+    }
+
+    /// Record one unit of worker advancement for waiting writers.
+    pub(crate) fn note_progress(&self) {
+        *self.progress.lock() = Instant::now();
     }
 
     /// Pass the queue gate: wait while a maintenance critical section holds
