@@ -159,6 +159,10 @@ impl Completion {
 pub(super) struct Ticket {
     pub(super) ops: Vec<WalRecord>,
     completion: Arc<Completion>,
+    /// When the writer enqueued this transaction: the worker bills the
+    /// enqueue-to-take delay here so writers can split queueing from
+    /// flush and apply in their wait.
+    enqueued_at: Instant,
 }
 
 struct QueueState {
@@ -323,6 +327,7 @@ impl CommitQueue {
         state.queue.push_back(Ticket {
             ops,
             completion: Arc::clone(&completion),
+            enqueued_at: Instant::now(),
         });
         state.waiters.push(Arc::clone(&completion));
         state.in_flight += 1;
@@ -375,7 +380,17 @@ impl CommitQueue {
     /// LSNs are assigned here — in queue order, under one short write lock —
     /// so reserve order and log order always agree. A failed batch rolls the
     /// assignment back and clears its reservations: no holes, no residue.
+    ///
+    /// Timing is billed to the phase that spent it (queueing per ticket,
+    /// one flush per batch, apply per ticket) so writers can split their
+    /// wait without touching the log or apply order.
     fn run_batch(&self, store: &CollectionStore, batch: Vec<Ticket>) {
+        let taken_at = Instant::now();
+        for ticket in &batch {
+            store
+                .metrics()
+                .record_apply_queueing(taken_at.duration_since(ticket.enqueued_at));
+        }
         store.metrics().record_apply_queue_depth(batch.len() as u64);
         let base = store.assign_batch_lsns(batch.len() as u64);
         // Admission validation saw each op in isolation. Re-check the whole
@@ -396,7 +411,12 @@ impl CommitQueue {
             .enumerate()
             .map(|(index, ticket)| (base + index as u64, ticket.ops.as_slice()))
             .collect();
-        if let Err(e) = store.wal().append_batch(&logged) {
+        let flush_started = Instant::now();
+        let flush_outcome = store.wal().append_batch(&logged);
+        store
+            .metrics()
+            .record_wal_flush_latency(flush_started.elapsed());
+        if let Err(e) = flush_outcome {
             // Nothing in a batch that is not durable may be applied: it would
             // exist in memory while the log could not restore it. Roll back
             // the LSN assignment and drop the batch's reservations so live

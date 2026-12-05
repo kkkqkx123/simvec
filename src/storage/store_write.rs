@@ -143,7 +143,9 @@ impl CollectionStore {
         let prev_capacity = self.inner.read().meta.slot_capacity;
         {
             let mut inner = self.inner.write();
+            let records_started = std::time::Instant::now();
             self.apply_records_locked(&mut inner, lsn, ops, queue)?;
+            self.metrics.record_apply_records(records_started.elapsed());
             // The lsn comes from the queue's monotonic counter, so this only
             // ever advances; replay applies the same records in the same order
             // and converges on the same water mark.

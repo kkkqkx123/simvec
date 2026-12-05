@@ -43,6 +43,7 @@ impl CollectionStore {
             .unwrap_or(0)
             .saturating_add(query.effective_limit());
         let query_norm = crate::distance::query_norm_for_search(metric, query.primary_vector());
+        let scan_started = Instant::now();
         let heap: BinaryHeap<std::cmp::Reverse<ScoredSlot>> = (0..next_slot as u32)
             .into_par_iter()
             .filter(|s| !snap.tombstones.bit(*s as usize))
@@ -84,17 +85,26 @@ impl CollectionStore {
                 },
             );
 
+        self.metrics
+            .record_search_exact_scan(scan_started.elapsed());
+        let merge_started = Instant::now();
         let mut candidates: Vec<(f32, u32)> = heap
             .into_iter()
             .map(|std::cmp::Reverse(s)| (s.score, s.slot))
             .collect();
         candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        self.metrics
+            .record_search_exact_merge(merge_started.elapsed());
 
         self.metrics
             .record_search(SearchPath::Exact, filtered, started.elapsed());
         // `finish_scored` ignores the filter mask and the ANN segment
         // slices, so the shared snapshot is reused as is.
-        self.finish_scored(candidates, query, snap)
+        let finish_started = Instant::now();
+        let scored = self.finish_scored(candidates, query, snap);
+        self.metrics
+            .record_search_exact_finish(finish_started.elapsed());
+        scored
     }
 
     /// Single live-slot evaluation for the streaming exact scan.

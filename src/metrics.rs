@@ -187,6 +187,13 @@ pub struct Metrics {
     points_upserted: AtomicU64,
     points_deleted: AtomicU64,
     apply_txn_latency: PowerLatencyHistogram,
+    /// Enqueue-to-worker-take delay per transaction: the queueing share of
+    /// a writer's wait, excluding the WAL flush and the record apply.
+    apply_queueing_latency: PowerLatencyHistogram,
+    /// One WAL group-commit flush (fsync) on the commit-queue worker.
+    wal_flush_latency: PowerLatencyHistogram,
+    /// Record-apply phase of one transaction (inside `apply_queued_txn`).
+    apply_records_latency: PowerLatencyHistogram,
 
     search_total: AtomicU64,
     search_exact: AtomicU64,
@@ -206,6 +213,12 @@ pub struct Metrics {
     /// concurrent mutation and reloaded the neighborhood (HNSW only).
     search_version_reloads: AtomicU64,
     search_latency: PowerLatencyHistogram,
+    /// Exact-search parallel scan (distance over live slots).
+    search_exact_scan_latency: PowerLatencyHistogram,
+    /// Exact-search heap merge plus top-K sort.
+    search_exact_merge_latency: PowerLatencyHistogram,
+    /// Exact-search result materialization (`finish_scored`).
+    search_exact_finish_latency: PowerLatencyHistogram,
 
     /// Adjacency/list write-lock acquisitions. Only incremented with the
     /// `lock-metrics` feature enabled.
@@ -253,6 +266,40 @@ impl Metrics {
         self.points_deleted
             .fetch_add(points_deleted, Ordering::Relaxed);
         self.apply_txn_latency.record(elapsed.as_nanos() as u64);
+    }
+
+    /// Record one transaction's queueing delay (enqueue to worker-take).
+    pub fn record_apply_queueing(&self, elapsed: Duration) {
+        self.apply_queueing_latency
+            .record(elapsed.as_nanos() as u64);
+    }
+
+    /// Record one WAL group-commit flush on the commit-queue worker.
+    pub fn record_wal_flush_latency(&self, elapsed: Duration) {
+        self.wal_flush_latency.record(elapsed.as_nanos() as u64);
+    }
+
+    /// Record one transaction's record-apply phase.
+    pub fn record_apply_records(&self, elapsed: Duration) {
+        self.apply_records_latency.record(elapsed.as_nanos() as u64);
+    }
+
+    /// Record one exact-search parallel scan stage.
+    pub fn record_search_exact_scan(&self, elapsed: Duration) {
+        self.search_exact_scan_latency
+            .record(elapsed.as_nanos() as u64);
+    }
+
+    /// Record one exact-search heap-merge plus sort stage.
+    pub fn record_search_exact_merge(&self, elapsed: Duration) {
+        self.search_exact_merge_latency
+            .record(elapsed.as_nanos() as u64);
+    }
+
+    /// Record one exact-search result-materialization stage.
+    pub fn record_search_exact_finish(&self, elapsed: Duration) {
+        self.search_exact_finish_latency
+            .record(elapsed.as_nanos() as u64);
     }
 
     /// Record one completed search with the path it took.
@@ -410,6 +457,9 @@ impl Metrics {
             points_upserted: self.points_upserted.load(Ordering::Relaxed),
             points_deleted: self.points_deleted.load(Ordering::Relaxed),
             apply_txn: self.apply_txn_latency.summary(),
+            apply_queueing: self.apply_queueing_latency.summary(),
+            wal_flush: self.wal_flush_latency.summary(),
+            apply_records: self.apply_records_latency.summary(),
 
             search_total: self.search_total.load(Ordering::Relaxed),
             search_exact: self.search_exact.load(Ordering::Relaxed),
@@ -423,6 +473,9 @@ impl Metrics {
             search_ef_retries: self.search_ef_retries.load(Ordering::Relaxed),
             search_version_reloads: self.search_version_reloads.load(Ordering::Relaxed),
             search: self.search_latency.summary(),
+            search_exact_scan: self.search_exact_scan_latency.summary(),
+            search_exact_merge: self.search_exact_merge_latency.summary(),
+            search_exact_finish: self.search_exact_finish_latency.summary(),
 
             adjacency_write_locks: self.adjacency_write_locks.load(Ordering::Relaxed),
             adjacency_lock_wait_nanos: self.adjacency_lock_wait_nanos.load(Ordering::Relaxed),
@@ -466,6 +519,12 @@ pub struct MetricsSnapshot {
     /// fsync that precedes it is shared by the whole batch and is billed to
     /// the writers through `apply_wait_nanos`.
     pub apply_txn: LatencySummary,
+    /// Enqueue-to-worker-take delay per transaction.
+    pub apply_queueing: LatencySummary,
+    /// One WAL group-commit flush on the commit-queue worker.
+    pub wal_flush: LatencySummary,
+    /// Record-apply phase of one transaction.
+    pub apply_records: LatencySummary,
 
     // Searches.
     pub search_total: u64,
@@ -486,6 +545,12 @@ pub struct MetricsSnapshot {
     /// concurrent mutation and reloaded the neighborhood.
     pub search_version_reloads: u64,
     pub search: LatencySummary,
+    /// Exact-search parallel scan (distance over live slots).
+    pub search_exact_scan: LatencySummary,
+    /// Exact-search heap merge plus top-K sort.
+    pub search_exact_merge: LatencySummary,
+    /// Exact-search result materialization.
+    pub search_exact_finish: LatencySummary,
 
     /// Adjacency/list write-lock acquisitions; only grows with the
     /// `lock-metrics` feature enabled (stays 0 otherwise).
@@ -581,6 +646,12 @@ mod tests {
         m.record_version_reload();
         m.record_index_build(IndexTier::Ivf, Duration::from_millis(4));
         m.record_index_load_fallback();
+        m.record_apply_queueing(Duration::from_micros(3));
+        m.record_wal_flush_latency(Duration::from_micros(4));
+        m.record_apply_records(Duration::from_micros(6));
+        m.record_search_exact_scan(Duration::from_micros(7));
+        m.record_search_exact_merge(Duration::from_micros(8));
+        m.record_search_exact_finish(Duration::from_micros(9));
         m.record_compaction(Duration::from_millis(8));
         m.record_compaction_race_retry();
         m.record_search_error();
