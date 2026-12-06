@@ -81,8 +81,7 @@ impl CollectionStore {
             .unwrap_or(0)
             .saturating_add(query.effective_limit());
         let quant_k = (k * oversample).min(next_slot as usize).max(k);
-        let query_norm =
-            crate::distance::query_norm_for_search(metric, query.primary_vector());
+        let query_norm = crate::distance::query_norm_for_search(metric, query.primary_vector());
         let scoring = QuantScoring {
             query,
             q_snap: &q_snap_arc,
@@ -91,10 +90,8 @@ impl CollectionStore {
             metric,
             query_norm,
         };
-        let (heap, fallback): (
-            BinaryHeap<std::cmp::Reverse<ScoredSlot>>,
-            Vec<(f32, u32)>,
-        ) = (0..next_slot as u32)
+        let (heap, fallback): (BinaryHeap<std::cmp::Reverse<ScoredSlot>>, Vec<(f32, u32)>) = (0
+            ..next_slot as u32)
             .into_par_iter()
             .filter(|s| !snap.tombstones.bit(*s as usize))
             .fold(

@@ -293,8 +293,7 @@ impl CollectionStore {
                     // An overwrite moves the id to a new slot and tombstones
                     // the old one, so both segments have dirty bytes to flush.
                     let previous = inner.lookup_slot(&id);
-                    let slot =
-                        self.apply_upsert_locked(inner, &point, lsn, previous)?;
+                    let slot = self.apply_upsert_locked(inner, &point, lsn, previous)?;
                     if let Some(old) = previous {
                         applied_slots.push(old);
                     }
