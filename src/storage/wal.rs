@@ -46,8 +46,7 @@
 //! Segments exist so that discarding logged history is `unlink`, not
 //! `set_len(0)` on a file that then keeps growing: [`Wal::truncate_through`]
 //! removes every segment whose whole lsn range is at or below a durable water
-//! mark (the checkpoint's `last_applied_txn`), together with the blob shard
-//! named after that segment, and [`Wal::truncate`] wipes the
+//! mark (the checkpoint's `last_applied_txn`), and [`Wal::truncate`] wipes the
 //! directory for the paths that rewrite every derived file anyway. Both paths
 //! publish the water mark in `wal/acked-lsn` *before* unlinking, bound to the
 //! generation whose files it describes. A store binds its generation at open
@@ -62,8 +61,6 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use memmap2::MmapMut;
 
 use crate::error::Result;
-
-use super::wal_blobs::WalBlobs;
 
 mod ack;
 mod append;
@@ -105,10 +102,6 @@ const RECORD_ALIGN: u64 = 8;
 /// Record framing: `[u32 len][u32 crc]` before the payload.
 const RECORD_HEADER_LEN: u64 = 8;
 
-/// Data payloads at or below this size travel inside the WAL record itself
-/// instead of the blob file, so small mutations pay a single fsync.
-const INLINE_LIMIT: usize = 1024;
-
 /// Mutable WAL state: the segment directory listing plus the append handle.
 #[derive(Default)]
 struct WalState {
@@ -143,9 +136,6 @@ struct WalState {
 pub struct Wal {
     dir: PathBuf,
     segment_bytes: u64,
-    /// Append-only blob file holding the vector/payload bytes referenced by
-    /// the reference-form records in the log.
-    blobs: WalBlobs,
     state: parking_lot::Mutex<WalState>,
     /// Valid data bytes held by the log. Drives the size-based checkpoint
     /// schedule: a pure-insert workload never crosses a tombstone ratio, so
@@ -225,11 +215,9 @@ impl Wal {
             None => None,
         };
         let (ack_generation, ack_lsn) = read_ack(dir);
-        let blobs = WalBlobs::open_or_create(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             segment_bytes: capacity,
-            blobs,
             ack_generation: AtomicU64::new(ack_generation),
             generation: AtomicU64::new(0),
             state: parking_lot::Mutex::new(WalState {
@@ -311,14 +299,13 @@ impl Wal {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Bytes held by live blob shards under `wal/`.
+    /// Bytes held by live WAL data under `wal/` besides the segments.
     ///
-    /// Kept separate from [`Wal::appended_bytes`] on purpose: truncating WAL
-    /// segments does not reclaim blobs, so folding this into the checkpoint
-    /// trigger would add fsyncs without freeing anything. Reported instead, so
-    /// unbounded growth is observable.
+    /// The log is single-file per segment with no separate blob shards,
+    /// so this is always zero. Kept so the observability surface stays
+    /// stable while the storage layout stays single-file.
     pub fn blob_bytes(&self) -> u64 {
-        self.blobs.len()
+        0
     }
 
     /// Segment names currently present, ascending. Observability only.

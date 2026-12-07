@@ -1,4 +1,4 @@
-//! WAL record model and reference-form codec.
+//! WAL record model with inline data.
 
 use std::collections::BTreeMap;
 
@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 
 use super::{RECORD_ALIGN, RECORD_HEADER_LEN};
 use crate::error::{Result, VectorSearchError};
-use crate::storage::wal_blobs::{BlobRefSpec, WalBlobs};
 use crate::types::VectorPoint;
 
 /// One transaction: a batch of operations applied atomically to a collection.
@@ -127,21 +126,14 @@ pub enum WalRecord {
     },
 }
 
-/// Reference-form of a WAL record: data-bearing variants store a blob
-/// reference instead of inline vectors/JSON, so the log carries only the
-/// identity, the version and a pointer to an already-fsynced blob.
-///
-/// The `Inline` variants carry small payloads directly and skip the blob
-/// file entirely. Variants are only ever appended here, never reordered:
-/// postcard numbers them by position, so existing segments keep decoding
-/// under newer binaries.
+/// On-disk form of a single mutation. Data travels inside the record
+/// itself, so one group-commit batch pays one visibility publish plus one
+/// flush. Variants are only ever appended here, never reordered or removed
+/// without a checkpoint-drained upgrade: postcard numbers them by position.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) enum WalRecordOnDisk {
-    /// Dense upsert. The blob is a postcard-encoded `WalPoint`.
-    UpsertRef {
-        id: String,
-        blob: crate::storage::wal_blobs::BlobRefSpec,
-    },
+    /// Dense upsert carrying the full point.
+    Upsert { id: String, point: WalPoint },
     Delete {
         point_id: String,
     },
@@ -150,10 +142,10 @@ pub(super) enum WalRecordOnDisk {
     },
     Compact,
     Quantize,
-    /// Payload set. The blob is a postcard-encoded `Option<String>`.
-    SetPayloadRef {
+    /// Payload set carrying the full JSON payload.
+    SetPayload {
         point_id: String,
-        blob: crate::storage::wal_blobs::BlobRefSpec,
+        payload: Option<String>,
     },
     DeletePayloadKeys {
         point_id: String,
@@ -164,52 +156,26 @@ pub(super) enum WalRecordOnDisk {
         key: String,
         value: String,
     },
-    /// Named upsert. Blob is postcard `(BTreeMap<String, VectorData>, Option<String>)`.
-    UpsertVectorsRef {
+    /// Named upsert carrying the full space map and payload.
+    UpsertVectors {
         id: String,
-        blob: crate::storage::wal_blobs::BlobRefSpec,
+        vectors: BTreeMap<String, crate::types::VectorData>,
+        payload: Option<String>,
     },
-    /// Named patch. Blob is postcard `BTreeMap<String, VectorData>`.
-    PatchNamedVectorsRef {
+    /// Named patch carrying the full patched space map.
+    PatchNamedVectors {
         id: String,
-        blob: crate::storage::wal_blobs::BlobRefSpec,
+        vectors: BTreeMap<String, crate::types::VectorData>,
     },
-    /// Dense upsert with a small body. `data` is postcard-encoded `WalPoint`.
-    UpsertInline { id: String, data: Vec<u8> },
-    /// Payload set with a small body. `data` is postcard `Option<String>`.
-    SetPayloadInline {
-        point_id: String,
-        data: Vec<u8>,
-    },
-    /// Named upsert with a small body. `data` is postcard
-    /// `(BTreeMap<String, VectorData>, Option<String>)`.
-    UpsertVectorsInline { id: String, data: Vec<u8> },
-    /// Named patch with a small body. `data` is postcard
-    /// `BTreeMap<String, VectorData>`.
-    PatchNamedVectorsInline { id: String, data: Vec<u8> },
 }
 
-/// On-disk transaction: reference-form records whose data fields point at
-/// fsynced blobs rather than inlining vectors and JSON.
+/// On-disk transaction carrying inline vectors and JSON.
 #[derive(Serialize, Deserialize)]
 pub(super) struct WalTxnOnDisk {
     pub(super) txn_id: u64,
     pub(super) ops: Vec<WalRecordOnDisk>,
 }
 
-/// Placeholder reference installed while staging records, replaced by the
-/// real offset once the batch's blobs have been appended.
-/// Maximum varint width for a reference. Sizing uses this so a rollover is
-/// decided conservatively before the real offsets are known; the final
-/// encoding is measured again and is always no longer than the estimate.
-pub(super) const MAX_REF: BlobRefSpec = BlobRefSpec {
-    shard: u64::MAX,
-    offset: u64::MAX,
-    length: u32::MAX,
-    crc32c: u32::MAX,
-    version: u64::MAX,
-    kind: u8::MAX,
-};
 pub(super) fn record_total_len(data_len: usize) -> u64 {
     ((RECORD_HEADER_LEN as usize + data_len).div_ceil(RECORD_ALIGN as usize)
         * RECORD_ALIGN as usize) as u64
@@ -227,122 +193,43 @@ pub(super) fn chain_crc(prev: u32, len_le: &[u8; 4], data: &[u8], pad: usize) ->
     hasher.finalize()
 }
 
-/// Read one mapped segment, feeding transactions to `f`. Returns the highest
-/// lsn seen so far and the end of its valid prefix. Records are framed, so a
-/// sequential walk over the mapping is enough to resume at any floor without
-/// buffering decoded transactions.
-/// Restore a reference-form transaction into the inline `WalTxn` that the
-/// apply paths consume. Each reference is read from its blob, length/header/
-/// CRC verified, then decoded back into the original record. Any mismatch is
-/// `CorruptData` — replay must never substitute an old or empty value.
-pub(super) fn restore_txn(blobs: &WalBlobs, disk: &WalTxnOnDisk) -> Result<WalTxn> {
-    use crate::storage::wal_blobs::kind as blob_kind;
+/// Restore an on-disk transaction into the `WalTxn` that the apply paths
+/// consume. Any id mismatch is `CorruptData`.
+pub(super) fn restore_txn(disk: &WalTxnOnDisk) -> Result<WalTxn> {
     let mut ops = Vec::with_capacity(disk.ops.len());
     for record in &disk.ops {
         let op = match record {
-            WalRecordOnDisk::UpsertRef { id, blob } => {
-                if blob.kind != blob_kind::DENSE_UPSERT {
-                    return Err(VectorSearchError::CorruptData(format!(
-                        "blob kind {} for upsert of {id}",
-                        blob.kind
-                    )));
-                }
-                let bytes = blobs.read(blob)?;
-                let point: WalPoint = postcard::from_bytes(&bytes)?;
+            WalRecordOnDisk::Upsert { id, point } => {
                 if point.id != *id {
                     return Err(VectorSearchError::CorruptData(format!(
-                        "blob id {} does not match WAL id {id}",
+                        "wal id {} does not match record id {id}",
                         point.id
                     )));
                 }
-                WalRecord::Upsert { point }
-            }
-            WalRecordOnDisk::SetPayloadRef { point_id, blob } => {
-                if blob.kind != blob_kind::PAYLOAD_SET {
-                    return Err(VectorSearchError::CorruptData(format!(
-                        "blob kind {} for payload of {point_id}",
-                        blob.kind
-                    )));
-                }
-                let bytes = blobs.read(blob)?;
-                let payload: Option<String> = postcard::from_bytes(&bytes)?;
-                WalRecord::SetPayload {
-                    point_id: point_id.clone(),
-                    payload,
+                WalRecord::Upsert {
+                    point: point.clone(),
                 }
             }
-            WalRecordOnDisk::UpsertVectorsRef { id, blob } => {
-                if blob.kind != blob_kind::VECTORS_UPSERT {
-                    return Err(VectorSearchError::CorruptData(format!(
-                        "blob kind {} for vectors of {id}",
-                        blob.kind
-                    )));
-                }
-                let bytes = blobs.read(blob)?;
-                let (vectors, payload): (
-                    BTreeMap<String, crate::types::VectorData>,
-                    Option<String>,
-                ) = postcard::from_bytes(&bytes)?;
-                WalRecord::UpsertVectors {
-                    id: id.clone(),
-                    vectors,
-                    payload,
-                }
-            }
-            WalRecordOnDisk::PatchNamedVectorsRef { id, blob } => {
-                if blob.kind != blob_kind::NAMED_PATCH {
-                    return Err(VectorSearchError::CorruptData(format!(
-                        "blob kind {} for named patch of {id}",
-                        blob.kind
-                    )));
-                }
-                let bytes = blobs.read(blob)?;
-                let vectors: BTreeMap<String, crate::types::VectorData> =
-                    postcard::from_bytes(&bytes)?;
-                WalRecord::PatchNamedVectors {
-                    id: id.clone(),
-                    vectors,
-                }
-            }
+            WalRecordOnDisk::SetPayload { point_id, payload } => WalRecord::SetPayload {
+                point_id: point_id.clone(),
+                payload: payload.clone(),
+            },
+            WalRecordOnDisk::UpsertVectors {
+                id,
+                vectors,
+                payload,
+            } => WalRecord::UpsertVectors {
+                id: id.clone(),
+                vectors: vectors.clone(),
+                payload: payload.clone(),
+            },
+            WalRecordOnDisk::PatchNamedVectors { id, vectors } => WalRecord::PatchNamedVectors {
+                id: id.clone(),
+                vectors: vectors.clone(),
+            },
             WalRecordOnDisk::Delete { point_id } => WalRecord::Delete {
                 point_id: point_id.clone(),
             },
-            WalRecordOnDisk::UpsertInline { id, data } => {
-                let point: WalPoint = postcard::from_bytes(data)?;
-                if point.id != *id {
-                    return Err(VectorSearchError::CorruptData(format!(
-                        "inline id {} does not match WAL id {id}",
-                        point.id
-                    )));
-                }
-                WalRecord::Upsert { point }
-            }
-            WalRecordOnDisk::SetPayloadInline { point_id, data } => {
-                let payload: Option<String> = postcard::from_bytes(data)?;
-                WalRecord::SetPayload {
-                    point_id: point_id.clone(),
-                    payload,
-                }
-            }
-            WalRecordOnDisk::UpsertVectorsInline { id, data } => {
-                let (vectors, payload): (
-                    BTreeMap<String, crate::types::VectorData>,
-                    Option<String>,
-                ) = postcard::from_bytes(data)?;
-                WalRecord::UpsertVectors {
-                    id: id.clone(),
-                    vectors,
-                    payload,
-                }
-            }
-            WalRecordOnDisk::PatchNamedVectorsInline { id, data } => {
-                let vectors: BTreeMap<String, crate::types::VectorData> =
-                    postcard::from_bytes(data)?;
-                WalRecord::PatchNamedVectors {
-                    id: id.clone(),
-                    vectors,
-                }
-            }
             WalRecordOnDisk::DeleteBatch { point_ids } => WalRecord::DeleteBatch {
                 point_ids: point_ids.clone(),
             },

@@ -1,3 +1,5 @@
+use rayon::prelude::*;
+
 use super::super::quant::QuantQuery;
 use super::super::vectors::Vectors;
 use super::super::CollectionStore;
@@ -76,44 +78,56 @@ impl CollectionStore {
             self.inner.read().meta.distance,
             query.primary_vector(),
         );
-        let mut candidates = Vec::with_capacity(
-            query
-                .effective_limit()
-                .saturating_mul(snap.hnsw_segments.len().max(1)),
-        );
+        let limit = query.effective_limit();
+        let query_vector = query.primary_vector();
         let access = MmapVectorAccess::new_with_dtype(
             snap.vsnap,
             snap.segment_slots,
             snap.dim,
             snap.dtype_meta,
         );
-        for segment in snap.hnsw_segments {
-            let quant_ctx = match (quant, segment.quant.as_ref()) {
-                (Some((encoded, bytes)), Some(snapshot)) => Some(HnswQuantCtx {
-                    bytes_per_vector: bytes,
+        // One task per segment: traversal is read-only against the shared
+        // snapshot and merges in segment order, the same as the serial loop.
+        // Thread-local traversal scratch keeps per-thread capacity.
+        let per_segment: Result<Vec<Vec<(f32, u32)>>> = snap
+            .hnsw_segments
+            .par_iter()
+            .map(|segment| {
+                let quant_ctx = match (quant, segment.quant.as_ref()) {
+                    (Some((encoded, bytes)), Some(snapshot)) => Some(HnswQuantCtx {
+                        bytes_per_vector: bytes,
+                        slot_base: segment.start,
+                        snapshot,
+                        query: encoded,
+                    }),
+                    _ => None,
+                };
+                let ctx = HnswSearchContext {
+                    query: query_vector,
+                    tombstones: Some(snap.tombstones),
+                    vectors: &access,
+                    segment_slots: snap.segment_slots,
                     slot_base: segment.start,
-                    snapshot,
-                    query: encoded,
-                }),
-                _ => None,
-            };
-            let ctx = HnswSearchContext {
-                query: query.primary_vector(),
-                tombstones: Some(snap.tombstones),
-                vectors: &access,
-                segment_slots: snap.segment_slots,
-                slot_base: segment.start,
-                filter_mask: snap.filter_mask,
-                quant: quant_ctx,
-                query_norm,
-            };
-            candidates.extend(segment.graph.probe_candidates_iterative(
-                ef,
-                query.effective_limit(),
-                segment.graph.iterative_rounds(),
-                segment.graph.scan_tuple_budget(),
-                &ctx,
-            )?);
+                    filter_mask: snap.filter_mask,
+                    quant: quant_ctx,
+                    query_norm,
+                };
+                segment.graph.probe_candidates_iterative(
+                    ef,
+                    limit,
+                    segment.graph.iterative_rounds(),
+                    segment.graph.scan_tuple_budget(),
+                    &ctx,
+                )
+            })
+            .collect();
+        let mut candidates = Vec::with_capacity(
+            query
+                .effective_limit()
+                .saturating_mul(snap.hnsw_segments.len().max(1)),
+        );
+        for part in per_segment? {
+            candidates.extend(part);
         }
         Ok(candidates)
     }
@@ -131,42 +145,49 @@ impl CollectionStore {
             self.inner.read().meta.distance,
             query.primary_vector(),
         );
-        let mut candidates = Vec::with_capacity(
-            query
-                .effective_limit()
-                .saturating_mul(snap.hnsw_segments.len().max(1)),
-        );
+        let limit = query.effective_limit();
+        let query_vector = query.primary_vector();
         let access = MmapVectorAccess::new_with_dtype(
             snap.vsnap,
             snap.segment_slots,
             snap.dim,
             snap.dtype_meta,
         );
-        for segment in snap.hnsw_segments {
-            let quant_ctx = match (quant, segment.quant.as_ref()) {
-                (Some((encoded, bytes)), Some(snapshot)) => Some(HnswQuantCtx {
-                    bytes_per_vector: bytes,
+        // One task per segment: traversal is read-only against the shared
+        // snapshot and merges in segment order, the same as the serial loop.
+        let per_segment: Result<Vec<Vec<(f32, u32)>>> = snap
+            .hnsw_segments
+            .par_iter()
+            .map(|segment| {
+                let quant_ctx = match (quant, segment.quant.as_ref()) {
+                    (Some((encoded, bytes)), Some(snapshot)) => Some(HnswQuantCtx {
+                        bytes_per_vector: bytes,
+                        slot_base: segment.start,
+                        snapshot,
+                        query: encoded,
+                    }),
+                    _ => None,
+                };
+                let ctx = HnswSearchContext {
+                    query: query_vector,
+                    tombstones: Some(snap.tombstones),
+                    vectors: &access,
+                    segment_slots: snap.segment_slots,
                     slot_base: segment.start,
-                    snapshot,
-                    query: encoded,
-                }),
-                _ => None,
-            };
-            let ctx = HnswSearchContext {
-                query: query.primary_vector(),
-                tombstones: Some(snap.tombstones),
-                vectors: &access,
-                segment_slots: snap.segment_slots,
-                slot_base: segment.start,
-                filter_mask: snap.filter_mask,
-                quant: quant_ctx,
-                query_norm,
-            };
-            candidates.extend(
-                segment
-                    .graph
-                    .probe_candidates(ef, query.effective_limit(), &ctx)?,
-            );
+                    filter_mask: snap.filter_mask,
+                    quant: quant_ctx,
+                    query_norm,
+                };
+                segment.graph.probe_candidates(ef, limit, &ctx)
+            })
+            .collect();
+        let mut candidates = Vec::with_capacity(
+            query
+                .effective_limit()
+                .saturating_mul(snap.hnsw_segments.len().max(1)),
+        );
+        for part in per_segment? {
+            candidates.extend(part);
         }
         Ok(candidates)
     }

@@ -65,7 +65,6 @@ mod tombstones;
 pub(crate) mod vectors;
 mod wal;
 mod wal_ack;
-mod wal_blobs;
 
 mod store_maintenance;
 mod store_open;

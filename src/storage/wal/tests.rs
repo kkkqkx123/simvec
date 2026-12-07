@@ -1,8 +1,9 @@
-use super::record::{record_total_len, WalTxnOnDisk};
-use super::segment::map_segment;
+use super::record::{record_total_len, WalPoint, WalTxnOnDisk};
+use super::segment::{map_segment, segment_path};
 use super::*;
 use crate::error::VectorSearchError;
 use crate::types::{PointId, VectorPoint};
+use std::collections::BTreeMap;
 use std::io::Write;
 
 fn txn(id: u64, point_id: u64) -> WalTxn {
@@ -653,17 +654,16 @@ fn test_mapped_records_match_replay_order() {
     assert_eq!(expected, ids.len() as u64 + 1);
 }
 
-/// A large WAL record carries only a blob reference, not the inline vector.
-/// The blob shard is durable and replay restores the full point from it.
+/// A large WAL record carries its vector inline in the segment itself.
+/// Replay restores the full point from the single durable write.
 #[test]
 fn test_reference_form_wal_restores_inline_point() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
     let wal = Wal::open_or_create(&path, DEFAULT_SEGMENT_BYTES).unwrap();
-    // A 400-wide vector (~1.6 KiB postcard) exceeds the inline limit.
+    // A 400-wide vector travels inside the segment; no sidecar file exists.
     wal.append(&big_txn(1, 7)).unwrap();
-    // The owning segment's blob shard exists and holds the vector bytes.
-    assert!(test_blob_shards(&path).len() == 1);
+    assert!(no_sidecar_files(&path));
 
     let mut restored = Vec::new();
     wal.replay(|t| {
@@ -678,8 +678,8 @@ fn test_reference_form_wal_restores_inline_point() {
     assert_eq!(restored, vec![vec![0.5; 400]]);
 }
 
-/// Payloads below the inline limit skip the blob file entirely: small
-/// mutations pay a single fsync, and replay restores them byte-identical.
+/// Small and large mutations share one durable write per batch: every
+/// record is inline, and replay restores them byte-identical.
 #[test]
 fn test_small_payloads_inline_without_blob_shard() {
     let dir = tempfile::tempdir().unwrap();
@@ -695,7 +695,7 @@ fn test_small_payloads_inline_without_blob_shard() {
         }],
     })
     .unwrap();
-    assert!(test_blob_shards(&path).is_empty());
+    assert!(no_sidecar_files(&path));
 
     let mut restored = Vec::new();
     let mut payloads = Vec::new();
@@ -719,40 +719,33 @@ fn test_small_payloads_inline_without_blob_shard() {
 #[test]
 fn test_estimate_bounds_final_encoding() {
     use super::append::estimate_txn_len;
-    use super::record::{WalRecordOnDisk, MAX_REF};
+    use super::record::WalRecordOnDisk;
+    use crate::types::VectorData;
+    use std::collections::BTreeMap;
 
+    let mut spaces = BTreeMap::new();
+    spaces.insert("v".to_string(), VectorData::dense(vec![1.0; 8]));
     let ops = vec![
-        WalRecordOnDisk::UpsertRef {
+        WalRecordOnDisk::Upsert {
             id: "hello".to_string(),
-            blob: MAX_REF,
+            point: WalPoint::from_point(&VectorPoint::new(
+                PointId::Num(1),
+                vec![1.0; 8],
+            ))
+            .unwrap(),
         },
-        WalRecordOnDisk::SetPayloadRef {
+        WalRecordOnDisk::SetPayload {
             point_id: "world".to_string(),
-            blob: MAX_REF,
+            payload: Some("x".to_string()),
         },
-        WalRecordOnDisk::UpsertVectorsRef {
+        WalRecordOnDisk::UpsertVectors {
             id: "nv".to_string(),
-            blob: MAX_REF,
+            vectors: spaces.clone(),
+            payload: None,
         },
-        WalRecordOnDisk::PatchNamedVectorsRef {
+        WalRecordOnDisk::PatchNamedVectors {
             id: "np".to_string(),
-            blob: MAX_REF,
-        },
-        WalRecordOnDisk::UpsertInline {
-            id: "i".to_string(),
-            data: vec![7u8; 100],
-        },
-        WalRecordOnDisk::SetPayloadInline {
-            point_id: "j".to_string(),
-            data: vec![8u8; 100],
-        },
-        WalRecordOnDisk::UpsertVectorsInline {
-            id: "k".to_string(),
-            data: vec![9u8; 100],
-        },
-        WalRecordOnDisk::PatchNamedVectorsInline {
-            id: "l".to_string(),
-            data: vec![10u8; 100],
+            vectors: spaces.clone(),
         },
         WalRecordOnDisk::Delete {
             point_id: "d".to_string(),
@@ -777,45 +770,36 @@ fn test_estimate_bounds_final_encoding() {
     assert!(estimate_txn_len(42, &txn.ops) >= record_total_len(actual.len()));
 }
 
-fn test_blob_shards(dir: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
-        .unwrap()
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("blobs-") && n.ends_with(".bin"))
-        })
-        .collect();
-    out.sort();
-    out
+fn no_sidecar_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).unwrap().filter_map(|entry| entry.ok()).all(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        !(name.starts_with("blobs-") && name.ends_with(".bin"))
+    })
 }
 
-/// Corrupting the blob a WAL record references must be CorruptData:
+/// Corrupting a WAL segment payload must be CorruptData:
 /// replay never silently substitutes an empty or stale vector.
 #[test]
-fn test_corrupt_blob_is_reported() {
+fn test_corrupt_record_is_reported() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
-    let wal = Wal::open_or_create(&path, DEFAULT_SEGMENT_BYTES).unwrap();
-    // A wide vector exceeds the inline limit, so the record references a shard.
-    wal.append(&big_txn(1, 7)).unwrap();
+    let wal = Wal::open_or_create(&path, 128).unwrap();
+    append_until_segments(&wal, 2);
+    let names = wal.segment_names();
     drop(wal);
 
-    let blob_path = test_blob_shards(&path)
-        .into_iter()
-        .next()
-        .expect("one blob shard");
-    let mut bytes = std::fs::read(&blob_path).unwrap();
-    // Flip a byte in the payload area (past the 17-byte header).
-    let target = 17.min(bytes.len() - 1);
+    // Corrupt the first segment while a later segment follows it: the replay
+    // cannot treat that as a torn tail, so it must surface CorruptData.
+    let segment = segment_path(&path, names[0]);
+    let mut bytes = std::fs::read(&segment).unwrap();
+    let target = (SEG_HEADER_LEN as usize + RECORD_HEADER_LEN as usize).min(bytes.len() - 1);
     bytes[target] ^= 0xFF;
-    std::fs::write(&blob_path, bytes).unwrap();
+    std::fs::write(&segment, bytes).unwrap();
 
-    let wal = Wal::open_or_create(&path, DEFAULT_SEGMENT_BYTES).unwrap();
+    let wal = Wal::open_or_create(&path, 128).unwrap();
     let error = wal.replay(|_| Ok(())).unwrap_err();
     assert!(
         matches!(error, VectorSearchError::CorruptData(_)),
-        "a corrupt referenced blob must be CorruptData, got {error:?}"
+        "a corrupt WAL record must be CorruptData, got {error:?}"
     );
 }

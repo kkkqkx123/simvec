@@ -94,9 +94,9 @@ pub struct MaintenanceStatus {
     pub healthy: bool,
     /// Lowest LSN durable in every segment (the WAL ACK floor before pins).
     pub persisted_lsn: u64,
-    /// Bytes held by `wal/blobs.bin`. The blob file is append-only for the
-    /// lifetime of a log, so this grows with every upsert and is *not* bounded
-    /// by the WAL segment truncation; it is reported so growth is visible.
+    /// Bytes once held by `wal/blobs.bin`. The WAL is single-file per segment
+    /// with no separate blob shards, so this is always zero. Kept so the
+    /// observability surface stays stable.
     #[serde(default)]
     pub wal_blob_bytes: u64,
     /// Milliseconds the last checkpoint held the queue gate.

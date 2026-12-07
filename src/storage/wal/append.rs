@@ -4,18 +4,14 @@ use memmap2::MmapMut;
 use std::fs::{File, OpenOptions};
 
 use super::record::{
-    chain_crc, record_total_len, WalRecord, WalRecordOnDisk, WalTxn, WalTxnOnDisk, MAX_REF,
+    chain_crc, record_total_len, WalRecord, WalRecordOnDisk, WalTxn, WalTxnOnDisk,
 };
 use super::segment::{
     create_segment_file, make_spare, next_segment_name, normalize_capacity, remove_segment,
     segment_path, take_spare, write_segment_header,
 };
-use super::{
-    random_seed, ActiveSegment, Wal, WalState, INLINE_LIMIT, MAX_RECORD_LEN, RECORD_HEADER_LEN,
-    SEG_HEADER_LEN,
-};
+use super::{random_seed, ActiveSegment, Wal, WalState, MAX_RECORD_LEN, RECORD_HEADER_LEN, SEG_HEADER_LEN};
 use crate::error::{Result, VectorSearchError};
-use crate::storage::wal_blobs::{BlobInput, BlobRefSpec};
 
 impl Wal {
     /// Append a single transaction (one visibility publish + one flush).
@@ -30,97 +26,44 @@ impl Wal {
     /// becomes durable together, and none of it is applied unless the whole
     /// batch is durable.
     ///
-    /// Records are encoded per transaction and streamed into the active
-    /// mapping in order — no whole-batch buffer is ever assembled — then one
-    /// `flush_range` makes the batch visible. On failure nothing is published:
-    /// `active_valid_len` still points at the pre-batch prefix, so the torn
-    /// bytes are preallocated slack again rather than a corrupt log.
+    /// Records carry their data inline and are encoded once per transaction,
+    /// then streamed into the active mapping in order — then one
+    /// `flush_range` plus one data flush makes the batch durable. On failure
+    /// nothing is published: `active_valid_len` still points at the pre-batch
+    /// prefix, so the torn bytes are preallocated slack again rather than a
+    /// corrupt log.
     pub fn append_batch(&self, batch: &[(u64, &[WalRecord])]) -> Result<()> {
         if batch.is_empty() {
             return Ok(());
         }
-        // Serialize all data-bearing records into blobs first, fsync them,
-        // then encode a reference-form transaction. A WAL record therefore
-        // never reaches disk before the blob it points at is durable.
-        // Each staged blob remembers the (txn index, op index) of the disk
-        // record whose reference field must be filled after the append.
-        let mut pending_blobs: Vec<BlobInput> = Vec::new();
-        let mut blob_targets: Vec<(usize, usize)> = Vec::new();
         let mut staged: Vec<Vec<WalRecordOnDisk>> = Vec::with_capacity(batch.len());
-        for (txn_idx, (txn_id, ops)) in batch.iter().enumerate() {
+        for (_, ops) in batch.iter() {
             let mut disk_ops = Vec::with_capacity(ops.len());
-            for (op_idx, op) in ops.iter().enumerate() {
-                let mut stage = |kind: u8, payload: Vec<u8>| -> Result<StagedPayload> {
-                    if payload.len() <= INLINE_LIMIT {
-                        return Ok(StagedPayload::Inline(payload));
-                    }
-                    blob_targets.push((txn_idx, op_idx));
-                    pending_blobs.push(BlobInput {
-                        kind,
-                        version: *txn_id,
-                        payload,
-                    });
-                    Ok(StagedPayload::Ref(MAX_REF))
-                };
+            for op in ops.iter() {
                 let disk = match op {
-                    WalRecord::Upsert { point } => match stage(
-                        crate::storage::wal_blobs::kind::DENSE_UPSERT,
-                        postcard::to_stdvec(point)?,
-                    )? {
-                        StagedPayload::Inline(data) => WalRecordOnDisk::UpsertInline {
-                            id: point.id.clone(),
-                            data,
-                        },
-                        StagedPayload::Ref(blob) => WalRecordOnDisk::UpsertRef {
-                            id: point.id.clone(),
-                            blob,
-                        },
+                    WalRecord::Upsert { point } => WalRecordOnDisk::Upsert {
+                        id: point.id.clone(),
+                        point: point.clone(),
                     },
-                    WalRecord::SetPayload { point_id, payload } => match stage(
-                        crate::storage::wal_blobs::kind::PAYLOAD_SET,
-                        postcard::to_stdvec(payload)?,
-                    )? {
-                        StagedPayload::Inline(data) => WalRecordOnDisk::SetPayloadInline {
-                            point_id: point_id.clone(),
-                            data,
-                        },
-                        StagedPayload::Ref(blob) => WalRecordOnDisk::SetPayloadRef {
-                            point_id: point_id.clone(),
-                            blob,
-                        },
+                    WalRecord::SetPayload { point_id, payload } => WalRecordOnDisk::SetPayload {
+                        point_id: point_id.clone(),
+                        payload: payload.clone(),
                     },
                     WalRecord::UpsertVectors {
                         id,
                         vectors,
                         payload,
-                    } => match stage(
-                        crate::storage::wal_blobs::kind::VECTORS_UPSERT,
-                        postcard::to_stdvec(&(vectors, payload))?,
-                    )? {
-                        StagedPayload::Inline(data) => WalRecordOnDisk::UpsertVectorsInline {
-                            id: id.clone(),
-                            data,
-                        },
-                        StagedPayload::Ref(blob) => WalRecordOnDisk::UpsertVectorsRef {
-                            id: id.clone(),
-                            blob,
-                        },
+                    } => WalRecordOnDisk::UpsertVectors {
+                        id: id.clone(),
+                        vectors: vectors.clone(),
+                        payload: payload.clone(),
                     },
-                    WalRecord::PatchNamedVectors { id, vectors } => match stage(
-                        crate::storage::wal_blobs::kind::NAMED_PATCH,
-                        postcard::to_stdvec(vectors)?,
-                    )? {
-                        StagedPayload::Inline(data) => {
-                            WalRecordOnDisk::PatchNamedVectorsInline {
-                                id: id.clone(),
-                                data,
-                            }
+                    WalRecord::PatchNamedVectors { id, vectors } => {
+                        WalRecordOnDisk::PatchNamedVectors {
+                            id: id.clone(),
+                            vectors: vectors.clone(),
                         }
-                        StagedPayload::Ref(blob) => WalRecordOnDisk::PatchNamedVectorsRef {
-                            id: id.clone(),
-                            blob,
-                        },
-                    },
+                    }
                     WalRecord::Delete { point_id } => WalRecordOnDisk::Delete {
                         point_id: point_id.clone(),
                     },
@@ -152,8 +95,7 @@ impl Wal {
         // Size the batch with a strict upper bound instead of a full first
         // encoding: every varint is at most 10 bytes, so the estimate only
         // overshoots and the rollover decision stays valid. The single real
-        // encoding happens after the blob references are filled, and the
-        // exact total is measured again from it.
+        // encoding happens below, and the exact total is measured from it.
         let mut first_txn = u64::MAX;
         let mut last_txn = 0u64;
         let mut total = 0u64;
@@ -200,20 +142,6 @@ impl Wal {
             write_segment_header(&segment_path(&self.dir, tail_name), seed, tail_name)?;
             state.active_valid_len = Some(SEG_HEADER_LEN);
             state.active_crc = Some(seed);
-        }
-        // Blobs belong to the segment whose records reference them, so the
-        // shard follows the segment name chosen by the rollover above.
-        let refs = self.blobs.append_many(tail_name, &pending_blobs)?;
-        for (blob_ref, (txn_idx, op_idx)) in refs.into_iter().zip(blob_targets) {
-            let disk_op = &mut staged[txn_idx][op_idx];
-            let slot = match disk_op {
-                WalRecordOnDisk::UpsertRef { blob, .. }
-                | WalRecordOnDisk::SetPayloadRef { blob, .. }
-                | WalRecordOnDisk::UpsertVectorsRef { blob, .. }
-                | WalRecordOnDisk::PatchNamedVectorsRef { blob, .. } => blob,
-                _ => unreachable!("blob target points to a non-reference record"),
-            };
-            *slot = blob_ref;
         }
         for ((txn_id, _), ops) in batch.iter().zip(staged.iter()) {
             let final_bytes = postcard::to_stdvec(&WalTxnOnDisk {
@@ -345,11 +273,6 @@ impl Wal {
     }
 }
 
-enum StagedPayload {
-    Inline(Vec<u8>),
-    Ref(BlobRefSpec),
-}
-
 /// Upper bound on one transaction's framed length, without serializing.
 ///
 /// Every postcard varint is at most 10 bytes and every length prefix is
@@ -371,25 +294,58 @@ fn estimate_op_len(op: &WalRecordOnDisk) -> u64 {
     /// Maximum postcard varint width (u64).
     const VARINT: u64 = 10;
     /// Per-record structural overhead (discriminant plus field tags).
-    const OVERHEAD: u64 = 32;
-    /// Upper bound for one blob reference (three u64, two u32, one u8).
-    const REF: u64 = 3 * VARINT + 2 * 5 + 1;
+    const OVERHEAD: u64 = 64;
     /// Upper bound for one length-prefixed string.
     fn text(s: &str) -> u64 {
         s.len() as u64 + VARINT
     }
-    match op {
-        WalRecordOnDisk::UpsertRef { id, .. }
-        | WalRecordOnDisk::UpsertVectorsRef { id, .. }
-        | WalRecordOnDisk::PatchNamedVectorsRef { id, .. } => OVERHEAD + text(id) + REF,
-        WalRecordOnDisk::SetPayloadRef { point_id, .. } => OVERHEAD + text(point_id) + REF,
-        WalRecordOnDisk::UpsertInline { id, data }
-        | WalRecordOnDisk::UpsertVectorsInline { id, data }
-        | WalRecordOnDisk::PatchNamedVectorsInline { id, data } => {
-            OVERHEAD + text(id) + data.len() as u64 + VARINT
+    fn payload_text(payload: &Option<String>) -> u64 {
+        1 + payload.as_ref().map(|s| text(s)).unwrap_or(0)
+    }
+    fn vector_data_len(data: &crate::types::VectorData) -> u64 {
+        match data {
+            crate::types::VectorData::Dense(v) => v.len() as u64 * 4 + VARINT,
+            crate::types::VectorData::Sparse { indices, values } => {
+                indices.len() as u64 * 5 + VARINT + values.len() as u64 * 4 + VARINT
+            }
+            crate::types::VectorData::Multi(m) => {
+                let mut total = VARINT;
+                for inner in m.vectors() {
+                    total += inner.len() as u64 * 4 + VARINT;
+                }
+                total
+            }
         }
-        WalRecordOnDisk::SetPayloadInline { point_id, data } => {
-            OVERHEAD + text(point_id) + data.len() as u64 + VARINT
+    }
+    match op {
+        WalRecordOnDisk::Upsert { id, point } => {
+            OVERHEAD
+                + text(id)
+                + text(&point.id)
+                + point.vector.len() as u64 * 4
+                + VARINT
+                + payload_text(&point.payload)
+        }
+        WalRecordOnDisk::SetPayload { point_id, payload } => {
+            OVERHEAD + text(point_id) + payload_text(payload)
+        }
+        WalRecordOnDisk::UpsertVectors {
+            id,
+            vectors,
+            payload,
+        } => {
+            let mut total = OVERHEAD + text(id) + VARINT + payload_text(payload);
+            for (key, data) in vectors {
+                total += text(key) + vector_data_len(data) + 1;
+            }
+            total
+        }
+        WalRecordOnDisk::PatchNamedVectors { id, vectors } => {
+            let mut total = OVERHEAD + text(id) + VARINT;
+            for (key, data) in vectors {
+                total += text(key) + vector_data_len(data) + 1;
+            }
+            total
         }
         WalRecordOnDisk::Delete { point_id } => OVERHEAD + text(point_id),
         WalRecordOnDisk::DeleteBatch { point_ids } => {

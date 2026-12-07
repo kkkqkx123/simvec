@@ -31,12 +31,10 @@ impl Wal {
         let mut last_txn = 0u64;
         let mut valid_len = SEG_HEADER_LEN;
         let mut tail_crc = None;
-        // Decode reference-form records and restore inline values from their
-        // fsynced blobs before handing them to the caller. A missing/corrupt
-        // blob is CorruptData, never a silent fallback.
-        let blobs = &self.blobs;
+        // Records carry their data inline; decode them directly before
+        // handing them to the caller.
         let mut restore = |disk: &WalTxnOnDisk| -> Result<()> {
-            let txn = restore_txn(blobs, disk)?;
+            let txn = restore_txn(disk)?;
             f(&txn)
         };
         for (index, name) in segments.iter().enumerate() {

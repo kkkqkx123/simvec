@@ -15,8 +15,7 @@ impl Wal {
     ///
     /// Test teardown only. Production paths — checkpoint and compaction —
     /// truncate through a water mark ([`Wal::truncate_through`]) so a live
-    /// snapshot pin keeps the segments it still needs; blob shards are
-    /// reclaimed there together with their segments.
+    /// snapshot pin keeps the segments it still needs.
     pub fn truncate(&self) -> Result<()> {
         let mut state = self.state.lock();
         // Every segment is being dropped because the data files already
@@ -38,10 +37,6 @@ impl Wal {
         for name in state.segments.drain(..) {
             remove_segment(&self.dir, name)?;
         }
-        // A full wipe discards every outstanding reference, so reset the
-        // append-only blob file too. Partial truncation (checkpoint) leaves it
-        // intact — those blobs still back surviving log records.
-        self.blobs.reset()?;
         state.sealed_valid.clear();
         sync_dir(&self.dir)?;
         state.active = None;
@@ -82,7 +77,7 @@ impl Wal {
             .store(generation, AtomicOrdering::Release);
         self.acked_lsn.store(new_ack, AtomicOrdering::Release);
         // The ACK is durable, so any covered log segment may now disappear.
-        // A crash here leaves the old shards behind: they are unreferenced
+        // A crash here leaves the old segments behind: they are unreferenced
         // garbage, never replayed again.
         fault::fault_point("wal_after_ack_before_blob_gc");
         let segments = state.segments.clone();
@@ -114,9 +109,6 @@ impl Wal {
                     Ok(()) => {
                         removed_bytes += valid;
                         removed_tail |= index + 1 == segments.len();
-                        // The shard is named after the segment it serves, so
-                        // their lifetimes are identical.
-                        self.blobs.remove_shard(*name)?;
                     }
                     // The registry must stay a subset of what is on disk, so a
                     // segment that would not unlink stays listed and keeps

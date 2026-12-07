@@ -13,7 +13,7 @@
 //! | `checkpoint_after_flush` | files fsynced, tracker not published | counts unchanged |
 //! | `checkpoint_after_tracker_publish` | tracker visible, manifest behind | counts unchanged |
 //! | `wal_before_truncate` | checkpoint ready to cut the log | counts unchanged |
-//! | `wal_after_ack_before_blob_gc` | ACK durable, blob shards not yet removed | counts unchanged |
+//! | `wal_after_ack_before_blob_gc` | ACK durable, segments not yet removed | counts unchanged |
 //! | `compaction_after_publish` | new generation published, not switched | new layout loads |
 //!
 //! The point names are the contract of `src/storage/fault.rs`; the table there
