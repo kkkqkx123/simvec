@@ -38,6 +38,11 @@ pub(crate) struct MmapHnswLinks {
     /// Byte range of each `(node, layer)` list inside `links`, in node-major
     /// order. Decoding one list touches only its own range.
     ranges: Vec<(usize, usize)>,
+    /// Ordinal base of each node's layer lists inside `ranges`: node `i`
+    /// with level `L` owns `ranges[base[i]..base[i]+L+1]` for layers
+    /// `0..=L`. Keeps `resolve` O(1); the file stays unchanged, only the
+    /// in-memory index gains one small vector.
+    ordinal_base: Vec<usize>,
     links: Vec<u8>,
 }
 
@@ -180,19 +185,17 @@ impl MmapHnswLinks {
                 return Ok(list.to_vec());
             }
         }
-        let mut ordinal = 0usize;
-        for (index, node) in self.nodes.iter().enumerate() {
-            for lc in 0..=node.level {
-                if index == node_idx && lc == layer {
-                    let (from, to) = self.ranges[ordinal];
-                    return Self::decode_list(&self.links[from..to], self.layer_cap(lc));
-                }
-                ordinal += 1;
-            }
-        }
-        Err(VectorSearchError::CorruptData(
-            "hnsw link view range table mismatch".to_string(),
-        ))
+        let ordinal = *self.ordinal_base.get(node_idx).ok_or_else(|| {
+            VectorSearchError::CorruptData(
+                "hnsw link view range table mismatch".to_string(),
+            )
+        })? + layer as usize;
+        let (from, to) = *self.ranges.get(ordinal).ok_or_else(|| {
+            VectorSearchError::CorruptData(
+                "hnsw link view range table mismatch".to_string(),
+            )
+        })?;
+        Self::decode_list(&self.links[from..to], self.layer_cap(layer))
     }
 
     fn layer_cap(&self, lc: u8) -> usize {
@@ -258,6 +261,7 @@ impl MmapHnswLinks {
             ));
         }
         let mut ranges = Vec::new();
+        let mut ordinal_base = Vec::with_capacity(disk.nodes.len());
         let mut cursor = 0usize;
         let live = disk.nodes.len();
         for (index, node) in disk.nodes.iter().enumerate() {
@@ -269,6 +273,9 @@ impl MmapHnswLinks {
                 ));
             }
             for lc in 0..=node.level {
+                if lc == 0 {
+                    ordinal_base.push(ranges.len());
+                }
                 let from = cursor;
                 let count = take_varint(&disk.links, &mut cursor)? as usize;
                 let cap = if lc == 0 { disk.m * 2 } else { disk.m };
@@ -322,6 +329,7 @@ impl MmapHnswLinks {
             built_at_live_count: disk.built_at_live_count,
             nodes: disk.nodes,
             ranges,
+            ordinal_base,
             links: disk.links,
         })
     }
