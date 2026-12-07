@@ -349,9 +349,32 @@ impl Vectors {
         dim: usize,
         dtype: VectorDtypeMeta,
     ) -> Result<Option<Cow<'_, [f32]>>> {
-        let Some(bytes) = Self::read_slot_bytes(snapshot, slot, segment_slots, dim, dtype) else {
+        if segment_slots == 0 {
+            return Ok(None);
+        }
+        let index = (slot / segment_slots as u64) as usize;
+        let local = slot % segment_slots as u64;
+        let Some(segment) = snapshot.get(index) else {
             return Ok(None);
         };
+        Self::read_mapped_cow(segment, local, dim, dtype)
+    }
+
+    /// Decode one row from an already-resolved segment mapping. Lets callers
+    /// that iterate a segment's local range skip the per-slot division.
+    pub(crate) fn read_mapped_cow(
+        mapping: &Mmap,
+        local: u64,
+        dim: usize,
+        dtype: VectorDtypeMeta,
+    ) -> Result<Option<Cow<'_, [f32]>>> {
+        let stride = dtype.bytes_per_vector(dim);
+        let offset = local as usize * stride;
+        let end = offset + stride;
+        if stride == 0 || end > mapping.len() {
+            return Ok(None);
+        }
+        let bytes = &mapping[offset..end];
         if dtype.dtype == VectorDataType::F32 {
             return Ok(Some(Cow::Borrowed(unsafe {
                 std::slice::from_raw_parts(bytes.as_ptr() as *const f32, dim)

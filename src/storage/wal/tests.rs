@@ -18,6 +18,19 @@ fn txn(id: u64, point_id: u64) -> WalTxn {
     }
 }
 
+fn big_txn(id: u64, point_id: u64) -> WalTxn {
+    WalTxn {
+        txn_id: id,
+        ops: vec![WalRecord::Upsert {
+            point: WalPoint::from_point(&VectorPoint::new(
+                PointId::Num(point_id),
+                vec![0.5; 400],
+            ))
+            .unwrap(),
+        }],
+    }
+}
+
 fn wal(dir: &Path) -> Wal {
     Wal::open_or_create(dir, DEFAULT_SEGMENT_BYTES).unwrap()
 }
@@ -640,15 +653,15 @@ fn test_mapped_records_match_replay_order() {
     assert_eq!(expected, ids.len() as u64 + 1);
 }
 
-/// A WAL record carries only a blob reference, not the inline vector. The
-/// blob shard is durable and replay restores the full point from it.
+/// A large WAL record carries only a blob reference, not the inline vector.
+/// The blob shard is durable and replay restores the full point from it.
 #[test]
 fn test_reference_form_wal_restores_inline_point() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
     let wal = Wal::open_or_create(&path, DEFAULT_SEGMENT_BYTES).unwrap();
-    // `txn` upserts point 7 with vector [1.0, 2.0, 3.0].
-    wal.append(&txn(1, 7)).unwrap();
+    // A 400-wide vector (~1.6 KiB postcard) exceeds the inline limit.
+    wal.append(&big_txn(1, 7)).unwrap();
     // The owning segment's blob shard exists and holds the vector bytes.
     assert!(test_blob_shards(&path).len() == 1);
 
@@ -662,7 +675,106 @@ fn test_reference_form_wal_restores_inline_point() {
         Ok(())
     })
     .unwrap();
+    assert_eq!(restored, vec![vec![0.5; 400]]);
+}
+
+/// Payloads below the inline limit skip the blob file entirely: small
+/// mutations pay a single fsync, and replay restores them byte-identical.
+#[test]
+fn test_small_payloads_inline_without_blob_shard() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal");
+    let wal = Wal::open_or_create(&path, DEFAULT_SEGMENT_BYTES).unwrap();
+    // `txn` upserts point 7 with vector [1.0, 2.0, 3.0]: far below the limit.
+    wal.append(&txn(1, 7)).unwrap();
+    wal.append(&WalTxn {
+        txn_id: 2,
+        ops: vec![WalRecord::SetPayload {
+            point_id: "7".to_string(),
+            payload: Some("{\"a\":1}".to_string()),
+        }],
+    })
+    .unwrap();
+    assert!(test_blob_shards(&path).is_empty());
+
+    let mut restored = Vec::new();
+    let mut payloads = Vec::new();
+    wal.replay(|t| {
+        for op in &t.ops {
+            match op {
+                WalRecord::Upsert { point } => restored.push(point.vector.clone()),
+                WalRecord::SetPayload { payload, .. } => payloads.push(payload.clone()),
+                _ => {}
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
     assert_eq!(restored, vec![vec![1.0, 2.0, 3.0]]);
+    assert_eq!(payloads, vec![Some("{\"a\":1}".to_string())]);
+}
+
+/// The size estimator is a strict upper bound on the framed encoding, so a
+/// rollover decision made from it can only fire early, never late.
+#[test]
+fn test_estimate_bounds_final_encoding() {
+    use super::append::estimate_txn_len;
+    use super::record::{WalRecordOnDisk, MAX_REF};
+
+    let ops = vec![
+        WalRecordOnDisk::UpsertRef {
+            id: "hello".to_string(),
+            blob: MAX_REF,
+        },
+        WalRecordOnDisk::SetPayloadRef {
+            point_id: "world".to_string(),
+            blob: MAX_REF,
+        },
+        WalRecordOnDisk::UpsertVectorsRef {
+            id: "nv".to_string(),
+            blob: MAX_REF,
+        },
+        WalRecordOnDisk::PatchNamedVectorsRef {
+            id: "np".to_string(),
+            blob: MAX_REF,
+        },
+        WalRecordOnDisk::UpsertInline {
+            id: "i".to_string(),
+            data: vec![7u8; 100],
+        },
+        WalRecordOnDisk::SetPayloadInline {
+            point_id: "j".to_string(),
+            data: vec![8u8; 100],
+        },
+        WalRecordOnDisk::UpsertVectorsInline {
+            id: "k".to_string(),
+            data: vec![9u8; 100],
+        },
+        WalRecordOnDisk::PatchNamedVectorsInline {
+            id: "l".to_string(),
+            data: vec![10u8; 100],
+        },
+        WalRecordOnDisk::Delete {
+            point_id: "d".to_string(),
+        },
+        WalRecordOnDisk::DeleteBatch {
+            point_ids: vec!["a".to_string(), "bb".to_string()],
+        },
+        WalRecordOnDisk::Compact,
+        WalRecordOnDisk::Quantize,
+        WalRecordOnDisk::DeletePayloadKeys {
+            point_id: "e".to_string(),
+            keys: vec!["x".to_string()],
+        },
+        WalRecordOnDisk::SetPayloadField {
+            point_id: "f".to_string(),
+            key: "k".to_string(),
+            value: "v".to_string(),
+        },
+    ];
+    let txn = WalTxnOnDisk { txn_id: 42, ops };
+    let actual = postcard::to_stdvec(&txn).unwrap();
+    assert!(estimate_txn_len(42, &txn.ops) >= record_total_len(actual.len()));
 }
 
 fn test_blob_shards(dir: &Path) -> Vec<PathBuf> {
@@ -686,7 +798,8 @@ fn test_corrupt_blob_is_reported() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
     let wal = Wal::open_or_create(&path, DEFAULT_SEGMENT_BYTES).unwrap();
-    wal.append(&txn(1, 7)).unwrap();
+    // A wide vector exceeds the inline limit, so the record references a shard.
+    wal.append(&big_txn(1, 7)).unwrap();
     drop(wal);
 
     let blob_path = test_blob_shards(&path)

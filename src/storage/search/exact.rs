@@ -44,19 +44,38 @@ impl CollectionStore {
             .saturating_add(query.effective_limit());
         let query_norm = crate::distance::query_norm_for_search(metric, query.primary_vector());
         let scan_started = Instant::now();
-        let heap: BinaryHeap<std::cmp::Reverse<ScoredSlot>> = (0..next_slot as u32)
+        // One task per segment instead of one range split per thread: the
+        // local range walks slots in order, so no per-slot division is paid
+        // to resolve the segment. Tasks merge the same way as before.
+        let seg_slots = snap.segment_slots as u64;
+        let stride = snap.dtype_meta.bytes_per_vector(snap.dim);
+        let heap: BinaryHeap<std::cmp::Reverse<ScoredSlot>> = (0..snap.vsnap.len())
             .into_par_iter()
-            .filter(|s| !snap.tombstones.bit(*s as usize))
-            .fold(
-                || BinaryHeap::with_capacity(k),
-                |mut acc, s| {
+            .filter_map(|seg| {
+                if seg_slots == 0 || stride == 0 {
+                    return None;
+                }
+                let start = seg as u64 * seg_slots;
+                if start >= next_slot {
+                    return None;
+                }
+                let mapping = &snap.vsnap[seg];
+                let local_end = (next_slot - start).min(mapping.len() as u64 / stride as u64);
+                let mut acc = BinaryHeap::with_capacity(k);
+                for local in 0..local_end {
+                    let slot = (start + local) as u32;
+                    if snap.tombstones.bit(slot as usize) {
+                        continue;
+                    }
                     // The exact path only reads keys, vectors, tombstones,
                     // the filter mask and the payload view; the ANN segment
                     // slices are never touched, so the shared snapshot is
                     // passed through instead of being rebuilt per slot.
                     self.exact_scan_step(
                         &mut acc,
-                        s,
+                        slot,
+                        local,
+                        mapping,
                         k,
                         &ExactScoring {
                             metric,
@@ -65,9 +84,9 @@ impl CollectionStore {
                         },
                         snap,
                     );
-                    acc
-                },
-            )
+                }
+                Some(acc)
+            })
             .reduce(
                 || BinaryHeap::with_capacity(k),
                 |mut acc, other| {
@@ -117,6 +136,8 @@ impl CollectionStore {
         &self,
         heap: &mut BinaryHeap<std::cmp::Reverse<ScoredSlot>>,
         slot: u32,
+        local: u64,
+        mapping: &std::sync::Arc<memmap2::Mmap>,
         k: usize,
         scoring: &ExactScoring<'_>,
         snap: &SearchSnapshot<'_>,
@@ -154,15 +175,9 @@ impl CollectionStore {
                 return;
             }
         }
-        let Some(v) = Vectors::read_slot_cow(
-            snap.vsnap,
-            slot as u64,
-            snap.segment_slots,
-            snap.dim,
-            snap.dtype_meta,
-        )
-        .ok()
-        .flatten() else {
+        let Some(v) = Vectors::read_mapped_cow(mapping, local, snap.dim, snap.dtype_meta)
+            .ok()
+            .flatten() else {
             return;
         };
         let dist = crate::distance::distance_with_query_norm(

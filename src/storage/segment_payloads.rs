@@ -153,13 +153,6 @@ impl SegmentPayloadStore {
         store.checkpoint()
     }
 
-    pub fn checkpoint(&self) -> Result<()> {
-        for store in self.stores.read().iter() {
-            store.checkpoint()?;
-        }
-        Ok(())
-    }
-
     /// Rebuild a compacted generation's per-segment payload stores.
     pub fn compact_to(
         &self,

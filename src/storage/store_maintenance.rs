@@ -257,13 +257,16 @@ impl CollectionStore {
     /// concurrent write could enter it before its bytes are fsynced.
     /// `publish_id_trackers` renames it in under the gate.
     fn flush_segment(&self, index: usize, segment_slots: u32, slot_capacity: u64) -> Result<()> {
-        #[cfg(test)]
-        self.segment_flushes.fetch_add(1, AtomicOrdering::Relaxed);
-        let (frontier, start, end) = {
+        let (frontier, persisted, start, end) = {
             let inner = self.inner.read();
             (
                 inner
                     .segment_applied
+                    .get(index)
+                    .copied()
+                    .unwrap_or(inner.meta.last_applied_txn),
+                inner
+                    .segment_persisted
                     .get(index)
                     .copied()
                     .unwrap_or(inner.meta.last_applied_txn),
@@ -272,6 +275,16 @@ impl CollectionStore {
                     as u32,
             )
         };
+        // A segment whose frontier has not advanced since its last flush
+        // holds no new bytes: skip every file write for it. A write racing
+        // this check stays in the WAL and is flushed by a later pass.
+        if frontier <= persisted {
+            let mut inner = self.inner.write();
+            inner.ensure_segment_len(index + 1);
+            return Ok(());
+        }
+        #[cfg(test)]
+        self.segment_flushes.fetch_add(1, AtomicOrdering::Relaxed);
         let data = self.data_arc();
         if let Some(ps) = data.payload_store.load().as_ref().as_ref() {
             ps.checkpoint_segment(index)?;
@@ -611,13 +624,12 @@ impl CollectionStore {
         meta.slot_capacity = new_capacity;
         inner.filter_bitmap.resize(new_capacity as usize);
         inner.payload_indexes.resize(new_capacity as usize);
-        // Capacity change is a rare, natural checkpoint for the payload store's
-        // derived files: it costs O(new slots) once per segment growth instead
-        // of once per point. Failures are non-fatal (the WAL covers replay).
+        // Growth only allocates the new address space; durability of the new
+        // slots comes from the WAL plus the regular checkpoint, so no full
+        // payload sync happens here.
         let ps_guard = data.payload_store.load();
         if let Some(ps) = ps_guard.as_ref().as_ref() {
             let _ = ps.ensure_segments(new_capacity);
-            let _ = ps.checkpoint();
         }
         Ok(())
     }

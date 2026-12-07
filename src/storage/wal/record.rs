@@ -130,6 +130,11 @@ pub enum WalRecord {
 /// Reference-form of a WAL record: data-bearing variants store a blob
 /// reference instead of inline vectors/JSON, so the log carries only the
 /// identity, the version and a pointer to an already-fsynced blob.
+///
+/// The `Inline` variants carry small payloads directly and skip the blob
+/// file entirely. Variants are only ever appended here, never reordered:
+/// postcard numbers them by position, so existing segments keep decoding
+/// under newer binaries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) enum WalRecordOnDisk {
     /// Dense upsert. The blob is a postcard-encoded `WalPoint`.
@@ -169,6 +174,19 @@ pub(super) enum WalRecordOnDisk {
         id: String,
         blob: crate::storage::wal_blobs::BlobRefSpec,
     },
+    /// Dense upsert with a small body. `data` is postcard-encoded `WalPoint`.
+    UpsertInline { id: String, data: Vec<u8> },
+    /// Payload set with a small body. `data` is postcard `Option<String>`.
+    SetPayloadInline {
+        point_id: String,
+        data: Vec<u8>,
+    },
+    /// Named upsert with a small body. `data` is postcard
+    /// `(BTreeMap<String, VectorData>, Option<String>)`.
+    UpsertVectorsInline { id: String, data: Vec<u8> },
+    /// Named patch with a small body. `data` is postcard
+    /// `BTreeMap<String, VectorData>`.
+    PatchNamedVectorsInline { id: String, data: Vec<u8> },
 }
 
 /// On-disk transaction: reference-form records whose data fields point at
@@ -289,6 +307,42 @@ pub(super) fn restore_txn(blobs: &WalBlobs, disk: &WalTxnOnDisk) -> Result<WalTx
             WalRecordOnDisk::Delete { point_id } => WalRecord::Delete {
                 point_id: point_id.clone(),
             },
+            WalRecordOnDisk::UpsertInline { id, data } => {
+                let point: WalPoint = postcard::from_bytes(data)?;
+                if point.id != *id {
+                    return Err(VectorSearchError::CorruptData(format!(
+                        "inline id {} does not match WAL id {id}",
+                        point.id
+                    )));
+                }
+                WalRecord::Upsert { point }
+            }
+            WalRecordOnDisk::SetPayloadInline { point_id, data } => {
+                let payload: Option<String> = postcard::from_bytes(data)?;
+                WalRecord::SetPayload {
+                    point_id: point_id.clone(),
+                    payload,
+                }
+            }
+            WalRecordOnDisk::UpsertVectorsInline { id, data } => {
+                let (vectors, payload): (
+                    BTreeMap<String, crate::types::VectorData>,
+                    Option<String>,
+                ) = postcard::from_bytes(data)?;
+                WalRecord::UpsertVectors {
+                    id: id.clone(),
+                    vectors,
+                    payload,
+                }
+            }
+            WalRecordOnDisk::PatchNamedVectorsInline { id, data } => {
+                let vectors: BTreeMap<String, crate::types::VectorData> =
+                    postcard::from_bytes(data)?;
+                WalRecord::PatchNamedVectors {
+                    id: id.clone(),
+                    vectors,
+                }
+            }
             WalRecordOnDisk::DeleteBatch { point_ids } => WalRecord::DeleteBatch {
                 point_ids: point_ids.clone(),
             },

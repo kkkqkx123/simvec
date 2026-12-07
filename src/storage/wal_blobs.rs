@@ -174,7 +174,9 @@ impl WalBlobs {
         }
         let start = end - buf.len() as u64;
         file.write_all_at(&buf, start)?;
-        file.sync_all()?;
+        // Steady-state shard growth only appends data; a data flush makes
+        // the new bytes durable without paying for metadata sync per batch.
+        file.sync_data()?;
         Ok(refs)
     }
 

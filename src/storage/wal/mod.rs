@@ -105,6 +105,10 @@ const RECORD_ALIGN: u64 = 8;
 /// Record framing: `[u32 len][u32 crc]` before the payload.
 const RECORD_HEADER_LEN: u64 = 8;
 
+/// Data payloads at or below this size travel inside the WAL record itself
+/// instead of the blob file, so small mutations pay a single fsync.
+const INLINE_LIMIT: usize = 1024;
+
 /// Mutable WAL state: the segment directory listing plus the append handle.
 #[derive(Default)]
 struct WalState {

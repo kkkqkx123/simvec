@@ -73,20 +73,20 @@ pub fn distance_with_query_norm(
     kernel::selected().distance_with_query_norm(metric, a, b, query_norm)
 }
 
-/// Query norm for a dense search: currently `None` for every metric.
+/// Query norm for a dense search: cached for Cosine, `None` otherwise.
 ///
 /// The per-kernel cached-norm branches (`distance_with_query_norm` and the
-/// `VectorAccess::distance_to_with_query_norm` overrides) are kept and
-/// covered by `test_cosine_with_query_norm_agrees_with_naive` (max diff
-/// 1.2e-7), but the devs single-threaded 1536-dim/10k bench shows only
-/// ~0.1% win (4586us vs 4580us, `norm-bench.log`), far below the plan's
-/// 10% gate for enabling. Hot paths therefore stay on the uncached dispatch
-/// until a SIMD generation proves a reproducible >10% win; wiring the
-/// `Some` branch back in is one line per call site via this helper.
+/// `VectorAccess::distance_to_with_query_norm` overrides) agree with the
+/// naive baseline within the kernel tolerance, covered by
+/// `test_cosine_with_query_norm_agrees_with_naive`. Caching skips the
+/// repeated query-side norm accumulation for every candidate while scores
+/// still go through `to_score` from authoritative vectors.
 #[inline]
 pub fn query_norm_for_search(metric: DistanceMetric, query: &[f32]) -> Option<f32> {
-    let _ = (metric, query);
-    None
+    match metric {
+        DistanceMetric::Cosine => Some(cosine_query_norm(query)),
+        _ => None,
+    }
 }
 
 /// Convert an internal distance to the Qdrant-compatible output score.

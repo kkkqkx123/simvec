@@ -113,9 +113,10 @@ fn test_checkpoint_flush_runs_without_the_write_lock() {
     assert_eq!(reopened.count(), 8);
 }
 
-/// A checkpoint flushes every segment exactly once: the published tracker
-/// caps its own entries at the frontier its segment already fsynced, so there
-/// is no second pass over the segments a writer touched.
+/// A checkpoint flushes every dirty segment exactly once, and a clean
+/// segment costs no file writes: the published tracker caps its own entries
+/// at the frontier its segment already fsynced, so there is no second pass
+/// over written segments and no rewrite of untouched ones.
 #[test]
 fn test_checkpoint_flushes_each_segment_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -129,21 +130,31 @@ fn test_checkpoint_flushes_each_segment_once() {
     let meta = store.meta();
     let segments = meta.slot_capacity.div_ceil(meta.segment_slots as u64);
     assert!(segments >= 3, "the fixture must span several segments");
+    // Only segments holding slots have new bytes; the empty tail segment
+    // past the slot frontier is clean and costs no file writes.
+    let used = meta.next_slot.div_ceil(meta.segment_slots as u64);
 
     let mut flushes = store.segment_flushes();
     store.checkpoint().unwrap();
     assert_eq!(
         store.segment_flushes() - flushes,
-        segments,
-        "every segment flushes exactly once"
+        used,
+        "every dirty segment flushes exactly once"
     );
 
-    // Nothing was written in between, so the second checkpoint repeats the
-    // same single flush per segment — never a second pass for a race.
+    // Nothing was written in between, so the second checkpoint flushes
+    // nothing: every frontier already equals its persisted mark.
     flushes = store.segment_flushes();
     store.checkpoint().unwrap();
-    assert_eq!(store.segment_flushes() - flushes, segments);
+    assert_eq!(store.segment_flushes() - flushes, 0);
     assert_eq!(store.count(), 12);
+
+    // One more point dirties only its own tail segment.
+    upsert_logged(&store, &point(13, 2));
+    flushes = store.segment_flushes();
+    store.checkpoint().unwrap();
+    assert_eq!(store.segment_flushes() - flushes, 1);
+    assert_eq!(store.count(), 13);
 }
 
 /// Writers racing a checkpoint: the gated publication section only renames and
