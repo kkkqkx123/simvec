@@ -362,6 +362,12 @@ impl ColdIdTracker {
         }
     }
 
+    /// Largest numeric id held by this frozen segment, including retired
+    /// entries, so a greater numeric id is provably absent from it.
+    pub(crate) fn max_numeric(&self) -> Option<u64> {
+        self.numeric.last().map(|&(n, _)| n)
+    }
+
     /// Live slot for `id`, or `None` when the id is unknown or retired.
     /// Numeric lookups never allocate, mirroring the hot map.
     pub(crate) fn find_id(&self, id: &PointId) -> Option<u32> {

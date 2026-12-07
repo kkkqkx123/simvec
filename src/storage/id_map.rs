@@ -50,6 +50,13 @@ impl<V: Copy> IdMap<V> {
         self.uuid.clear();
     }
 
+    /// Bulk-reserve `additional` entries once per batch so a growing map
+    /// does not rehash once per point while ingesting sequentially.
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.numeric.reserve(additional);
+        self.uuid.reserve(additional.min(128));
+    }
+
     /// Whether `id` is present, regardless of its value.
     pub(crate) fn contains_id(&self, id: &PointId) -> bool {
         match id {

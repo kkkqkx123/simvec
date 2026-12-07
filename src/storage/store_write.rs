@@ -188,12 +188,32 @@ impl CollectionStore {
     /// time in log order, which is the only numbering live and replay can
     /// both derive.
     pub(super) fn reserve_slots_locked(&self, inner: &mut StoreInner, ops: &[WalRecord]) {
+        let fresh = ops
+            .iter()
+            .filter(|op| matches!(op, WalRecord::Upsert { .. }))
+            .count();
+        if fresh > 0 {
+            inner.reserved.reserve(fresh);
+            inner.reverse.reserve(fresh);
+            inner.versions.reserve(fresh);
+        }
+        let frozen_max = inner.frozen_numeric_max();
         for op in ops {
             let WalRecord::Upsert { point } = op else {
                 continue;
             };
             let id = PointId::from(point.id.as_str());
-            if inner.contains_id(&id) || inner.reserved.contains_id(&id) {
+            // Numeric ids beyond every frozen segment are provably absent
+            // from cold views; the hot maps alone decide, saving one full
+            // cold scan per fresh point while ingestion is sequential.
+            let known = match &id {
+                PointId::Num(n) if frozen_max.is_some_and(|m| *n > m) => {
+                    inner.reverse.get(&id).is_some()
+                        || inner.reserved.contains_id(&id)
+                }
+                _ => inner.contains_id(&id) || inner.reserved.contains_id(&id),
+            };
+            if known {
                 continue;
             }
             inner.reserved.insert_value(&id, ());
@@ -266,14 +286,21 @@ impl CollectionStore {
             .iter()
             .filter(|op| matches!(op, WalRecord::Upsert { .. }))
             .count();
-        if fresh > 0 {
-            self.ensure_capacity(inner, inner.meta.next_slot + fresh as u64)?;
-        }
         // Versions advance once the batch is applied, so several operations
         // on the same id inside one transaction all take effect. A replay of
         // that transaction later still sees the version and is skipped.
         let mut touched: Vec<PointId> = Vec::new();
         let mut applied_slots: Vec<u32> = Vec::new();
+        if fresh > 0 {
+            self.ensure_capacity(inner, inner.meta.next_slot + fresh as u64)?;
+            inner.reverse.reserve(fresh);
+            inner.versions.reserve(fresh);
+            touched.reserve(fresh);
+            applied_slots.reserve(fresh * 2);
+        }
+        // Frozen views never gain a greater numeric id behind our back, so
+        // sequential fresh ids skip every cold scan below via hot maps alone.
+        let frozen_max = inner.frozen_numeric_max();
         for (applied, op) in ops.iter().enumerate() {
             // A large transaction applies for a long time without settling
             // anything; report progress in chunks so the writer's stall
@@ -292,7 +319,14 @@ impl CollectionStore {
                     let point = point.to_point()?;
                     // An overwrite moves the id to a new slot and tombstones
                     // the old one, so both segments have dirty bytes to flush.
-                    let previous = inner.lookup_slot(&id);
+                    let previous = match &id {
+                        PointId::Num(n)
+                            if frozen_max.is_some_and(|m| *n > m) =>
+                        {
+                            inner.reverse.get(&id)
+                        }
+                        _ => inner.lookup_slot(&id),
+                    };
                     let slot = self.apply_upsert_locked(inner, &point, lsn, previous)?;
                     if let Some(old) = previous {
                         applied_slots.push(old);
@@ -302,6 +336,14 @@ impl CollectionStore {
                 }
                 WalRecord::Delete { point_id } => {
                     let id = PointId::from(point_id.as_str());
+                    // Above-max numerics are absent from every frozen view,
+                    // so a hot miss alone proves there is nothing to delete.
+                    if matches!(&id, PointId::Num(n) if frozen_max.is_some_and(|m| *n > m))
+                        && inner.reverse.get(&id).is_none()
+                    {
+                        touched.push(id);
+                        continue;
+                    }
                     if inner.replaying && stale_for_id(inner, &id, lsn) {
                         continue;
                     }
@@ -313,6 +355,12 @@ impl CollectionStore {
                 WalRecord::DeleteBatch { point_ids } => {
                     for id in point_ids {
                         let id = PointId::from(id.as_str());
+                        if matches!(&id, PointId::Num(n) if frozen_max.is_some_and(|m| *n > m))
+                            && inner.reverse.get(&id).is_none()
+                        {
+                            touched.push(id);
+                            continue;
+                        }
                         if inner.replaying && stale_for_id(inner, &id, lsn) {
                             continue;
                         }

@@ -196,6 +196,13 @@ impl StoreInner {
         self.cold.iter().find_map(|c| c.version_id(id))
     }
 
+    /// Largest numeric id held by any frozen segment, including retired
+    /// entries. A greater numeric id can skip every cold scan: it is
+    /// provably absent from all frozen views, and the hot maps decide alone.
+    pub(super) fn frozen_numeric_max(&self) -> Option<u64> {
+        self.cold.iter().filter_map(|c| c.max_numeric()).max()
+    }
+
     /// Whether `id` is known live in either directory side.
     pub(super) fn contains_id(&self, id: &PointId) -> bool {
         self.reverse.contains_key(id) || self.cold.iter().any(|c| c.find_id(id).is_some())

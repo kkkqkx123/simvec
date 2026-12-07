@@ -562,6 +562,23 @@ impl CollectionStore {
                 }
             }
         }
+        // Bulk inserts arrive in segment-sized batches, so growing exactly to
+        // `needed_slots` would grow and checkpoint on every batch: each growth
+        // checkpoints every payload segment, which is O(segments) fsyncs per
+        // batch and drifts with the collection size. Double the address space
+        // when no byte quota constrains it so growth (and its checkpoint) is
+        // logarithmic; quota checks above still gate on `needed_slots`, and
+        // quota-bound collections keep exact growth.
+        let current = inner.meta.slot_capacity;
+        let seg = inner.meta.segment_slots as u64;
+        let unbounded = inner.meta.max_bytes.is_none() && inner.meta.soft_bytes.is_none();
+        let target = if unbounded && seg > 0 && current > 0 {
+            needed_slots
+                .max(current.saturating_mul(2))
+                .max(current.saturating_add(seg))
+        } else {
+            needed_slots
+        };
         let meta = &mut inner.meta;
         if let Some(cap) = meta.max_points {
             // The cap bounds live points, not the slot address space: a
@@ -578,7 +595,7 @@ impl CollectionStore {
             }
         }
         let data = self.data_arc();
-        data.vectors.grow_to(needed_slots)?;
+        data.vectors.grow_to(target)?;
         let new_capacity = data.vectors.slot_capacity();
         data.keys.grow_to(new_capacity)?;
         if let Some(q) = data.quant.read().as_ref() {
