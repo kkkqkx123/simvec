@@ -548,13 +548,13 @@ impl CollectionStore {
         let generation_rel = format!("{}/g{:020}", generation::GENERATIONS_DIR, generation.id());
         copy(&generation.path(), &generation_rel)?;
         drop(copy);
-        // WAL segments are bound to their first lsn, not to the current
-        // generation id: recording the name as `version` lets an incremental
-        // snapshot reuse an unchanged segment across generation advances.
+        // The log file is copied to its valid prefix and bound to the
+        // current generation id like every other file.
         let wal_dir = self.dir.join("wal");
+        let valid_end = self.wal.valid_range().map(|(_, end)| end).unwrap_or(0);
         let wal_copy = WalCopy {
             root: &wal_dir,
-            tail: self.wal.tail_valid_len(),
+            valid_end,
         };
         copy_snapshot_file(
             &wal_dir,

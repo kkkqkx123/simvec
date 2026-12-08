@@ -175,18 +175,11 @@ pub fn verify_snapshot(dir: &Path) -> Result<SnapshotInfo> {
         )));
     }
     for file in &info.files {
-        // WAL segments carry their first-lsn as the version, so they remain
-        // reusable across generation advances. Every other file is bound to
-        // the generation that published it.
-        let wal_segment_lsn = wal_segment_version(&file.path);
-        if let Some(lsn) = wal_segment_lsn {
-            if file.version != lsn {
-                return Err(VectorSearchError::CorruptData(format!(
-                    "snapshot WAL segment {} is bound to lsn {}, expected {}",
-                    file.path, file.version, lsn
-                )));
-            }
-        } else if file.version != info.generation {
+        // Every file — including the single WAL log — is bound to the
+        // generation that published it. A log that did not change under an
+        // unchanged generation still reuses the base snapshot entry through
+        // the length/checksum match below.
+        if file.version != info.generation {
             return Err(VectorSearchError::CorruptData(format!(
                 "snapshot file {} is bound to generation {}, expected {}",
                 file.path, file.version, info.generation
@@ -218,16 +211,6 @@ pub(crate) fn checked_path(base: &Path, rel: &str) -> Result<PathBuf> {
     Ok(base.join(path))
 }
 
-/// If `rel` names a WAL segment directly under `wal/`, return its first-lsn
-/// (the zero-padded numeric file name). Other paths return `None`.
-fn wal_segment_version(rel: &str) -> Option<u64> {
-    let name = rel.strip_prefix("wal/")?;
-    if name.contains('/') {
-        return None;
-    }
-    name.strip_suffix(".bin")?.parse::<u64>().ok()
-}
-
 /// Stream a file's length and CRC without holding the whole file in memory.
 pub(crate) fn file_checksum(path: &Path) -> Result<(u64, u32)> {
     file_checksum_prefix(path, None)
@@ -235,7 +218,7 @@ pub(crate) fn file_checksum(path: &Path) -> Result<(u64, u32)> {
 
 /// Checksum the first `limit` bytes of `path` (every byte when `None`).
 ///
-/// WAL segments are preallocated, so a snapshot stores only their valid
+/// The log file is preallocated, so a snapshot stores only its valid
 /// prefix; the manifest entry has to describe exactly those bytes.
 pub(crate) fn file_checksum_prefix(path: &Path, limit: Option<u64>) -> Result<(u64, u32)> {
     let mut file = File::open(path)?;
@@ -294,18 +277,14 @@ pub fn restore_snapshot(src: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result
 
 /// How the WAL subtree is copied into a snapshot.
 pub(crate) struct WalCopy<'a> {
-    /// Directory being walked. Only its direct children are treated as
-    /// segments; everything below stays generation-bound.
+    /// Directory being walked. Only `log.bin` gets log treatment; every
+    /// other file stays generation-bound.
     pub(crate) root: &'a Path,
-    /// Tail segment name and its valid byte length.
-    pub(crate) tail: Option<(u64, u64)>,
-}
-
-/// Preallocation scratch inside `wal/`: a full-capacity hole consumed by the
-/// next rollover and rebuilt on demand. `.spare.tmp` is its half-written
-/// precursor.
-fn is_wal_scratch(name: &str) -> bool {
-    name == ".spare" || name == ".spare.tmp"
+    /// Valid frontier of the single log file: the copy is limited to this
+    /// valid prefix, the rest is preallocated slack (or a torn tail) that
+    /// replay treats as the end of the log. `CollectionStore::open`
+    /// extends a short log back to capacity.
+    pub(crate) valid_end: u64,
 }
 
 /// Output accumulator for one snapshot copy pass: the manifest rows plus
@@ -328,13 +307,9 @@ pub(crate) fn copy_snapshot_file(
 ) -> Result<()> {
     if src.is_dir() {
         std::fs::create_dir_all(dest_root.join(rel))?;
-        let skip_scratch = wal.is_some_and(|wal| src == wal.root);
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if skip_scratch && is_wal_scratch(&name) {
-                continue;
-            }
             let child = if rel.is_empty() {
                 name
             } else {
@@ -344,28 +319,18 @@ pub(crate) fn copy_snapshot_file(
         }
         return Ok(());
     }
-    // A WAL segment directly under `wal/` is named by its first lsn. Bind its
-    // manifest version to that lsn instead of the generation id so unchanged
-    // segments stay reusable across generation advances. Other wal files
-    // (`acked-lsn`) stay bound to the generation.
-    let segment = wal
-        .filter(|wal| src.parent() == Some(wal.root))
-        .and_then(|_| {
-            src.file_name()?
-                .to_str()?
-                .strip_suffix(".bin")?
-                .parse::<u64>()
-                .ok()
-        });
-    let version = segment.unwrap_or(version);
-    // The tail segment is copied to its valid prefix: the rest is
-    // preallocated slack, which replay treats as the end of the log.
-    // `CollectionStore::open` extends a short tail back to capacity.
-    let limit = segment.and_then(|segment| {
-        wal.and_then(|wal| wal.tail)
-            .filter(|(tail, _)| *tail == segment)
-            .map(|(_, valid)| valid)
-    });
+    // The single log file is copied to its valid prefix: the rest is
+    // preallocated slack (or a torn tail), which replay treats as the end
+    // of the log. `CollectionStore::open` extends a short log back to
+    // capacity. Like every other file it is bound to the generation id:
+    // unchanged content under an unchanged generation reuses the base
+    // snapshot's hard link.
+    let limit = wal
+        .filter(|wal| {
+            src.parent() == Some(wal.root)
+                && src.file_name().is_some_and(|name| name == "log.bin")
+        })
+        .map(|wal| wal.valid_end);
     let target = dest_root.join(rel);
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;

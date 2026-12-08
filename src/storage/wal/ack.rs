@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
-use super::segment::sync_dir;
+use super::file::sync_dir;
 use crate::error::Result;
 
 /// Durable watermark: every transaction at or below this lsn is already

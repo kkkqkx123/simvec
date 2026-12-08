@@ -1,10 +1,12 @@
+use std::fs::OpenOptions;
+use std::path::Path;
+
+use memmap2::MmapMut;
+
 use super::record::{record_total_len, WalPoint, WalTxnOnDisk};
-use super::segment::{map_segment, segment_path};
 use super::*;
 use crate::error::VectorSearchError;
 use crate::types::{PointId, VectorPoint};
-use std::collections::BTreeMap;
-use std::io::Write;
 
 fn txn(id: u64, point_id: u64) -> WalTxn {
     WalTxn {
@@ -32,15 +34,36 @@ fn big_txn(id: u64, point_id: u64) -> WalTxn {
     }
 }
 
-fn wal(dir: &Path) -> Wal {
+fn open_wal(dir: &Path) -> Wal {
     Wal::open_or_create(dir, DEFAULT_SEGMENT_BYTES).unwrap()
+}
+
+/// Append `n` transactions with contiguous ids; returns the id sequence.
+fn append_many(wal: &Wal, n: u64) -> Vec<u64> {
+    let mut ids = Vec::new();
+    for id in 1..=n {
+        wal.append(&txn(id, id * 10)).unwrap();
+        ids.push(id);
+    }
+    ids
+}
+
+fn flip_byte(path: &Path, offset: usize) {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut mmap = unsafe { MmapMut::map_mut(&file).unwrap() };
+    mmap[offset] ^= 0xFF;
+    mmap.flush().unwrap();
 }
 
 #[test]
 fn test_append_replay_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
-    let wal = wal(&path);
+    let wal = open_wal(&path);
     wal.append(&txn(1, 10)).unwrap();
     wal.append(&txn(2, 20)).unwrap();
     wal.append(&WalTxn {
@@ -66,27 +89,20 @@ fn test_append_replay_roundtrip() {
 fn test_replay_ignores_truncated_tail() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
-    let wal = wal(&path);
+    let wal = open_wal(&path);
     wal.append(&txn(1, 10)).unwrap();
 
     // Corrupt the tail: flip a payload byte of the last record so its
     // checksum no longer matches. The replay must stop after the valid
     // prefix instead of applying torn data.
-    let segment = segment_path(&path, 1);
-    let valid = wal.active_valid_len_for_test().unwrap();
-    {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&segment)
-            .unwrap();
-        let mut mmap = unsafe { MmapMut::map_mut(&file).unwrap() };
-        let last = (valid - 1) as usize;
-        mmap[last] ^= 0xFF;
-        mmap.flush().unwrap();
-    }
+    let log = wal.wal_file_path();
+    let valid = wal.valid_end_for_test().unwrap();
+    flip_byte(&log, (valid - 1) as usize);
 
     let mut seen = Vec::new();
+    // Reopen so the open walk re-establishes the frontier past the damage.
+    drop(wal);
+    let wal = open_wal(&path);
     let last = wal
         .replay(|t| {
             seen.push(t.txn_id);
@@ -101,15 +117,15 @@ fn test_replay_ignores_truncated_tail() {
 fn test_appends_after_a_torn_tail_are_replayed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
-    let first = wal(&path);
+    let first = open_wal(&path);
     first.append(&txn(1, 10)).unwrap();
-    let valid = first.active_valid_len_for_test().unwrap();
+    let valid = first.valid_end_for_test().unwrap();
     {
-        let segment = segment_path(&path, 1);
+        let log = first.wal_file_path();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(&segment)
+            .open(&log)
             .unwrap();
         let mut mmap = unsafe { MmapMut::map_mut(&file).unwrap() };
         mmap[valid as usize] = 0xFF;
@@ -117,12 +133,12 @@ fn test_appends_after_a_torn_tail_are_replayed() {
     }
     drop(first);
 
-    let recovered = wal(&path);
+    let recovered = open_wal(&path);
     assert_eq!(recovered.replay(|_| Ok(())).unwrap(), 1);
     recovered.append(&txn(2, 20)).unwrap();
     drop(recovered);
 
-    let reopened = wal(&path);
+    let reopened = open_wal(&path);
     let (txns, last) = reopened.read_all_from(0).unwrap();
     assert_eq!(last, 2);
     assert_eq!(
@@ -132,23 +148,22 @@ fn test_appends_after_a_torn_tail_are_replayed() {
 }
 
 #[test]
-fn test_torn_tail_does_not_survive_a_rollover() {
+fn test_stale_bytes_past_the_frontier_are_overwritten() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
-    let first = wal(&path);
+    let first = open_wal(&path);
     first.append(&txn(1, 10)).unwrap();
-    // Extend the file past the valid prefix and plant a torn record
-    // there. A reopen learns the valid prefix; the next append must
-    // build on that prefix *before* closing the segment, or the stale
-    // bytes become a corrupt middle segment on the following reopen.
-    let valid = first.active_valid_len_for_test().unwrap();
+    // Extend the file past the valid prefix and plant a torn record there.
+    // A reopen learns the frontier; the next append must build on that
+    // frontier, and the stale bytes must never replay.
+    let valid = first.valid_end_for_test().unwrap();
     {
-        use std::io::{Seek, SeekFrom};
-        let segment = segment_path(&path, 1);
+        use std::io::{Seek, SeekFrom, Write};
+        let log = first.wal_file_path();
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(&segment)
+            .open(&log)
             .unwrap();
         file.set_len(valid + 16).unwrap();
         file.seek(SeekFrom::Start(valid)).unwrap();
@@ -175,27 +190,20 @@ fn test_torn_tail_does_not_survive_a_rollover() {
 fn test_replay_stops_at_checksum_mismatch() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
-    let wal = wal(&path);
+    let wal = open_wal(&path);
     wal.append(&txn(1, 10)).unwrap();
     wal.append(&txn(2, 20)).unwrap();
 
     // Flip one payload byte of the second record: the length prefix still
-    // parses but the checksum no longer matches, so the replay must stop
-    // after the first record instead of applying torn data.
-    let segment = segment_path(&path, 1);
-    let file_len = wal.active_valid_len_for_test().unwrap();
-    {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&segment)
-            .unwrap();
-        let mut mmap = unsafe { MmapMut::map_mut(&file).unwrap() };
-        let last = (file_len - 1) as usize;
-        mmap[last] ^= 0xFF;
-        mmap.flush().unwrap();
-    }
+    // parses but the checksum no longer matches. The second record is at the
+    // frontier, so the replay stops after the first instead of applying torn
+    // data.
+    let log = wal.wal_file_path();
+    let file_len = wal.valid_end_for_test().unwrap();
+    flip_byte(&log, (file_len - 1) as usize);
 
+    drop(wal);
+    let wal = open_wal(&path);
     let mut seen = Vec::new();
     let last = wal
         .replay(|t| {
@@ -211,20 +219,24 @@ fn test_replay_stops_at_checksum_mismatch() {
 fn test_truncate_then_replay_empty() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
-    let wal = wal(&path);
+    let wal = open_wal(&path);
     wal.append(&txn(7, 10)).unwrap();
     wal.truncate().unwrap();
     let last = wal.replay(|_| Ok(())).unwrap();
     assert_eq!(last, 0);
-    assert!(wal.segment_names().is_empty());
+    assert!(wal.valid_range().is_none(), "the wiped log has no window");
     assert_eq!(wal.appended_bytes(), 0);
+    // The next append recreates the file.
+    wal.append(&txn(8, 80)).unwrap();
+    assert!(wal.valid_range().is_some());
+    assert_eq!(wal.replay(|_| Ok(())).unwrap(), 8);
 }
 
 #[test]
 fn test_replay_double_apply_is_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
-    let wal = wal(&path);
+    let wal = open_wal(&path);
     let t = txn(1, 10);
     wal.append(&t).unwrap();
     wal.append(&t).unwrap();
@@ -242,7 +254,7 @@ fn test_replay_double_apply_is_idempotent() {
 fn test_compact_checkpoint_replayable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
-    let wal = wal(&path);
+    let wal = open_wal(&path);
     wal.append(&txn(1, 10)).unwrap();
     wal.append(&WalTxn {
         txn_id: 2,
@@ -263,22 +275,15 @@ fn test_compact_checkpoint_replayable() {
 }
 
 #[test]
-fn test_segments_roll_over_and_replay_in_order() {
+fn test_file_grows_and_replays_in_order() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
-    // Small segments force a rollover every couple of transactions.
+    // A tiny capacity forces growth every couple of transactions.
     let wal = Wal::open_or_create(&path, 128).unwrap();
-    let ids = append_until_segments(&wal, 2);
-    let names = wal.segment_names();
-    assert!(
-        names.len() > 1,
-        "the log must have rolled over, got {names:?}"
-    );
-    assert_eq!(names[0], 1, "first segment is named after its first txn");
-    assert!(
-        names.windows(2).all(|pair| pair[0] < pair[1]),
-        "segment names must ascend: {names:?}"
-    );
+    let ids = append_many(&wal, 9);
+    let (start, end) = wal.valid_range().unwrap();
+    assert!(end - start > 128, "the log must have grown, got [{start}, {end})");
+    assert_eq!(wal.wal_file_path(), path.join("log.bin"));
 
     let mut seen = Vec::new();
     let last = wal
@@ -288,12 +293,12 @@ fn test_segments_roll_over_and_replay_in_order() {
         })
         .unwrap();
     assert_eq!(last, *ids.last().unwrap());
-    assert_eq!(seen, ids, "replay follows segment order");
+    assert_eq!(seen, ids, "replay follows log order");
 
-    // A reopen must find the same log through the directory listing.
+    // A reopen finds the same log and frontier through the header.
     drop(wal);
     let reopened = Wal::open_or_create(&path, 128).unwrap();
-    assert_eq!(reopened.segment_names(), names);
+    assert_eq!(reopened.valid_range(), Some((start, end)));
     assert!(reopened.appended_bytes() > 0);
     let mut count = 0;
     assert_eq!(
@@ -309,53 +314,30 @@ fn test_segments_roll_over_and_replay_in_order() {
 }
 
 #[test]
-fn test_missing_wal_segment_is_reported() {
+fn test_batch_bigger_than_the_file_grows_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
     let wal = Wal::open_or_create(&path, 128).unwrap();
-    let ids = append_until_segments(&wal, 3);
-    let names = wal.segment_names();
-    assert!(names.len() >= 3, "need several segments, got {names:?}");
-    // The untouched log must be valid; only the removed segment should
-    // trigger the continuity check.
-    assert_eq!(wal.replay(|_| Ok(())).unwrap(), *ids.last().unwrap());
-    drop(wal);
-
-    let missing = names[names.len() / 2];
-    std::fs::remove_file(segment_path(&path, missing)).unwrap();
-    let reopened = Wal::open_or_create(&path, 128).unwrap();
-    let err = reopened.replay(|_| Ok(())).unwrap_err();
-    assert!(
-        err.to_string().contains("not contiguous"),
-        "unexpected error: {err}"
-    );
+    wal.append(&big_txn(1, 7)).unwrap();
+    let (start, end) = wal.valid_range().unwrap();
+    assert!(end - start > 128, "a big batch must grow a tiny log");
+    assert_eq!(wal.replay(|_| Ok(())).unwrap(), 1);
 }
 
 #[test]
-fn test_truncate_through_removes_only_covered_segments() {
+fn test_truncate_through_advances_the_window() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
     let wal = Wal::open_or_create(&path, 128).unwrap();
-    let ids = append_until_segments(&wal, 3);
-    let names = wal.segment_names();
-    assert!(names.len() >= 3, "need several segments, got {names:?}");
-    // Highest lsn the log holds is learned by replay.
+    let ids = append_many(&wal, 6);
     assert_eq!(wal.replay(|_| Ok(())).unwrap(), *ids.last().unwrap());
     let before = wal.appended_bytes();
 
-    // A water mark at the second segment's first lsn keeps it and
-    // everything after it, and drops only the first segment.
-    let watermark = names[1];
-    wal.truncate_through(watermark.saturating_sub(1)).unwrap();
-    let kept = wal.segment_names();
-    assert!(
-        !kept.contains(&names[0]),
-        "the fully covered head segment must be unlinked"
-    );
-    assert!(
-        kept.contains(&names[1]),
-        "a segment that straddles the water mark stays"
-    );
+    // A water mark at the third transaction keeps it and everything after
+    // it, and drops the first two records from the window.
+    wal.truncate_through(3).unwrap();
+    let (start, _) = wal.valid_range().unwrap();
+    assert!(start > LOG_HEADER_LEN, "covered records must leave the window");
     assert!(wal.appended_bytes() < before);
 
     // Every surviving record is still replayable and ordered.
@@ -365,74 +347,120 @@ fn test_truncate_through_removes_only_covered_segments() {
         Ok(())
     })
     .unwrap();
-    assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(seen, vec![4, 5, 6]);
     assert_eq!(*seen.last().unwrap(), *ids.last().unwrap());
+
+    // Truncating nothing keeps the window.
+    let window = wal.valid_range().unwrap();
+    wal.truncate_through(0).unwrap();
+    assert_eq!(wal.valid_range().unwrap(), window);
 }
 
 #[test]
-fn test_truncate_through_keeps_a_segment_that_will_not_unlink() {
+fn test_truncate_through_drops_the_tail_when_fully_covered() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal");
+    let wal = open_wal(&path);
+    wal.append(&txn(1, 1)).unwrap();
+    wal.append(&txn(2, 2)).unwrap();
+
+    wal.truncate_through(2).unwrap();
+    let (start, end) = wal.valid_range().unwrap();
+    assert_eq!(start, end, "a checkpoint covering the whole log empties it");
+    assert_eq!(wal.appended_bytes(), 0);
+    // Appending after a full truncation keeps working.
+    wal.append(&txn(3, 3)).unwrap();
+    assert_eq!(wal.replay(|_| Ok(())).unwrap(), 3);
+}
+
+#[test]
+fn test_compaction_bounds_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
     let wal = Wal::open_or_create(&path, 128).unwrap();
-    let ids = append_until_segments(&wal, 3);
-    assert_eq!(wal.replay(|_| Ok(())).unwrap(), *ids.last().unwrap());
-    let names = wal.segment_names();
-    // Replace the covered head segment with a directory of the same name:
-    // `remove_file` then fails with EISDIR, which is the error path this
-    // test is about (a permission failure behaves the same way).
-    let head = segment_path(&path, names[0]);
-    std::fs::remove_file(&head).unwrap();
-    std::fs::create_dir(&head).unwrap();
-
-    let err = wal.truncate_through(u64::MAX).expect_err("must report it");
-    assert!(!err.to_string().is_empty(), "{err}");
-
-    // The registry must still name every segment that is still there. If
-    // it dropped the failed one, `active` would point at an unlisted
-    // segment and the next append would panic on
-    // `expect("active segment is listed")`.
-    let kept = wal.segment_names();
+    append_many(&wal, 12);
+    let grown = wal.valid_range().unwrap().1;
+    assert!(grown > 128, "the log must have grown first");
+    // Cover everything: garbage dominates the file, so the truncate
+    // compacts it back near the live window instead of letting it grow
+    // without bound.
+    wal.truncate_through(u64::MAX).unwrap();
+    let (start, end) = wal.valid_range().unwrap();
+    assert_eq!((start, end), (LOG_HEADER_LEN, LOG_HEADER_LEN));
+    let file_len = std::fs::metadata(path.join("log.bin")).unwrap().len();
     assert!(
-        kept.contains(&names[0]),
-        "a segment that would not unlink must stay listed: {kept:?}"
+        file_len < grown,
+        "compaction must reclaim the file: {file_len} < {grown}"
     );
-    for name in &kept {
-        assert!(
-            segment_path(&path, *name).exists(),
-            "{name} is listed but missing on disk"
-        );
-    }
-    // The log stays usable after the failed unlink.
-    wal.append(&txn(99, 990)).unwrap();
-    assert!(wal.segment_names().len() > kept.len());
+    assert_eq!(wal.replay(|_| Ok(())).unwrap(), 0);
+    // The compacted log keeps serving appends and replays.
+    wal.append(&txn(13, 130)).unwrap();
+    let (txns, last) = wal.read_all_from(0).unwrap();
+    assert_eq!(last, 13);
+    assert_eq!(txns.len(), 1);
 }
 
 #[test]
-fn test_open_tolerates_an_empty_tail_segment() {
+fn test_compact_staging_leftover_is_removed_at_open() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
-    // Large enough that the follow-up append does not roll over: a
-    // rollover would seal the damaged segment, and a middle segment has
-    // stricter replay rules than the tail.
-    let capacity = 1 << 20;
-    let segment = {
-        let wal = Wal::open_or_create(&path, capacity).unwrap();
+    let wal = open_wal(&path);
+    wal.append(&txn(1, 10)).unwrap();
+    drop(wal);
+    // A crash between the staging copy and the atomic rename leaves the
+    // staging file behind. It must never open as a log.
+    std::fs::write(path.join("log.compact-tmp"), vec![0xFFu8; 64]).unwrap();
+    let reopened = open_wal(&path);
+    assert!(!path.join("log.compact-tmp").exists());
+    assert_eq!(reopened.replay(|_| Ok(())).unwrap(), 1);
+}
+
+#[test]
+fn test_open_tolerates_a_short_log_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal");
+    // A snapshot copies only the valid prefix; open extends it back.
+    let valid_end = {
+        let wal = Wal::open_or_create(&path, 1 << 20).unwrap();
         wal.append(&txn(1, 10)).unwrap();
-        segment_path(&path, wal.segment_names()[0])
+        wal.valid_end_for_test().unwrap()
     };
-    // A crash between creating the segment and writing its header leaves
-    // an empty file.
+    let log = path.join("log.bin");
+    let full = std::fs::read(&log).unwrap();
+    std::fs::write(&log, &full[..valid_end as usize]).unwrap();
+
+    let wal = Wal::open_or_create(&path, 1 << 20).expect("a short log is not corruption");
+    assert_eq!(wal.replay(|_| Ok(())).unwrap(), 1);
+    // The mapping covers the capacity again and appends work.
+    wal.append(&txn(2, 20)).unwrap();
+    let mut seen = Vec::new();
+    wal.replay(|t| {
+        seen.push(t.txn_id);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, vec![1, 2]);
+}
+
+#[test]
+fn test_open_tolerates_an_unheaded_log_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal");
+    // A crash between file creation and header write leaves an empty file.
+    std::fs::create_dir_all(&path).unwrap();
     std::fs::OpenOptions::new()
         .write(true)
-        .open(&segment)
+        .create(true)
+        .truncate(true)
+        .open(path.join("log.bin"))
         .unwrap()
         .set_len(0)
         .unwrap();
 
-    let wal = Wal::open_or_create(&path, capacity).expect("an empty tail is not corruption");
+    let wal = Wal::open_or_create(&path, 1 << 20).expect("an empty log is not corruption");
     assert_eq!(wal.replay(|_| Ok(())).unwrap(), 0);
     assert_eq!(wal.appended_bytes(), 0);
-    // The mapping exists and the header is rewritten on the next append.
+    // The header is rewritten on the next append.
     wal.append(&txn(2, 20)).unwrap();
     let mut seen = Vec::new();
     wal.replay(|t| {
@@ -459,8 +487,8 @@ fn test_acked_replay_skips_checkpointed_prefix() {
     assert_eq!(last, 3);
     assert_eq!(txns.iter().map(|t| t.txn_id).collect::<Vec<_>>(), vec![3]);
 
-    // The watermark survives reopen, so a resurrected old segment is
-    // skipped on the next recovery too.
+    // The watermark survives reopen, so covered records are skipped on the
+    // next recovery too.
     drop(wal);
     let reopened = Wal::open_or_create(&path, DEFAULT_SEGMENT_BYTES).unwrap();
     assert_eq!(reopened.acked_lsn(), 2);
@@ -475,31 +503,10 @@ fn test_acked_replay_skips_checkpointed_prefix() {
 }
 
 #[test]
-fn test_truncate_through_drops_the_tail_when_fully_covered() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("wal");
-    let wal = wal(&path);
-    wal.append(&txn(1, 1)).unwrap();
-    wal.append(&txn(2, 2)).unwrap();
-    assert_eq!(wal.segment_names().len(), 1);
-
-    wal.truncate_through(2).unwrap();
-    assert!(
-        wal.segment_names().is_empty(),
-        "a checkpoint covering the whole log empties it"
-    );
-    assert_eq!(wal.appended_bytes(), 0);
-    // The retired segment is replaced by a fresh one on the next append.
-    wal.append(&txn(3, 3)).unwrap();
-    assert_eq!(wal.segment_names(), vec![3]);
-    assert_eq!(wal.replay(|_| Ok(())).unwrap(), 3);
-}
-
-#[test]
 fn test_ack_belongs_to_one_generation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
-    let first = wal(&path);
+    let first = open_wal(&path);
     first.bind_generation(7);
     first.append(&txn(1, 10)).unwrap();
     first.truncate_through(1).unwrap();
@@ -507,7 +514,7 @@ fn test_ack_belongs_to_one_generation() {
     assert_eq!(first.acked_lsn(), 1);
     drop(first);
 
-    let reopened = wal(&path);
+    let reopened = open_wal(&path);
     assert_eq!(reopened.ack_generation(), 7);
     assert_eq!(reopened.acked_lsn(), 0, "unbound store cannot use the ack");
     reopened.bind_generation(8);
@@ -521,30 +528,18 @@ fn test_ack_belongs_to_one_generation() {
 }
 
 #[test]
-fn test_corrupt_middle_segment_is_reported() {
+fn test_damage_behind_the_frontier_is_corrupt() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
     let wal = Wal::open_or_create(&path, 128).unwrap();
-    append_until_segments(&wal, 2);
-    let names = wal.segment_names();
-    assert!(names.len() >= 2, "need several segments, got {names:?}");
+    append_many(&wal, 4);
     drop(wal);
 
-    // Corrupt the first segment while later segments still follow it: the
-    // replay cannot treat that as a torn tail, because the log evidently
-    // continues behind it.
-    let segment = segment_path(&path, names[0]);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&segment)
-        .unwrap();
-    let mut mmap = unsafe { MmapMut::map_mut(&file).unwrap() };
-    // Flip a byte inside the first record's payload: the length prefix
-    // still parses but the chained CRC no longer matches.
-    mmap[(SEG_HEADER_LEN + RECORD_HEADER_LEN) as usize] ^= 0xFF;
-    mmap.flush().unwrap();
-    drop(mmap);
+    // Corrupt the first record while later records still follow it: the log
+    // evidently continues behind the damage, so this is bit rot, not a torn
+    // tail, and must surface as CorruptData.
+    let log = path.join("log.bin");
+    flip_byte(&log, (LOG_HEADER_LEN + RECORD_HEADER_LEN) as usize);
 
     let wal = Wal::open_or_create(&path, 128).unwrap();
     let error = wal.replay(|_| Ok(())).unwrap_err();
@@ -554,69 +549,22 @@ fn test_corrupt_middle_segment_is_reported() {
     );
 }
 
-/// Append until the log holds at least `wanted` segments; returns the
-/// committed lsn sequence. Encoding-size agnostic: rollover timing
-/// depends on the framed record size, so tests grow the log instead of
-/// assuming a fixed batch count per segment.
-fn append_until_segments(wal: &Wal, wanted: usize) -> Vec<u64> {
-    let mut id = 0u64;
-    while wal.segment_names().len() < wanted {
-        id += 1;
-        assert!(id < 100, "rollover never happened");
-        wal.append(&txn(id, id * 10)).unwrap();
-    }
-    (1..=id).collect()
-}
-
 #[test]
-fn test_rollover_reuses_prebuilt_spare() {
+fn test_header_checksum_mismatch_is_corrupt() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
-    // A spare is prebuilt after the first segment is created.
-    let wal = Wal::open_or_create(&path, 128).unwrap();
-    let ids = append_until_segments(&wal, 2);
-    assert!(wal.segment_names().len() > 1);
-    assert!(
-        path.join(SPARE_NAME).exists(),
-        "a spare segment must be prebuilt after a rollover"
-    );
-    let mut seen = Vec::new();
-    let last = wal
-        .replay(|t| {
-            seen.push(t.txn_id);
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(last, *ids.last().unwrap());
-    assert_eq!(seen, ids);
-}
-
-#[test]
-fn test_header_first_lsn_mismatch_is_corrupt() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("wal");
-    let wal = wal(&path);
+    let wal = open_wal(&path);
     wal.append(&txn(5, 10)).unwrap();
     drop(wal);
 
-    // Rewrite the header's first-lsn so it disagrees with the file name.
-    let segment = segment_path(&path, 5);
-    {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&segment)
-            .unwrap();
-        let mut mmap = unsafe { MmapMut::map_mut(&file).unwrap() };
-        mmap[12..20].copy_from_slice(&99u64.to_le_bytes());
-        mmap.flush().unwrap();
-    }
+    // Flip a byte of the valid-start window: the header checksum no longer
+    // matches, so open must fail closed instead of guessing the window.
+    flip_byte(&path.join("log.bin"), 12);
 
-    let wal = Wal::open_or_create(&path, DEFAULT_SEGMENT_BYTES).unwrap();
-    let error = wal.replay(|_| Ok(())).unwrap_err();
+    let error = Wal::open_or_create(&path, DEFAULT_SEGMENT_BYTES).unwrap_err();
     assert!(
         matches!(error, VectorSearchError::CorruptData(_)),
-        "header/name disagreement must be CorruptData, got {error:?}"
+        "a torn header must be CorruptData, got {error:?}"
     );
 }
 
@@ -625,43 +573,42 @@ fn test_mapped_records_match_replay_order() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
     let wal = Wal::open_or_create(&path, 128).unwrap();
-    let ids = append_until_segments(&wal, 2);
-    // Walk every segment mapping directly and check that framed records
-    // decode to the next lsn in log order.
+    let ids = append_many(&wal, 5);
+    // Walk the log mapping directly and check that framed records decode to
+    // the next lsn in log order.
+    let mapped = unsafe {
+        memmap2::Mmap::map(&std::fs::File::open(path.join("log.bin")).unwrap())
+    }
+    .unwrap();
     let mut expected = 1u64;
-    for name in wal.segment_names() {
-        let mmap = map_segment(&segment_path(&path, name))
-            .unwrap()
-            .expect("segment has a header");
-        let mut offset = SEG_HEADER_LEN as usize;
-        while offset + RECORD_HEADER_LEN as usize <= mmap.len() {
-            let record_len =
-                u32::from_le_bytes(mmap[offset..offset + 4].try_into().expect("len slice"));
-            if record_len == 0 {
-                break;
-            }
-            let framed = record_total_len(record_len as usize) as usize;
-            let txn: WalTxnOnDisk = postcard::from_bytes(
-                &mmap[offset + RECORD_HEADER_LEN as usize
-                    ..offset + RECORD_HEADER_LEN as usize + record_len as usize],
-            )
-            .unwrap();
-            assert_eq!(txn.txn_id, expected, "record index order");
-            expected += 1;
-            offset += framed;
-        }
+    let mut offset = LOG_HEADER_LEN;
+    let (start, end) = wal.valid_range().unwrap();
+    assert_eq!(start, LOG_HEADER_LEN);
+    while offset < end {
+        let record_len =
+            u32::from_le_bytes(mapped[offset as usize..offset as usize + 4].try_into().unwrap());
+        assert!(record_len != 0);
+        let framed = record_total_len(record_len as usize) as u64;
+        let txn: WalTxnOnDisk = postcard::from_bytes(
+            &mapped[offset as usize + RECORD_HEADER_LEN as usize
+                ..offset as usize + RECORD_HEADER_LEN as usize + record_len as usize],
+        )
+        .unwrap();
+        assert_eq!(txn.txn_id, expected, "record index order");
+        expected += 1;
+        offset += framed;
     }
     assert_eq!(expected, ids.len() as u64 + 1);
 }
 
-/// A large WAL record carries its vector inline in the segment itself.
+/// A large WAL record carries its vector inline in the log itself.
 /// Replay restores the full point from the single durable write.
 #[test]
 fn test_reference_form_wal_restores_inline_point() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
     let wal = Wal::open_or_create(&path, DEFAULT_SEGMENT_BYTES).unwrap();
-    // A 400-wide vector travels inside the segment; no sidecar file exists.
+    // A 400-wide vector travels inside the log; no sidecar file exists.
     wal.append(&big_txn(1, 7)).unwrap();
     assert!(no_sidecar_files(&path));
 
@@ -714,62 +661,6 @@ fn test_small_payloads_inline_without_blob_shard() {
     assert_eq!(payloads, vec![Some("{\"a\":1}".to_string())]);
 }
 
-/// The size estimator is a strict upper bound on the framed encoding, so a
-/// rollover decision made from it can only fire early, never late.
-#[test]
-fn test_estimate_bounds_final_encoding() {
-    use super::append::estimate_txn_len;
-    use super::record::WalRecordOnDisk;
-    use crate::types::VectorData;
-    use std::collections::BTreeMap;
-
-    let mut spaces = BTreeMap::new();
-    spaces.insert("v".to_string(), VectorData::dense(vec![1.0; 8]));
-    let ops = vec![
-        WalRecordOnDisk::Upsert {
-            id: "hello".to_string(),
-            point: WalPoint::from_point(&VectorPoint::new(
-                PointId::Num(1),
-                vec![1.0; 8],
-            ))
-            .unwrap(),
-        },
-        WalRecordOnDisk::SetPayload {
-            point_id: "world".to_string(),
-            payload: Some("x".to_string()),
-        },
-        WalRecordOnDisk::UpsertVectors {
-            id: "nv".to_string(),
-            vectors: spaces.clone(),
-            payload: None,
-        },
-        WalRecordOnDisk::PatchNamedVectors {
-            id: "np".to_string(),
-            vectors: spaces.clone(),
-        },
-        WalRecordOnDisk::Delete {
-            point_id: "d".to_string(),
-        },
-        WalRecordOnDisk::DeleteBatch {
-            point_ids: vec!["a".to_string(), "bb".to_string()],
-        },
-        WalRecordOnDisk::Compact,
-        WalRecordOnDisk::Quantize,
-        WalRecordOnDisk::DeletePayloadKeys {
-            point_id: "e".to_string(),
-            keys: vec!["x".to_string()],
-        },
-        WalRecordOnDisk::SetPayloadField {
-            point_id: "f".to_string(),
-            key: "k".to_string(),
-            value: "v".to_string(),
-        },
-    ];
-    let txn = WalTxnOnDisk { txn_id: 42, ops };
-    let actual = postcard::to_stdvec(&txn).unwrap();
-    assert!(estimate_txn_len(42, &txn.ops) >= record_total_len(actual.len()));
-}
-
 fn no_sidecar_files(dir: &Path) -> bool {
     std::fs::read_dir(dir).unwrap().filter_map(|entry| entry.ok()).all(|entry| {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -777,24 +668,24 @@ fn no_sidecar_files(dir: &Path) -> bool {
     })
 }
 
-/// Corrupting a WAL segment payload must be CorruptData:
+/// Corrupting a WAL record behind the frontier must be CorruptData:
 /// replay never silently substitutes an empty or stale vector.
 #[test]
 fn test_corrupt_record_is_reported() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
     let wal = Wal::open_or_create(&path, 128).unwrap();
-    append_until_segments(&wal, 2);
-    let names = wal.segment_names();
+    append_many(&wal, 2);
     drop(wal);
 
-    // Corrupt the first segment while a later segment follows it: the replay
+    // Corrupt the first record while a later record follows it: the replay
     // cannot treat that as a torn tail, so it must surface CorruptData.
-    let segment = segment_path(&path, names[0]);
-    let mut bytes = std::fs::read(&segment).unwrap();
-    let target = (SEG_HEADER_LEN as usize + RECORD_HEADER_LEN as usize).min(bytes.len() - 1);
+    let log = path.join("log.bin");
+    let mut bytes = std::fs::read(&log).unwrap();
+    let target =
+        (LOG_HEADER_LEN as usize + RECORD_HEADER_LEN as usize).min(bytes.len() - 1);
     bytes[target] ^= 0xFF;
-    std::fs::write(&segment, bytes).unwrap();
+    std::fs::write(&log, bytes).unwrap();
 
     let wal = Wal::open_or_create(&path, 128).unwrap();
     let error = wal.replay(|_| Ok(())).unwrap_err();

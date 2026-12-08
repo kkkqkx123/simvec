@@ -1,141 +1,101 @@
-//! `wal/` — segmented append-only transaction log per collection.
+//! `wal/` — single-file append-only transaction log per collection.
 //!
-//! The log is a directory of segment files named after the first `txn_id`
-//! they contain (`00000000000000000001.bin`), so lexical order is lsn order
-//! and the name doubles as the segment's lower bound. Segments are
-//! preallocated to [`Wal::segment_bytes`] on creation and served through
-//! memory maps: appends stream encoded records into the active mapping with
-//! one `flush_range` per group-commit batch, and replay walks read-only
-//! mappings sequentially instead of buffering decoded transactions.
+//! The log is one preallocated file (`log.bin`): a 64-byte header carrying
+//! the valid window and the CRC chain value at it, followed by framed
+//! records (`[u32 len][u32 crc][postcard bytes][0..7 zero padding]`).
+//! Records are 8-byte aligned and the CRC of each record chains the previous
+//! record's CRC (the header's `start_crc` for the first live record) over the
+//! length prefix, the payload and the padding, so a file reused under a new
+//! identity fails verification instead of replaying stale entries. A zero
+//! length prefix is never emitted by a writer; it marks preallocated slack
+//! (or a torn tail) and ends the valid prefix.
 //!
-//! On-disk segment format (version 1):
-//!
-//! ```text
-//! header (32 B): [magic 4 = "SVWC"][version u32 = 1][seed u32]
-//!                [first_lsn u64][reserved u64][reserved u64]
-//! record:       [u32 len][u32 crc][postcard bytes][0..7 zero padding]
-//! ```
-//!
-//! Records are 8-byte aligned. The CRC of each record chains the previous
-//! record's CRC (the segment seed for the first record) over the length
-//! prefix, the payload and the padding, so reusing a file under a new name
-//! fails verification instead of replaying stale entries. A zero length
-//! prefix is never emitted by a writer; it marks preallocated slack (or a
-//! torn tail) and ends the valid prefix. Only the last segment may end
-//! mid-record.
-//!
-//! A batch is never split across segments. If the active segment cannot hold
-//! the whole batch, the log rolls over to a fresh preallocated segment named
-//! after the batch's first transaction (fresh LSNs are guaranteed by the
-//! commit queue, so the name is always strictly above the previous tail).
-//! A batch bigger than a fresh segment grows that segment before writing.
-//!
-//! Rollover reuses a prebuilt spare file (`.spare`, capacity-matched) when
-//! one is available, so steady-state appends never create files on the
-//! critical path; the spare is replenished after the rollover. If the spare
-//! is missing or capacity-mismatched, the segment is created directly.
+//! A batch is appended at the verified frontier with one visibility publish
+//! plus one flush. There is no rollover: when the frontier nears the end of
+//! the file it grows in place (growth extends slack, never the valid
+//! prefix, so it needs no sync — a crash-shortened file replays its short
+//! length as a torn tail).
 //!
 //! Replay is idempotent: upserts overwrite by point id, deletes of missing
 //! points are no-ops, and `Compact` checkpoints only advance the water mark.
-//! A truncated final record (crash mid-append) or a zero prefix in the last
-//! segment stops the replay silently and is treated as end of log — but only
-//! in the *last* segment: in any earlier segment the log continues after it,
-//! so the same damage is reported as `CorruptData` instead of silently
-//! dropping the tail.
+//! A truncated final record (crash mid-append) or a zero prefix stops the
+//! open walk silently and is treated as end of log. Damage *behind* the
+//! verified frontier — framing that parses but a CRC that does not match,
+//! with live bytes after it — is bit rot, not a torn tail, and replays as
+//! `CorruptData`.
 //!
-//! Segments exist so that discarding logged history is `unlink`, not
-//! `set_len(0)` on a file that then keeps growing: [`Wal::truncate_through`]
-//! removes every segment whose whole lsn range is at or below a durable water
-//! mark (the checkpoint's `last_applied_txn`), and [`Wal::truncate`] wipes the
-//! directory for the paths that rewrite every derived file anyway. Both paths
-//! publish the water mark in `wal/acked-lsn` *before* unlinking, bound to the
+//! Dropping the acked prefix advances `valid_start` in the header (synced
+//! before anything else changes) and, once garbage dominates the file,
+//! copies the live window verbatim into a staging file that is atomically
+//! renamed over the log. The copy keeps every stored CRC: the new header
+//! carries the chain value at the cut, so verification continues unbroken.
+//! No live record is ever rewritten outside that threshold-triggered copy.
+//!
+//! The water mark lives in `wal/acked-lsn` exactly as before: it is
+//! published *before* the prefix it covers may disappear, bound to the
 //! generation whose files it describes. A store binds its generation at open
 //! and after a compaction publish; an ack from a different generation is
 //! ignored, because only that generation's manifest knows which operations
 //! its files contain.
 
-use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-
-use memmap2::MmapMut;
 
 use crate::error::Result;
 
 mod ack;
 mod append;
+mod file;
 mod record;
 mod replay;
-mod segment;
 mod truncate;
 
 pub use record::{WalPoint, WalRecord, WalTxn};
 
 use ack::read_ack;
-use replay::{walk_tail_prefix, walk_valid_prefix};
-use segment::{list_segments, normalize_capacity, segment_path, ActiveSegment};
+use file::OpenedLog;
+
+
+/// Initial log capacity (and growth step). Not persisted: changing it
+/// applies to the next growth or compaction only. Kept under its historical
+/// name so the storage configuration stays stable.
+pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum accepted single-record size (guards against corrupt length fields).
 const MAX_RECORD_LEN: u32 = 512 * 1024 * 1024;
 
-/// Segment file extension. Names are zero-padded `txn_id`s so that a plain
-/// lexical sort of the directory is lsn order.
-const SEGMENT_EXT: &str = "bin";
-const SEGMENT_NAME_DIGITS: usize = 20;
-
-/// Prebuilt spare segment file, capacity-matched on use. A different
-/// extension keeps it out of the segment listing.
-const SPARE_NAME: &str = ".spare";
-
-/// Segments kept as one transaction log; the bytes after which a new segment
-/// is started. Default mirrors `StorageConfig::wal_segment_bytes`.
-pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Segment format version written into every header.
-const SEG_VERSION: u32 = 1;
-/// Segment magic: `SVWC`.
-const SEG_MAGIC: [u8; 4] = *b"SVWC";
-/// Segment header length in bytes.
-const SEG_HEADER_LEN: u64 = 32;
+/// Log file magic: `SVWL`.
+const LOG_MAGIC: [u8; 4] = *b"SVWL";
+/// Log header format version.
+const LOG_VERSION: u32 = 1;
+/// Log header length in bytes: magic, version, seed, valid window, chain
+/// value at the window start, header checksum, reserved.
+const LOG_HEADER_LEN: u64 = 64;
 /// Record alignment in bytes.
 const RECORD_ALIGN: u64 = 8;
 /// Record framing: `[u32 len][u32 crc]` before the payload.
 const RECORD_HEADER_LEN: u64 = 8;
 
-/// Mutable WAL state: the segment directory listing plus the append handle.
-#[derive(Default)]
+/// Mutable WAL state: the single file handle plus the replay water mark.
+/// The valid window, the chain value and the damage list live on the open
+/// handle itself ([`OpenedLog`]); this lock guards handle swaps (wipe,
+/// compaction) against concurrent readers of those fields.
 struct WalState {
-    /// Segment names (first `txn_id` of each) in ascending order.
-    segments: Vec<u64>,
-    /// Valid data bytes per sealed (closed) segment, in `segments` order
-    /// excluding the active tail. Closed segments are immutable, so their
-    /// valid length never changes after rollover.
-    sealed_valid: Vec<u64>,
-    /// Handle of the highest segment, mapped for append. `None` after the
-    /// segment was retired by a truncation, so the next append creates one.
-    active: Option<ActiveSegment>,
-    /// Highest `txn_id` known to live in the active segment. Used by
-    /// [`Wal::truncate_through`] to decide whether that segment — the one
-    /// whose upper bound no segment name encodes — is fully covered by the
-    /// water mark. `u64::MAX` while unknown (a segment that was never fully
-    /// read and never appended to), which makes the check conservative.
-    active_last_lsn: u64,
-    /// Length of the valid prefix of the active segment, from its start.
-    /// Everything at or beyond it is preallocated slack or a torn tail.
-    /// `None` only before the first replay or append establishes it.
-    active_valid_len: Option<u64>,
-    /// CRC chaining value at the valid frontier: the segment seed for an
-    /// empty segment, otherwise the last valid record's CRC. Lets appends
-    /// chain without re-walking the segment. `None` until established by
-    /// open, rollover or replay.
-    active_crc: Option<u32>,
+    /// Open handle and mapping of `log.bin`. `None` after a whole-log wipe,
+    /// so the next append creates the file.
+    log: Option<OpenedLog>,
+    /// Highest `txn_id` known to the log. `None` while unknown (never
+    /// replayed and never appended to), which keeps the truncation decision
+    /// conservative.
+    last_lsn: Option<u64>,
 }
 
-/// Segmented append-only WAL directory. Every durable mutation goes through
+/// Single-file append-only WAL. Every durable mutation goes through
 /// [`Wal::append_batch`], one visibility publish + one flush per batch.
 pub struct Wal {
     dir: PathBuf,
-    segment_bytes: u64,
+    /// Initial file capacity and growth step. Not persisted.
+    file_capacity: u64,
     state: parking_lot::Mutex<WalState>,
     /// Valid data bytes held by the log. Drives the size-based checkpoint
     /// schedule: a pure-insert workload never crosses a tombstone ratio, so
@@ -156,85 +116,30 @@ pub struct Wal {
 }
 
 impl Wal {
-    /// Open (or create) the log directory for appending.
+    /// Open (or create) the log for appending.
     ///
-    /// `segment_bytes` is the preallocation size at which a new segment is
-    /// started; it is not persisted, so changing it applies to the next
-    /// rollover only. Existing segments are length-walked (never verified)
-    /// to recover their valid prefixes and the valid-byte total; any damage
-    /// is reported by replay, not by open.
-    pub fn open_or_create(dir: &Path, segment_bytes: u64) -> Result<Self> {
-        std::fs::create_dir_all(dir)?;
-        let segments = list_segments(dir)?;
-        let capacity = normalize_capacity(segment_bytes);
-        let mut sealed_valid = Vec::with_capacity(segments.len());
-        let mut total_valid = 0u64;
-        let mut tail_valid = 0u64;
-        let mut tail_crc = None;
-        for (index, name) in segments.iter().enumerate() {
-            if index + 1 == segments.len() {
-                // The tail is walked leniently (torn tails tolerated) and
-                // yields the chaining CRC, so the first append needs no scan.
-                let (valid, crc) = walk_tail_prefix(dir, *name);
-                tail_valid = valid;
-                tail_crc = crc;
-                total_valid += valid;
-            } else {
-                // An unreadable segment file reads as empty here; replay
-                // reports the damage with its segment context.
-                let valid = walk_valid_prefix(dir, *name).unwrap_or_default();
-                total_valid += valid;
-                sealed_valid.push(valid);
-            }
-        }
-        let active = match segments.last() {
-            Some(name) => {
-                let file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(segment_path(dir, *name))?;
-                // `mmap` refuses a zero-length file and a short file would
-                // remap on every append. Both are expected: a crash between
-                // creating a segment and writing its header, and a snapshot
-                // that copied only the valid prefix. Replay treats either as
-                // an empty tail, so extend back to the preallocated capacity;
-                // `append_batch` rewrites a missing header.
-                let len = file.metadata()?.len();
-                if len < capacity {
-                    file.set_len(capacity)?;
-                    if len < SEG_HEADER_LEN {
-                        tail_valid = 0;
-                        tail_crc = None;
-                    }
-                }
-                // The mapping must cover the whole file (including slack) so
-                // appends never remap on the fast path.
-                let mmap = unsafe { MmapMut::map_mut(&file)? };
-                Some(ActiveSegment { mmap, file })
-            }
-            None => None,
-        };
+    /// `file_capacity` is the initial preallocation size and the unit by
+    /// which the file grows; it is not persisted, so changing it applies to
+    /// the next growth only. Existing files keep their valid window (never
+    /// rewritten at open) and recover the frontier, the chaining CRC and the
+    /// valid-byte total with one walk; any damage is reported by replay, not
+    /// by open.
+    pub fn open_or_create(dir: &Path, file_capacity: u64) -> Result<Self> {
+        let opened = file::open_or_create_file(dir, file_capacity)?;
         let (ack_generation, ack_lsn) = read_ack(dir);
+        let data_bytes = opened.data_bytes;
         Ok(Self {
             dir: dir.to_path_buf(),
-            segment_bytes: capacity,
+            file_capacity: file::normalize_capacity(file_capacity),
+            state: parking_lot::Mutex::new(WalState {
+                // An existing log may hold transactions this process has
+                // not read; `replay_after` refines the bound.
+                last_lsn: None,
+                log: Some(opened),
+            }),
+            appended_bytes: std::sync::atomic::AtomicU64::new(data_bytes),
             ack_generation: AtomicU64::new(ack_generation),
             generation: AtomicU64::new(0),
-            state: parking_lot::Mutex::new(WalState {
-                // An existing tail segment may hold transactions this process
-                // has not read; `replay_after` refines the bound.
-                active_last_lsn: if segments.is_empty() { 0 } else { u64::MAX },
-                active_valid_len: if segments.is_empty() {
-                    None
-                } else {
-                    Some(tail_valid)
-                },
-                sealed_valid,
-                segments,
-                active,
-                active_crc: tail_crc,
-            }),
-            appended_bytes: std::sync::atomic::AtomicU64::new(total_valid),
             acked_lsn: AtomicU64::new(ack_lsn),
             #[cfg(test)]
             fail_next_append: std::sync::atomic::AtomicBool::new(false),
@@ -249,9 +154,9 @@ impl Wal {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Segment preallocation size (bytes). New segments start at this size.
+    /// Initial file capacity (bytes). New growth starts from this size.
     pub fn segment_bytes(&self) -> u64 {
-        self.segment_bytes
+        self.file_capacity
     }
 
     /// Bind this log to the generation whose files it is replayed into.
@@ -299,47 +204,39 @@ impl Wal {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Bytes held by live WAL data under `wal/` besides the segments.
+    /// Bytes held by live WAL data besides the log file.
     ///
-    /// The log is single-file per segment with no separate blob shards,
-    /// so this is always zero. Kept so the observability surface stays
-    /// stable while the storage layout stays single-file.
+    /// The log is a single file with inline records and no sidecars, so this
+    /// is always zero. Kept so the observability surface stays stable while
+    /// the storage layout stays single-file.
     pub fn blob_bytes(&self) -> u64 {
         0
     }
 
-    /// Segment names currently present, ascending. Observability only.
-    pub fn segment_names(&self) -> Vec<u64> {
-        self.state.lock().segments.clone()
-    }
-
-    /// Name and valid byte length of the segment being appended to, if any.
-    ///
-    /// Everything past the valid length is preallocated slack.
-    pub(crate) fn tail_valid_len(&self) -> Option<(u64, u64)> {
+    /// Valid window of the log, as `(valid_start, valid_end)` offsets.
+    /// Everything before `valid_start` is acked (or never written);
+    /// everything at or past `valid_end` is preallocated slack or a torn
+    /// tail. `None` only after a whole-log wipe, before the next append.
+    pub fn valid_range(&self) -> Option<(u64, u64)> {
         let state = self.state.lock();
-        let name = *state.segments.last()?;
-        Some((name, state.active_valid_len.unwrap_or(0)))
+        let log = state.log.as_ref()?;
+        Some((log.valid_start, log.valid_end))
     }
 
-    /// Path of the segment the log is currently appending to, if any. Used by
-    /// crash-injection tests that append a torn record directly.
-    pub fn active_segment_path(&self) -> Option<PathBuf> {
-        self.state
-            .lock()
-            .segments
-            .last()
-            .map(|name| segment_path(&self.dir, *name))
+    /// Path of the single log file. Used by crash-injection tests that
+    /// append a torn record directly.
+    pub fn wal_file_path(&self) -> PathBuf {
+        file::log_path(&self.dir)
     }
 
-    /// Valid prefix length of the active segment, if any. Test-only hook so
-    /// crash-injection tests can place torn bytes exactly at the frontier.
+    /// Valid frontier length, for test placement of torn bytes.
     #[cfg(test)]
-    pub fn active_valid_len_for_test(&self) -> Option<u64> {
-        self.state.lock().active_valid_len
+    pub(crate) fn valid_end_for_test(&self) -> Option<u64> {
+        let state = self.state.lock();
+        Some(state.log.as_ref()?.valid_end)
     }
 
-    /// Directory holding the segments.
+    /// Directory holding the log.
     pub fn path(&self) -> &Path {
         &self.dir
     }
@@ -349,15 +246,15 @@ impl std::fmt::Debug for Wal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Wal")
             .field("dir", &self.dir)
-            .field("segment_bytes", &self.segment_bytes)
+            .field("file_capacity", &self.file_capacity)
             .finish()
     }
 }
 
 /// Framed length of a record holding `data_len` payload bytes, 8-aligned.
-fn random_seed() -> u32 {
+pub(super) fn random_seed() -> u32 {
     // Cheap non-cryptographic seed: address entropy plus time. Uniqueness per
-    // segment is what matters (a reused file fails CRC), not randomness.
+    // file is what matters (a reused file fails verification), not randomness.
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let mut hasher = DefaultHasher::new();

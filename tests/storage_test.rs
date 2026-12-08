@@ -361,18 +361,18 @@ fn compaction_under_concurrent_writes_stays_consistent() {
     assert_eq!(reopened.count(), expected.len() as u64);
 }
 
-/// The log is a directory of segments: a tiny segment budget must produce
-/// several segment files, and a checkpoint must drop every one of them in
-/// whole-file `unlink`s rather than truncating one ever-growing file.
+/// The log is one file that grows in place: a tiny capacity must grow the
+/// file (not roll segments over), and a checkpoint must advance the valid
+/// window instead of unlinking segment files.
 #[test]
-fn wal_segments_roll_over_and_a_checkpoint_unlinks_them() {
+fn wal_single_file_grows_and_a_checkpoint_truncates_it() {
     use simvec::types::StorageConfig;
 
     let dir = tempfile::tempdir().unwrap();
     let store_dir = dir.path().join("col");
     let storage = StorageConfig {
-        // One upsert record is a few dozen bytes; this forces a segment every
-        // handful of transactions.
+        // One upsert record is a few dozen bytes; a 256-byte capacity
+        // forces the file to grow past it within a handful of appends.
         wal_segment_bytes: 256,
         wal_checkpoint_bytes: 64 * 1024 * 1024,
         ..StorageConfig::default()
@@ -384,36 +384,39 @@ fn wal_segments_roll_over_and_a_checkpoint_unlinks_them() {
     for id in 0..24u64 {
         upsert_logged(&store, &point(id, 4));
     }
-    let segments = store.wal().segment_names();
+    let (_, valid_end) = store.wal().valid_range().expect("the log has a window");
     assert!(
-        segments.len() > 1,
-        "the log must roll over, got {segments:?}"
+        valid_end > storage.wal_segment_bytes,
+        "the log must grow past its initial capacity, got valid_end={valid_end}"
     );
     assert!(
         store.wal().appended_bytes() > storage.wal_segment_bytes,
-        "several segments must be on disk before the checkpoint"
+        "several batches must be on disk before the checkpoint"
     );
-    let no_sidecars = || -> bool {
-        std::fs::read_dir(&wal_dir).unwrap().filter_map(|entry| entry.ok()).all(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            !(name.starts_with("blobs-") && name.ends_with(".bin"))
-        })
-    };
-    // The log is single-file per segment with no sidecar files.
-    assert!(no_sidecars(), "single-file WAL must leave no sidecars");
-    let files_before = std::fs::read_dir(&wal_dir).unwrap().count();
-    // Segments plus the prebuilt spare.
-    assert_eq!(files_before, segments.len() + 1);
+    // Exactly one log file, no sidecars, no spare: the directory holds the
+    // log and nothing else yet.
+    let mut before: Vec<_> = std::fs::read_dir(&wal_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    before.sort();
+    assert_eq!(before, vec!["log.bin"]);
 
     store.checkpoint().unwrap();
 
-    // Everything covered by the watermark is unlinked in whole-file unlinks;
-    // only the tail segment carrying the fresh-LSN marker survives, plus the
-    // durable replay watermark and the prebuilt spare.
+    // Everything covered by the watermark leaves the live window: only the
+    // fresh-LSN marker record stays. (A covering truncate also compacts the
+    // file, which re-bases the live window at the header.)
+    let (start, end) = store.wal().valid_range().expect("the log has a window");
     assert_eq!(
-        store.wal().segment_names().len(),
-        1,
-        "only the marker tail segment survives the checkpoint"
+        end - start,
+        store.wal().appended_bytes(),
+        "the window must hold exactly the live bytes"
+    );
+    assert!(
+        store.wal().appended_bytes() < 256,
+        "only the marker stays live, got {}",
+        store.wal().appended_bytes()
     );
     let (txns, _) = store.wal().read_all_from(store.wal().acked_lsn()).unwrap();
     assert_eq!(txns.len(), 1);
@@ -421,24 +424,16 @@ fn wal_segments_roll_over_and_a_checkpoint_unlinks_them() {
     assert_eq!(store.wal().acked_lsn(), 24);
     let mut remaining: Vec<_> = std::fs::read_dir(&wal_dir)
         .unwrap()
-        .map(|entry| entry.unwrap().file_name())
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     remaining.sort();
-    // Tail marker segment, durable ack and prebuilt spare.
-    assert_eq!(remaining.len(), 3, "unexpected files: {remaining:?}");
-    assert!(no_sidecars(), "single-file WAL must leave no sidecars");
+    assert_eq!(remaining, vec!["acked-lsn", "log.bin"]);
 
-    // Appending after the checkpoint reuses the marker tail segment when it
-    // fits; the size estimator is a strict upper bound, so a borderline tail
-    // may roll over instead — always safe, never wrong. Either way the new
-    // point must replay cleanly.
+    // Appending after the checkpoint extends the same file and replays.
     upsert_logged(&store, &point(100, 4));
-    assert!(
-        store.wal().segment_names().len() <= 2,
-        "at most one rollover for a single small append"
-    );
     drop(store);
     let reopened = CollectionStore::open(&store_dir).unwrap();
     assert_eq!(reopened.count(), 25);
     assert!(reopened.get(&PointId::Num(100)).unwrap().is_some());
 }
+

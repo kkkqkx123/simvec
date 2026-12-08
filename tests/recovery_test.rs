@@ -131,14 +131,13 @@ fn test_partial_wal_record_is_tolerated() {
     }
 
     // Crash mid-append: a length prefix claiming bytes that were never
-    // written, in the segment the log ends with.
+    // written, at the log frontier.
     {
         use std::io::Write;
         let wal = Wal::open_or_create(&store_dir.join("wal"), DEFAULT_SEGMENT_BYTES).unwrap();
-        let active = wal.active_segment_path().expect("log has a tail segment");
         let mut f = std::fs::OpenOptions::new()
             .append(true)
-            .open(active)
+            .open(wal.wal_file_path())
             .unwrap();
         f.write_all(&4096u32.to_le_bytes()).unwrap();
         f.sync_all().unwrap();
@@ -488,15 +487,16 @@ fn test_checkpoint_marker_at_full_segment_reopens_cleanly() {
                 }])
                 .unwrap();
         }
+        let (_, valid_end) = store.wal().valid_range().expect("the log has a window");
         assert!(
-            store.wal().segment_names().len() > 1,
-            "the test needs a rolled-over log"
+            valid_end > 256,
+            "the test needs a grown log, got valid_end={valid_end}"
         );
         store.checkpoint().unwrap();
-        let names = store.wal().segment_names();
+        let (start, end) = store.wal().valid_range().expect("the log has a window");
         assert!(
-            names.windows(2).all(|pair| pair[0] < pair[1]),
-            "segment names must stay strictly ascending: {names:?}"
+            end > start,
+            "the marker record must survive the checkpoint"
         );
         // The surviving log replays to exactly one no-op marker above the
         // checkpoint watermark.

@@ -36,15 +36,13 @@ fn test_snapshot_copies_only_the_wal_valid_prefix() {
     upsert_logged(&store, &point(1, 4));
     upsert_logged(&store, &point(2, 4));
 
-    let (tail, valid) = store.wal.tail_valid_len().expect("a segment exists");
-    let rel = format!("wal/{tail:020}.bin");
+    let rel = "wal/log.bin".to_string();
+    let (_, valid) = store.wal.valid_range().expect("the log has a window");
     let live_len = std::fs::metadata(store_dir.join(&rel)).unwrap().len();
     assert!(
         live_len > valid,
-        "the live tail must carry preallocated slack ({live_len} vs {valid})"
+        "the live log must carry preallocated slack ({live_len} vs {valid})"
     );
-    // A prebuilt spare next to it must not travel either.
-    std::fs::write(store_dir.join("wal/.spare"), vec![0u8; 4096]).unwrap();
 
     let info = store.snapshot_to(&snap_dir).unwrap();
     assert_eq!(
@@ -56,13 +54,8 @@ fn test_snapshot_copies_only_the_wal_valid_prefix() {
         .files
         .iter()
         .find(|file| file.path == rel)
-        .expect("the tail segment is in the manifest");
+        .expect("the log file is in the manifest");
     assert_eq!(entry.len, valid);
-    assert!(
-        !info.files.iter().any(|file| file.path.contains(".spare")),
-        "the preallocation scratch is not part of a snapshot"
-    );
-    assert!(!snap_dir.join("wal/.spare").exists());
     drop(store);
 
     // A short tail is not damage: open re-extends it and appends keep working.
