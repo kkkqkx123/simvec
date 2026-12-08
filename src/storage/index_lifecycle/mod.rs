@@ -34,7 +34,7 @@ mod hnsw;
 mod ivf;
 
 /// Segment range plus the build inputs shared by every per-segment index
-/// rebuild. Groups the six values callers otherwise thread through each
+/// rebuild. Groups the seven values callers otherwise thread through each
 /// `rebuild_segment_*` entry point.
 pub(in crate::storage) struct SegmentBuildSpec<'a> {
     pub start: u32,
@@ -43,6 +43,14 @@ pub(in crate::storage) struct SegmentBuildSpec<'a> {
     pub dim: usize,
     pub metric: crate::types::DistanceMetric,
     pub segment_slots: u32,
+    /// HNSW only (IVF ignores it): a complete-range group graph served from
+    /// the generation-root group files vs the appendable-tail graph served
+    /// from the legacy per-segment path at the tail boundary. Callers pass
+    /// `true` for complete ranges (even a short last group) and `false`
+    /// only for `[boundary, next_slot)`. Routing on an explicit flag keeps
+    /// the build and the loader on the same file for every range shape,
+    /// including a first group shorter than one storage segment.
+    pub grouped: bool,
 }
 
 impl CollectionStore {
@@ -307,6 +315,17 @@ impl CollectionStore {
                 {
                     std::fs::remove_file(entry.path())?;
                 }
+            }
+        }
+        // Group graphs and group codes live at the generation root, not
+        // inside a segment directory; the appendable-tail graph keeps the
+        // legacy per-segment naming and was removed by the sweep above.
+        for entry in std::fs::read_dir(files.dir())?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_file()
+                && (segment_hnsw::is_group_file(&name) || super::quant::is_group_file(&name))
+            {
+                std::fs::remove_file(entry.path())?;
             }
         }
         self.pending.lock().clear();

@@ -44,10 +44,11 @@ pub(crate) const SEGMENT_SLOTS_DEFAULT: u32 = 8192;
 ///
 /// Segments exist so a reader maps a bounded range and a growing collection
 /// remaps one segment instead of the whole file, so the useful size is a
-/// memory/remap trade-off that does not depend on the dimension. A fixed slot
-/// count does depend on it: 8192 slots are 4 MiB at 128 dimensions and 25 MiB
-/// at 768, and a one-point collection still allocates a whole segment.
-pub(crate) const SEGMENT_TARGET_BYTES: u64 = 4 * 1024 * 1024;
+/// memory/remap trade-off that does not depend on the dimension. The 16 MiB
+/// target also bounds the ANN fan-out: one graph per storage segment means
+/// every query pays `segments x ef`, so wider segments directly cut the
+/// per-query visited count that dominates HNSW latency.
+pub(crate) const SEGMENT_TARGET_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Smallest segment, so a very wide vector still amortizes the mmap call.
 pub(crate) const SEGMENT_SLOTS_MIN: u32 = 1024;
@@ -56,8 +57,8 @@ pub(crate) const SEGMENT_SLOTS_MIN: u32 = 1024;
 /// [`SEGMENT_TARGET_BYTES`] per segment, clamped to
 /// `[SEGMENT_SLOTS_MIN, SEGMENT_SLOTS_DEFAULT]`.
 ///
-/// The clamp keeps every dimension at or below 128 exactly on the historical
-/// 8192-slot segment (4 MiB at dim 128), so only wide vectors change layout.
+/// The clamp keeps every dimension at or below 512 exactly on the historical
+/// 8192-slot segment, so only wide vectors change layout.
 pub(crate) fn default_segment_slots(dim: usize) -> u32 {
     let bytes_per_slot = (dim.max(1) as u64) * 4;
     let slots = SEGMENT_TARGET_BYTES / bytes_per_slot;
@@ -274,15 +275,15 @@ mod tests {
     }
 
     /// Segment size follows the dimension instead of a fixed slot count: a
-    /// 768-dimensional segment is ~4 MiB, not the 25 MiB an 8192-slot segment
-    /// would be, and narrow vectors keep the historical layout.
+    /// 768-dimensional segment is ~16 MiB, not the 100 MiB an 8192-slot
+    /// segment would be, and narrow vectors keep the historical layout.
     #[test]
     fn segment_slots_scale_with_the_dimension() {
         assert_eq!(default_segment_slots(4), SEGMENT_SLOTS_DEFAULT);
         assert_eq!(default_segment_slots(128), SEGMENT_SLOTS_DEFAULT);
-        assert_eq!(default_segment_slots(768), 1365);
+        assert_eq!(default_segment_slots(768), 5461);
         // Wide vectors hit the floor rather than shrinking without bound.
-        assert_eq!(default_segment_slots(1536), SEGMENT_SLOTS_MIN);
+        assert_eq!(default_segment_slots(1536), 2730);
         assert_eq!(default_segment_slots(4096), SEGMENT_SLOTS_MIN);
 
         // Whatever the dimension, one segment stays within the target's

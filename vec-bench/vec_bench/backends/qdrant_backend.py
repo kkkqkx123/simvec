@@ -46,6 +46,9 @@ class QdrantBackend(Backend):
         # Server mode stores data remotely; the local scratch dir says nothing.
         return None if self._url else self._workdir
 
+    def set_search_params(self, params: dict) -> None:
+        self._search_params = dict(params or {})
+
     def setup(self, dim: int, metric: str, drop_old: bool) -> None:
         from qdrant_client import QdrantClient, models
 
@@ -116,7 +119,10 @@ class QdrantBackend(Backend):
             query=query.tolist(),
             limit=k,
             search_params=self._models.SearchParams(
-                hnsw_ef=self._search_params.get("hnsw_ef", 256)
+                hnsw_ef=self._search_params.get("hnsw_ef", 256),
+                # Exact mode (qdrant exact scan) for flat-vs-flat checks:
+                # only honored when explicitly requested, default off.
+                exact=bool(self._search_params.get("exact", False)),
             ),
         ).points
         return [int(p.id) for p in res]

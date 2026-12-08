@@ -29,6 +29,28 @@ log = logging.getLogger(__name__)
 REPEAT_SPREAD_THRESHOLD = 0.15
 _HOST = socket.gethostname()
 
+# Headline anchor for HNSW recall-latency comparisons. On the 50k/1536
+# reference set ef32 already saturates recall, so ef64 is the default anchor
+# gear and ef128 stays as the high-recall gear. Every benchmark round sweeps
+# the full curve and aligns recall before comparing p50; single-ef p50
+# rankings are not conclusions.
+DEFAULT_ANCHOR_EF = 64
+ANCHOR_EF_SWEEP = (32, 48, 64, 96, 128)
+
+
+def anchor_sweep_for(backend: str) -> list[dict]:
+    """Per-backend sweep gears for the anchor curve (insert once, time each).
+
+    simvec/pgvector express the recall knob as `ef_search`, qdrant as
+    `hnsw_ef`; the gear values are shared so the same recall ladder is
+    climbed on every backend.
+    """
+    if backend == "qdrant":
+        return [{"hnsw_ef": ef} for ef in ANCHOR_EF_SWEEP]
+    if backend in ("simvec", "pgvector"):
+        return [{"ef_search": ef} for ef in ANCHOR_EF_SWEEP]
+    raise SystemExit(f"--sweep-preset anchor has no gears for backend {backend!r}")
+
 
 def _utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")

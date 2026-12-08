@@ -115,6 +115,10 @@ class PgvectorBackend(Backend):
         self._applied_session = {}
         self._apply_session_params(force=True)
 
+    def set_search_params(self, params: dict) -> None:
+        self._search_params = dict(params or {})
+        self._applied_session = {}
+
     def _apply_session_params(self, force: bool = False) -> None:
         """Push query-time knobs; SETs are reissued only when changed so the
         timed search path pays no extra round trip per query."""

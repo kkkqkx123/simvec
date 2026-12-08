@@ -256,10 +256,11 @@ fn test_upsert_then_delete_then_reinsert() {
     assert!(store.get(&PointId::Num(1)).unwrap().is_some());
 }
 
-/// The partial segment stays outside the graph and is exact-scanned until
-/// the next complete segment promotes it.
+/// The appendable tail is graphed at build time, so no per-query exact
+/// scan remains for it: slots written after the build stay in `pending`
+/// until the next drain, and every point stays searchable either way.
 #[test]
-fn test_appendable_segment_stays_exact_until_promoted() {
+fn test_appendable_segment_graphed_at_build() {
     use crate::types::{IndexType, SearchQuery};
 
     let dir = tempfile::tempdir().unwrap();
@@ -273,19 +274,93 @@ fn test_appendable_segment_stays_exact_until_promoted() {
         store.build_index().unwrap(),
         "frozen segment must be indexed"
     );
-    assert_eq!(store.pending_len(), 2, "partial segment stays exact");
+    assert_eq!(store.pending_len(), 0, "built tail leaves no residue");
 
     upsert_logged(&store, &VectorPoint::new(6, vec![0.06, 1.0]));
-    assert_eq!(store.pending_len(), 3);
+    assert_eq!(store.pending_len(), 1);
     store.drain_pending_hnsw();
     assert_eq!(
         store.pending_len(),
-        3,
-        "drain must retain the appendable tail"
+        1,
+        "drain must retain the post-build tail"
     );
 
     let hits = store.search(&SearchQuery::new(vec![0.0, 1.0], 7)).unwrap();
-    assert_eq!(hits.len(), 7, "exact tail must stay searchable");
+    assert_eq!(hits.len(), 7, "graphed tail must stay searchable");
+}
+
+/// Complete segments share one graph per group of consecutive segments, so
+/// a multi-segment collection fans out to groups instead of segments. Group
+/// files live at the generation root; legacy per-segment files for covered
+/// ranges are removed by the publish.
+#[test]
+fn test_grouped_graphs_cover_multiple_segments() {
+    use crate::types::{IndexType, SearchQuery};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_grp");
+    let cfg = config(2).with_index_type(IndexType::HNSW);
+    let store =
+        CollectionStore::create_with_segment_slots(&store_dir, "col_grp", &cfg, 4).unwrap();
+    // 40 points with 4-slot segments: 10 complete segments form two groups.
+    for id in 0..40u64 {
+        upsert_logged(&store, &VectorPoint::new(id, vec![id as f32 * 0.01, 1.0]));
+    }
+    assert!(store.build_index().unwrap());
+    let graphs = store.data_arc().hnsw_segments.load();
+    assert_eq!(graphs.len(), 2, "ten segments must serve as two groups");
+    assert_eq!((graphs[0].start, graphs[0].end), (0, 32));
+    assert_eq!((graphs[1].start, graphs[1].end), (32, 40));
+    assert!(store.data_dir().join("hnsw_grp_0000000000.bin").exists());
+    assert!(store.data_dir().join("hnsw_grp_0000000032.bin").exists());
+    let mut legacy = 0;
+    for seg in std::fs::read_dir(store.data_dir().join("segments")).unwrap().flatten() {
+        for entry in std::fs::read_dir(seg.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("hnsw_seg_") {
+                legacy += 1;
+            }
+        }
+    }
+    assert_eq!(legacy, 0, "covered per-segment graphs must be removed");
+    let hits = store.search(&SearchQuery::new(vec![0.0, 1.0], 40)).unwrap();
+    assert_eq!(hits.len(), 40, "grouped graphs must stay searchable");
+    // Reopening serves the same graphs from the group files.
+    drop(store);
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(reopened.data_arc().hnsw_segments.load().len(), 2);
+    let hits = reopened
+        .search(&SearchQuery::new(vec![0.0, 1.0], 40))
+        .unwrap();
+    assert_eq!(hits.len(), 40, "reopened groups must stay searchable");
+}
+
+/// Draining into a partially filled group rebuilds that group (not one
+/// segment); slots written after the drain stay exact-scanned.
+#[test]
+fn test_drain_rebuilds_the_group_not_one_segment() {
+    use crate::types::{IndexType, SearchQuery};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_grp_drain");
+    let cfg = config(2).with_index_type(IndexType::HNSW);
+    let store =
+        CollectionStore::create_with_segment_slots(&store_dir, "col_grp_drain", &cfg, 4).unwrap();
+    for id in 0..40u64 {
+        upsert_logged(&store, &VectorPoint::new(id, vec![id as f32 * 0.01, 1.0]));
+    }
+    assert!(store.build_index().unwrap());
+    for id in 40..44u64 {
+        upsert_logged(&store, &VectorPoint::new(id, vec![id as f32 * 0.01, 1.0]));
+    }
+    store.drain_pending_hnsw();
+    let graphs = store.data_arc().hnsw_segments.load();
+    assert_eq!(graphs.len(), 2, "drain must rebuild the group in place");
+    assert_eq!((graphs[0].start, graphs[0].end), (0, 32));
+    assert_eq!((graphs[1].start, graphs[1].end), (32, 44));
+    assert_eq!(store.pending_len(), 0, "drained slots leave no residue");
+    let hits = store.search(&SearchQuery::new(vec![0.0, 1.0], 44)).unwrap();
+    assert_eq!(hits.len(), 44, "drained group must stay searchable");
 }
 
 /// Per-segment accounting tracks garbage and the appendable tail

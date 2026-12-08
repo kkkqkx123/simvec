@@ -10,6 +10,7 @@ from .backends import BACKEND_NAMES, make_backend
 from .datasets import DATASETS, dataset_dir_name, download
 from .runner import (
     REPEAT_SPREAD_THRESHOLD,
+    anchor_sweep_for,
     run,
     run_sweep,
     save_result,
@@ -81,6 +82,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.repeat < 1:
         raise SystemExit("--repeat must be >= 1")
     sweep = _parse_json_search_list(args.sweep_search_params, "--sweep-search-params")
+    if args.sweep_preset is not None:
+        if sweep is not None:
+            raise SystemExit("--sweep-preset and --sweep-search-params are mutually exclusive")
+        if args.sweep_preset == "anchor":
+            sweep = anchor_sweep_for(args.backend)
     ensure_downloaded(args.dataset, args.data_root)
     # Repeats are independent back-to-back runs: always start from a fresh
     # dir, even when --keep is given (keep only applies to a single run).
@@ -257,6 +263,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--sweep-search-params", default=None,
                        help="insert once then time each query config: a JSON array of "
                             "search-params objects, e.g. '[{}, {\"ef_search\": 128}]'")
+    p_run.add_argument("--sweep-preset", default=None, choices=["anchor"],
+                       help="named sweep shortcut: 'anchor' runs the ANCHOR_EF_SWEEP "
+                            "recall ladder (32/48/64/96/128) with the backend's own "
+                            "ef knob; mutually exclusive with --sweep-search-params")
     p_run.add_argument("--bulk-load", action="store_true",
                        help="simvec only: suppress background maintenance during inserts, "
                             "then build once (insert timing excludes the build)")

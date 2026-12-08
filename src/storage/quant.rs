@@ -36,6 +36,7 @@ const QUANT_VERSION: u16 = 1;
 const QUANT_FILE: &str = "quant.bin";
 const QUANT_META_FILE: &str = "quant_meta.bin";
 const QUANT_SEGMENT_PREFIX: &str = "quant_seg_";
+const QUANT_GROUP_PREFIX: &str = "quant_grp_";
 
 /// Serialized quantization metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,13 +398,32 @@ impl QuantStore {
     }
 }
 
+/// Name of the quantized-code file for the segment starting at `start`.
+pub(crate) fn segment_file_name(start: u32) -> String {
+    format!("{QUANT_SEGMENT_PREFIX}{start:010}.bin")
+}
+
 /// File holding quantized codes for the segment starting at `start`.
 pub(crate) fn segment_file_path(dir: &Path, start: u32) -> PathBuf {
-    super::segments::segment_dir(dir, start).join(format!("{QUANT_SEGMENT_PREFIX}{start:010}.bin"))
+    super::segments::segment_dir(dir, start).join(segment_file_name(start))
+}
+
+/// File holding quantized codes for the HNSW group starting at `start`.
+/// Group graphs traverse group-aligned codes at the generation root,
+/// mirroring the group graph placement; per-segment code files for covered
+/// ranges are superseded and removed by the group build.
+pub(crate) fn group_file_path(dir: &Path, start: u32) -> PathBuf {
+    dir.join(format!("{QUANT_GROUP_PREFIX}{start:010}.bin"))
 }
 
 pub(crate) fn is_segment_file(name: &str) -> bool {
     name.strip_prefix(QUANT_SEGMENT_PREFIX)
+        .and_then(|rest| rest.strip_suffix(".bin"))
+        .is_some_and(|digits| digits.len() == 10 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub(crate) fn is_group_file(name: &str) -> bool {
+    name.strip_prefix(QUANT_GROUP_PREFIX)
         .and_then(|rest| rest.strip_suffix(".bin"))
         .is_some_and(|digits| digits.len() == 10 && digits.bytes().all(|b| b.is_ascii_digit()))
 }

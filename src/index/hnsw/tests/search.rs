@@ -216,8 +216,9 @@ pub(super) fn test_iterative_scan_improves_recall() {
 
     // Iterative scan with the same small ef, 3 iterations.
     let iterative = index
-        .probe_candidates_iterative(small_ef, 5, 3, None, &ctx)
-        .unwrap();
+        .probe_candidates_iterative_with_stats(small_ef, 5, 3, None, &ctx)
+        .unwrap()
+        .0;
     let iterative_found = iterative
         .iter()
         .filter(|&&(_, s)| truth.contains(&s))
@@ -271,11 +272,13 @@ pub(super) fn test_iterative_scan_tuple_budget_truncates() {
     // A one-node budget stops the expansion after the first pass; an
     // unbounded budget may keep resuming from discarded candidates.
     let bounded = index
-        .probe_candidates_iterative(4, 50, 8, Some(1), &ctx)
-        .unwrap();
+        .probe_candidates_iterative_with_stats(4, 50, 8, Some(1), &ctx)
+        .unwrap()
+        .0;
     let unbounded = index
-        .probe_candidates_iterative(4, 50, 8, None, &ctx)
-        .unwrap();
+        .probe_candidates_iterative_with_stats(4, 50, 8, None, &ctx)
+        .unwrap()
+        .0;
     assert!(!bounded.is_empty(), "first pass must still return results");
     assert!(
         bounded.len() <= unbounded.len(),

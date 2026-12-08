@@ -325,6 +325,20 @@ struct SearchLayerResult {
     /// Distinct nodes touched by this pass (including tombstoned and
     /// non-matching ones); feeds the iterative-scan tuple budget.
     visited: usize,
+    /// Adjacency lists decoded by this pass (one per popped frontier
+    /// node). Counted locally with the pass so the one-shot query profiler
+    /// can report it without any per-query cost on the normal path.
+    decoded: usize,
+}
+
+/// Layer-0 beam counts for the one-shot query profiler: distinct nodes
+/// touched (one distance evaluation each) and adjacency lists decoded.
+/// Greedy upper-layer descent and the entry-point evaluation are excluded;
+/// both are a handful of nodes next to the beam width.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HnswProbeStats {
+    pub visited: usize,
+    pub decoded: usize,
 }
 
 impl Eq for Cand {}

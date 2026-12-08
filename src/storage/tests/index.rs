@@ -219,7 +219,7 @@ fn test_flat_drain_keeps_exact_scan_complete() {
     assert_eq!(ids, (0..10u64).collect::<Vec<_>>());
 }
 
-/// A corrupt segment graph only removes acceleration for that segment.
+/// A corrupt group graph only removes acceleration for that group.
 #[test]
 fn test_segment_graph_corruption_is_isolated() {
     use crate::types::{IndexType, SearchQuery};
@@ -236,17 +236,18 @@ fn test_segment_graph_corruption_is_isolated() {
         store.build_index().unwrap();
         assert!(store.has_index());
         let data = store.data_dir();
-        std::fs::write(crate::storage::segment_hnsw::file_path(&data, 0), b"broken").unwrap();
+        std::fs::write(crate::storage::segment_hnsw::group_file_path(&data, 0), b"broken")
+            .unwrap();
     }
     let reopened = CollectionStore::open(&store_dir).unwrap();
-    assert!(reopened.has_index(), "the intact segment still has a graph");
+    assert!(reopened.has_index(), "the intact tail still has a graph");
     let hits = reopened
         .search(&SearchQuery::new(vec![0.0, 1.0], 9))
         .unwrap();
     assert_eq!(
         hits.len(),
         9,
-        "the corrupt segment falls back to exact scan"
+        "the corrupt group falls back to exact scan"
     );
 }
 
@@ -304,7 +305,7 @@ fn test_segment_quant_file_travels_with_the_graph() {
             upsert_logged(&store, &VectorPoint::new(id, vec![id as f32 * 0.01, 1.0]));
         }
         store.build_index().unwrap();
-        assert!(crate::storage::quant::segment_file_path(&store.data_dir(), 0).exists());
+        assert!(crate::storage::quant::group_file_path(&store.data_dir(), 0).exists());
     }
     let reopened = CollectionStore::open(&store_dir).unwrap();
     let segments = reopened.data_arc().hnsw_segments.load();
@@ -404,7 +405,7 @@ fn test_wide_vectors_get_smaller_segments() {
     let store_dir = dir.path().join("col_wide");
     let store = CollectionStore::create(&store_dir, "col_wide", &config(768)).unwrap();
     let meta = store.meta();
-    assert_eq!(meta.segment_slots, 1365);
+    assert_eq!(meta.segment_slots, 5461);
     // One segment, sized by the target rather than by a fixed slot count.
     let expected = meta.slot_capacity * 768 * 4;
     assert_eq!(
@@ -414,7 +415,7 @@ fn test_wide_vectors_get_smaller_segments() {
         expected
     );
     assert!(
-        expected <= 8 * 1024 * 1024,
+        expected <= 2 * crate::storage::meta::SEGMENT_TARGET_BYTES,
         "first segment is {expected} bytes"
     );
 

@@ -88,6 +88,7 @@ impl CollectionStore {
             dim,
             metric,
             segment_slots,
+            grouped: _,
         } = spec;
         let files = self.data_arc();
         let tombstones = files.tombstones.load();
@@ -175,6 +176,7 @@ impl CollectionStore {
                     dim,
                     metric,
                     segment_slots,
+                    grouped: false,
                 },
                 &config,
             )? {
@@ -264,6 +266,7 @@ impl CollectionStore {
                     dim,
                     metric,
                     segment_slots,
+                    grouped: false,
                 },
                 &config,
             ) {

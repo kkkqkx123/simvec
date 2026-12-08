@@ -72,6 +72,46 @@ pub(crate) struct SegmentSet {
     pub appendable_from: u32,
 }
 
+/// How many consecutive storage segments share one HNSW graph.
+///
+/// Query fan-out is per graph, not per segment: every published graph is
+/// probed with the full `ef`, so one graph per segment costs `segments x
+/// ef` distance evaluations per query. Grouping keeps the per-graph build
+/// bounded (one group rebuilds at most this many segments) while cutting
+/// the fan-out by the same factor. A single collection-wide graph would
+/// minimize fan-out but concentrate every incremental build into one
+/// ever-growing graph; groups keep each rebuild cheap.
+pub(crate) const HNSW_GROUP_SEGMENTS: u32 = 8;
+
+/// Slots covered by one HNSW group: [`HNSW_GROUP_SEGMENTS`] storage
+/// segments. The last group of a generation may be shorter.
+pub(crate) fn hnsw_group_slots(segment_slots: u32) -> u64 {
+    HNSW_GROUP_SEGMENTS as u64 * segment_slots.max(1) as u64
+}
+
+/// Frame start of the HNSW group containing `slot`: the slot aligned down
+/// to a multiple of the group width.
+pub(crate) fn hnsw_group_start(slot: u64, segment_slots: u32) -> u32 {
+    let width = hnsw_group_slots(segment_slots);
+    ((slot / width) * width).min(u32::MAX as u64) as u32
+}
+
+/// Partition the complete prefix `[0, boundary)` into HNSW group extents.
+/// Frames are stable across growth: sealing more segments appends groups
+/// without moving the old ones. The last group may be shorter than a full
+/// frame; the appendable tail is never part of a group.
+pub(crate) fn hnsw_group_ranges(boundary: u32, segment_slots: u32) -> Vec<(u32, u32)> {
+    let width = hnsw_group_slots(segment_slots);
+    let mut ranges = Vec::new();
+    let mut start = 0u64;
+    while start < boundary as u64 {
+        let end = (start + width).min(boundary as u64);
+        ranges.push((start as u32, end as u32));
+        start = end;
+    }
+    ranges
+}
+
 /// Slots below this boundary may be indexed; the rest are scanned exactly.
 ///
 /// A collection that has not filled its first segment has no appendable tail:
@@ -97,6 +137,11 @@ pub(crate) fn immutable_end(next_slot: u64, segment_slots: u32) -> u32 {
 /// generation byte-for-byte. Unlike [`immutable_end`], a collection that has
 /// not filled its first segment counts the whole thing as the tail — it has no
 /// complete segment yet, so its dead slots are reclaimable.
+///
+/// HNSW graphs group complete segments: [`hnsw_group_start`] aligns a slot
+/// down to its group frame and [`hnsw_group_ranges`] partitions the complete
+/// prefix into group extents. Frames are stable — a segment always belongs
+/// to the same group — so sealing more segments never moves an old group.
 pub(crate) fn tail_base(next_slot: u64, segment_slots: u32) -> u32 {
     if segment_slots == 0 {
         return next_slot.min(u32::MAX as u64) as u32;

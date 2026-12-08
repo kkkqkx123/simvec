@@ -416,7 +416,7 @@ fn test_index_bin_payload_bitflip_triggers_crc_fallback() {
 }
 
 #[test]
-fn test_segment_hnsw_payload_bitflip_triggers_crc_fallback() {
+fn test_group_hnsw_payload_bitflip_triggers_crc_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let store_dir = dir.path().join("col_hnsw");
     let cfg = CollectionConfig::new(4, DistanceMetric::Euclid);
@@ -437,9 +437,9 @@ fn test_segment_hnsw_payload_bitflip_triggers_crc_fallback() {
         assert!(store.has_index());
     }
 
-    let hnsw_path = data_dir(&store_dir).join("segments/0000000000/hnsw_seg_0000000000.bin");
+    let hnsw_path = data_dir(&store_dir).join("hnsw_grp_0000000000.bin");
     let mut bytes = std::fs::read(&hnsw_path).unwrap();
-    assert!(bytes.len() > 12, "segment graph must contain payload");
+    assert!(bytes.len() > 12, "group graph must contain payload");
     // Flip a payload byte (header is 10 bytes).
     let flip_off = 11.min(bytes.len() - 1);
     bytes[flip_off] ^= 0xA5;
@@ -448,12 +448,12 @@ fn test_segment_hnsw_payload_bitflip_triggers_crc_fallback() {
     let reopened = CollectionStore::open(&store_dir).unwrap();
     assert!(
         !reopened.has_index(),
-        "corrupt segment graph payload must fall back to exact scan"
+        "corrupt group graph payload must fall back to exact scan"
     );
     assert_eq!(reopened.count(), 20);
     assert!(
         !hnsw_path.exists(),
-        "corrupt segment graph must be deleted on load"
+        "corrupt group graph must be deleted on load"
     );
     assert!(
         reopened.metrics().snapshot().index_load_fallbacks >= 1,

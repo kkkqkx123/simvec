@@ -157,7 +157,9 @@ pub(super) fn write_vectors_file(
     Ok(())
 }
 
-/// Build one HNSW file per completed segment of the staged generation.
+/// Build one HNSW graph per group of completed segments of the staged
+/// generation, mirroring the live build grouping so the compacted
+/// generation serves the same fan-out shape.
 pub(super) fn stage_hnsw_segments(
     store: &CollectionStore,
     dir: &Path,
@@ -177,11 +179,10 @@ pub(super) fn stage_hnsw_segments(
         dtype,
     )?;
     let snapshot = vectors.snapshot();
-    let step = meta.segment_slots.max(1);
     let name = meta.collection.as_str();
     let mut graphs = Vec::new();
-    for start in (0..boundary).step_by(step as usize) {
-        let end = (start + step).min(boundary);
+    for (start, end) in segments::hnsw_group_ranges(boundary, meta.segment_slots)
+    {
         let local: Vec<u32> = (0..end - start).collect();
         let index = HnswIndex::build(
             &IndexBuildParams::new(
@@ -196,13 +197,16 @@ pub(super) fn stage_hnsw_segments(
             .with_slot_base(start),
             config,
         )?;
-        persist::save_hnsw_at(&segment_hnsw::file_path(dir, start), &index.to_persisted())?;
+        persist::save_hnsw_at(
+            &segment_hnsw::group_file_path(dir, start),
+            &index.to_persisted(),
+        )?;
         let quant = {
             let data = store.data_arc();
             let guard = data.quant.read();
             match guard.as_ref() {
                 Some(q) if q.is_ready() => q.write_segment_file(
-                    &crate::storage::quant::segment_file_path(dir, start),
+                    &crate::storage::quant::group_file_path(dir, start),
                     &snapshot,
                     meta.segment_slots,
                     start,
@@ -219,7 +223,7 @@ pub(super) fn stage_hnsw_segments(
                 .as_ref()
                 .map(|q| {
                     crate::storage::quant::QuantStore::load_segment_file(
-                        &crate::storage::quant::segment_file_path(dir, start),
+                        &crate::storage::quant::group_file_path(dir, start),
                         meta.segment_slots,
                         q.bytes_per_vector(),
                     )
@@ -232,7 +236,7 @@ pub(super) fn stage_hnsw_segments(
         // Serve the staged file from its resident view, matching the live
         // rebuild path; the heap graph above only existed to run the build.
         let Some(frozen) =
-            crate::index::hnsw::FrozenHnsw::open(&segment_hnsw::file_path(dir, start), config)?
+            crate::index::hnsw::FrozenHnsw::open(&segment_hnsw::group_file_path(dir, start), config)?
         else {
             continue;
         };

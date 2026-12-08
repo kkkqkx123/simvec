@@ -15,11 +15,17 @@ use crate::metrics::IndexTier;
 use crate::types::{HnswConfig, IndexConfig};
 
 impl CollectionStore {
-    /// Rebuild one completed segment's HNSW graph from its live rows.
+    /// Rebuild one HNSW graph over `[start, end)` from its live rows.
     ///
     /// Local node ids are `0..end-start`; vectors are read from the global
     /// slot range so the graph file stays independent of the generation's
-    /// slot numbering.
+    /// slot numbering. `spec.grouped` routes complete-range groups to the
+    /// generation-root group files and the appendable tail to the legacy
+    /// per-segment path; a successful group publish removes the superseded
+    /// per-segment files for its range (no backcompat: the loader only
+    /// opens group files for complete ranges). The write lands first and
+    /// the legacy delete follows, so a crash between them just leaves an
+    /// ignored orphan for the next build to remove.
     pub(in crate::storage) fn rebuild_segment_hnsw(
         &self,
         spec: SegmentBuildSpec<'_>,
@@ -32,6 +38,7 @@ impl CollectionStore {
             dim,
             metric,
             segment_slots,
+            grouped,
         } = spec;
         let files = self.data_arc();
         let tombstones = files.tombstones.load();
@@ -49,15 +56,23 @@ impl CollectionStore {
                 .with_slot_base(start),
             config,
         )?;
-        persist::save_hnsw_at(
-            &segment_hnsw::file_path(files.dir(), start),
-            &built.to_persisted(),
-        )?;
+        let (graph_path, quant_path) = if grouped {
+            (
+                segment_hnsw::group_file_path(files.dir(), start),
+                super::super::quant::group_file_path(files.dir(), start),
+            )
+        } else {
+            (
+                segment_hnsw::file_path(files.dir(), start),
+                super::super::quant::segment_file_path(files.dir(), start),
+            )
+        };
+        persist::save_hnsw_at(&graph_path, &built.to_persisted())?;
         let quant = {
             let guard = files.quant.read();
             match guard.as_ref() {
                 Some(q) if q.is_ready() => q.write_segment_file(
-                    &super::super::quant::segment_file_path(files.dir(), start),
+                    &quant_path,
                     &vsnap,
                     segment_slots,
                     start,
@@ -71,7 +86,7 @@ impl CollectionStore {
             let guard = files.quant.read();
             guard.as_ref().map(|q| {
                 super::super::quant::QuantStore::load_segment_file(
-                    &super::super::quant::segment_file_path(files.dir(), start),
+                    &quant_path,
                     segment_slots,
                     q.bytes_per_vector(),
                 )
@@ -81,14 +96,17 @@ impl CollectionStore {
         };
         // Serve the freshly written file from its resident view: the heap
         // graph above only existed to run the build. A file this call just
-        // wrote always opens; anything else degrades to no graph.
-        let Some(frozen) = crate::index::hnsw::FrozenHnsw::open(
-            &segment_hnsw::file_path(files.dir(), start),
-            config,
-        )?
-        else {
+        // wrote always opens; anything else degrades to no graph. A group
+        // publish supersedes the legacy per-segment files for its range:
+        // the loader below never opens them, so they are removed here (a
+        // crash between the write and the remove just leaves an ignored
+        // orphan for the next build).
+        let Some(frozen) = crate::index::hnsw::FrozenHnsw::open(&graph_path, config)? else {
             return Ok(None);
         };
+        if grouped {
+            Self::remove_legacy_segment_files(files.dir(), start, end, segment_slots);
+        }
         Ok(Some(SegmentHnsw::resident(
             start,
             end,
@@ -96,6 +114,34 @@ impl CollectionStore {
             config.clone(),
             quant.transpose()?.flatten(),
         )))
+    }
+
+    /// Delete legacy per-segment `hnsw_seg_*` / `quant_seg_*` files whose
+    /// segment starts in `[start, end)`: a published group graph supersedes
+    /// them. Missing files are fine (a crash between the group write and an
+    /// earlier cleanup already removed them); failures only warn, the
+    /// orphaned files stay invisible to the group-only loader.
+    fn remove_legacy_segment_files(dir: &std::path::Path, start: u32, end: u32, step: u32) {
+        let step = step.max(1);
+        let mut seg = start;
+        while seg < end {
+            let seg_dir = segments::segment_path(dir, seg);
+            for name in [
+                segment_hnsw::file_name(seg),
+                super::super::quant::segment_file_name(seg),
+            ] {
+                let path = seg_dir.join(&name);
+                if path.exists() {
+                    if let Err(err) = std::fs::remove_file(&path) {
+                        tracing::warn!(error = %err, path = %path.display(), "legacy graph file not removed");
+                    }
+                }
+            }
+            seg = seg.saturating_add(step);
+            if seg == u32::MAX {
+                break;
+            }
+        }
     }
     pub(super) fn load_hnsw(&self) -> Result<()> {
         let files = self.data_arc();
@@ -116,14 +162,15 @@ impl CollectionStore {
         let mut loaded = Vec::new();
         let mut missing = false;
         let mut uncovered: Vec<u32> = Vec::new();
-        let step = segment_slots.max(1);
-        for start in (0..boundary).step_by(step as usize) {
-            let end = (start + step).min(boundary);
+        // Complete ranges load as groups: one graph per run of consecutive
+        // storage segments. Legacy per-segment files are never opened (a
+        // group publish removes them); their absence is not damage.
+        for (start, end) in segments::hnsw_group_ranges(boundary, segment_slots) {
             // Open the file straight into its resident serving view: no
             // heap unpack, no reverse edges. Damage still discards the file
-            // and degrades that segment to exact scan.
+            // and degrades that group to exact scan.
             let Some(frozen) = crate::index::hnsw::FrozenHnsw::open(
-                &segment_hnsw::file_path(files.dir(), start),
+                &segment_hnsw::group_file_path(files.dir(), start),
                 &config,
             )?
             else {
@@ -152,7 +199,7 @@ impl CollectionStore {
                 let guard = files.quant.read();
                 match guard.as_ref() {
                     Some(q) => super::super::quant::QuantStore::load_segment_file(
-                        &super::super::quant::segment_file_path(files.dir(), start),
+                        &super::super::quant::group_file_path(files.dir(), start),
                         segment_slots,
                         q.bytes_per_vector(),
                     )?,
@@ -167,13 +214,52 @@ impl CollectionStore {
                 quant,
             ));
         }
+        // A tail graph published by a previous build serves
+        // `[boundary, boundary + covered)`; only the remainder exact-scans.
+        // An absent tail file is not damage (pre-tail generations never
+        // wrote one), so it never sets the fallback flag: the slots stay in
+        // `pending` and the next build republishes the tail.
+        let mut tail_covered: u32 = 0;
+        if boundary < next_slot as u32 {
+            if let Some(frozen) = crate::index::hnsw::FrozenHnsw::open(
+                &segment_hnsw::file_path(files.dir(), boundary),
+                &config,
+            )? {
+                let covered = frozen.node_count() as u32;
+                if frozen.dim() == dim
+                    && frozen.distance() == distance
+                    && covered > 0
+                    && (covered as u64) <= next_slot - boundary as u64
+                {
+                    let quant = {
+                        let guard = files.quant.read();
+                        match guard.as_ref() {
+                            Some(q) => super::super::quant::QuantStore::load_segment_file(
+                                &super::super::quant::segment_file_path(files.dir(), boundary),
+                                segment_slots,
+                                q.bytes_per_vector(),
+                            )?,
+                            None => None,
+                        }
+                    };
+                    tail_covered = covered;
+                    loaded.push(SegmentHnsw::resident(
+                        boundary,
+                        boundary + covered,
+                        frozen,
+                        config.clone(),
+                        quant,
+                    ));
+                }
+            }
+        }
         files.hnsw_segments.store(Arc::new(loaded));
 
         {
             let tombstones = files.tombstones.load();
             let mut p = self.pending.lock();
             p.extend(uncovered);
-            for slot in boundary..next_slot as u32 {
+            for slot in boundary + tail_covered..next_slot as u32 {
                 if !tombstones.bit(slot as usize) {
                     p.push(slot);
                 }
@@ -187,10 +273,14 @@ impl CollectionStore {
         }
         Ok(())
     }
-    /// Build one HNSW file per completed segment.
+    /// Build one HNSW graph per group of complete segments, plus one for
+    /// the appendable tail when it holds live points.
     ///
-    /// Each graph is independent: a rebuild of one segment never touches the
-    /// others, and the appendable tail is left to exact scan.
+    /// Each graph is independent: a rebuild of one group never touches the
+    /// others. Serving the tail through a graph instead of the exact-scan
+    /// `pending` path changes only where distances come from for the same
+    /// slots; later writes materialize the frozen view on first mutation and
+    /// newer slots past the build snapshot stay in `pending` as before.
     pub(super) fn build_hnsw_index(&self, config: HnswConfig) -> Result<bool> {
         let _compact_guard = self.compact_mutex.lock();
         let _guard = self.build_mutex.lock();
@@ -211,9 +301,8 @@ impl CollectionStore {
         }
         self.building.store(true, AtomicOrdering::Relaxed);
         let build_started = Instant::now();
-        let step = segment_slots.max(1);
         let tombstones = self.data_arc().tombstones.load();
-        let total = (0..boundary)
+        let mut total = (0..boundary)
             .filter(|slot| !tombstones.bit(*slot as usize))
             .count();
         drop(tombstones);
@@ -221,9 +310,9 @@ impl CollectionStore {
             .store(total as u64, AtomicOrdering::Relaxed);
         self.build_inserted.store(0, AtomicOrdering::Relaxed);
 
-        let mut built = Vec::with_capacity((boundary / step) as usize + 1);
-        for start in (0..boundary).step_by(step as usize) {
-            let end = (start + step).min(boundary);
+        let groups = segments::hnsw_group_ranges(boundary, segment_slots);
+        let mut built = Vec::with_capacity(groups.len() + 1);
+        for (start, end) in groups {
             let live = {
                 let tombstones = self.data_arc().tombstones.load();
                 (start..end)
@@ -238,6 +327,7 @@ impl CollectionStore {
                     dim,
                     metric,
                     segment_slots,
+                    grouped: true,
                 },
                 &config,
             )? {
@@ -246,8 +336,52 @@ impl CollectionStore {
             self.build_inserted
                 .fetch_add(live as u64, AtomicOrdering::Relaxed);
         }
+        let published_tail = if next_slot > boundary as u64 {
+            let tail_live = {
+                let tombstones = self.data_arc().tombstones.load();
+                (boundary..next_slot as u32)
+                    .filter(|slot| !tombstones.bit(*slot as usize))
+                    .count()
+            };
+            if tail_live == 0 {
+                false
+            } else if let Some(segment) = self.rebuild_segment_hnsw(
+                SegmentBuildSpec {
+                    start: boundary,
+                    end: next_slot as u32,
+                    name: &name,
+                    dim,
+                    metric,
+                    segment_slots,
+                    grouped: false,
+                },
+                &config,
+            )? {
+                total += tail_live;
+                self.build_inserted
+                    .fetch_add(tail_live as u64, AtomicOrdering::Relaxed);
+                built.push(segment);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let published = !built.is_empty();
         self.data_arc().hnsw_segments.store(Arc::new(built));
+        // Slots now served by the fresh graphs leave `pending`: traversal
+        // reads live vectors, so values stay fresh and only the topology is
+        // approximate — the same posture as the drain path. Slots that
+        // arrived concurrently (at or past the build snapshot) are retained,
+        // as is an unpublished tail.
+        {
+            let mut pending = self.pending.lock();
+            pending.retain(|slot| {
+                (*slot as u64) >= next_slot
+                    || (!published_tail && (*slot as u64) >= boundary as u64)
+            });
+        }
         self.building.store(false, AtomicOrdering::Relaxed);
         self.needs_rebuild.store(
             self.pending_len() >= segment_slots.max(1) as usize,
@@ -256,7 +390,7 @@ impl CollectionStore {
         if published {
             self.metrics
                 .record_index_build(IndexTier::Hnsw, build_started.elapsed());
-            tracing::info!(collection = %name, points = total, "HNSW segment graphs published");
+            tracing::info!(collection = %name, points = total, "HNSW group graphs published");
         }
         Ok(published)
     }
@@ -310,6 +444,7 @@ impl CollectionStore {
             std::mem::take(&mut *p)
         };
         let step = segment_slots.max(1);
+        let group_slots = segments::hnsw_group_slots(segment_slots);
         let _guard = self.build_mutex.lock();
         let mut graphs = (**files.hnsw_segments.load()).clone();
         let vsnap = files.vectors.snapshot();
@@ -320,11 +455,11 @@ impl CollectionStore {
             if (slot as u64) >= boundary as u64 {
                 continue;
             }
-            let local_segment = slot / step * step;
-            if local_segment == 0 && slot < step {
-                // The first segment is still growing: incremental adjacency
+            let group = segments::hnsw_group_start(slot as u64, segment_slots);
+            if group == 0 && (slot as u64) < group_slots {
+                // The first group is still growing: incremental adjacency
                 // edits keep the graph live under concurrent reads. A
-                // resident first segment materializes here for the insert.
+                // resident first group materializes here for the insert.
                 if let Some(target) = graphs.iter_mut().find(|s| s.start == 0) {
                     if let Some(vector) = Vectors::read_slot_cow(
                         &vsnap,
@@ -353,13 +488,13 @@ impl CollectionStore {
                     continue;
                 }
             }
-            if !rebuild_starts.contains(&local_segment) {
-                rebuild_starts.push(local_segment);
+            if !rebuild_starts.contains(&group) {
+                rebuild_starts.push(group);
             }
         }
 
         for start in rebuild_starts {
-            let end = (start + step).min(boundary);
+            let end = (start as u64 + group_slots).min(boundary as u64) as u32;
             match self.rebuild_segment_hnsw(
                 SegmentBuildSpec {
                     start,
@@ -368,19 +503,21 @@ impl CollectionStore {
                     dim,
                     metric,
                     segment_slots,
+                    grouped: true,
                 },
                 &config,
             ) {
                 Ok(Some(segment)) => {
-                    if let Some(existing) = graphs.iter_mut().find(|s| s.start == start) {
-                        *existing = segment;
-                    } else {
-                        graphs.push(segment);
-                    }
+                    // A rebuilt group supersedes every published entry it
+                    // covers, including stale partial ranges left over from
+                    // an earlier tail era; the loader only ever opens one
+                    // graph per group frame.
+                    graphs.retain(|s| s.end <= start || s.start >= end);
+                    graphs.push(segment);
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    tracing::warn!(error = %e, "HNSW segment rebuild failed");
+                    tracing::warn!(error = %e, "HNSW group rebuild failed");
                     retained_on_failure.extend(
                         pending
                             .iter()

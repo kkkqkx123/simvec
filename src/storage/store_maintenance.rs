@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
 
@@ -461,12 +462,13 @@ impl CollectionStore {
                 .store(0, AtomicOrdering::Relaxed);
             return Ok(0);
         }
-        let (dim, metric, segment_slots, name, config) = {
+        let (dim, metric, segment_slots, next_slot, name, config) = {
             let inner = self.inner.read();
             (
                 inner.meta.vector_size,
                 inner.meta.distance,
                 inner.meta.segment_slots,
+                inner.meta.next_slot,
                 inner.meta.collection.clone(),
                 match &inner.meta.index {
                     IndexConfig::Hnsw(cfg) => cfg.clone(),
@@ -474,12 +476,95 @@ impl CollectionStore {
                 },
             )
         };
+        let boundary = super::segments::immutable_end(next_slot, segment_slots);
+        let group_slots = super::segments::hnsw_group_slots(segment_slots);
         let tombstones = data.tombstones.load();
         let vectors = data.vectors.snapshot();
         let _guard = self.build_mutex.lock();
-        let mut repaired = 0usize;
-        let mut graphs = Vec::with_capacity(segments.len());
+        // Partition published entries: complete-region entries regroup by
+        // frame (one rebuild covers the whole current frame, absorbing
+        // stale partial ranges left over from an earlier tail era), while
+        // tail entries keep per-entry handling below.
+        let mut frames: BTreeMap<u32, Vec<super::segment_hnsw::SegmentHnsw>> =
+            BTreeMap::new();
+        let mut tail_entries: Vec<super::segment_hnsw::SegmentHnsw> = Vec::new();
         for segment in segments.iter() {
+            if segment.start >= boundary {
+                tail_entries.push(segment.clone());
+            } else {
+                frames
+                    .entry(super::segments::hnsw_group_start(
+                        segment.start as u64,
+                        segment_slots,
+                    ))
+                    .or_default()
+                    .push(segment.clone());
+            }
+        }
+        let mut repaired = 0usize;
+        let mut graphs = Vec::with_capacity(segments.len() + frames.len());
+        for (gstart, members) in frames {
+            let gend = (gstart as u64 + group_slots).min(boundary as u64) as u32;
+            let dirty = members.iter().any(|member| {
+                let len = (member.end - member.start).max(1) as usize;
+                let dead = (member.start..member.end)
+                    .filter(|slot| tombstones.bit(*slot as usize))
+                    .count();
+                let drift = dead as f64 / len as f64;
+                // A few tombstones are repaired through their complete inbound
+                // neighborhoods; a dense stale graph is cheaper to rebuild.
+                // Heals materialize a resident segment once, then run on the
+                // heap graph for the rest of this pass.
+                !member.graph.covers_all(len) || drift > 0.25 || member.graph.stale_ratio() > 0.25
+            });
+            if dirty {
+                if let Some(rebuilt) = self.rebuild_segment_hnsw(
+                    crate::storage::index_lifecycle::SegmentBuildSpec {
+                        start: gstart,
+                        end: gend,
+                        name: &name,
+                        dim,
+                        metric,
+                        segment_slots,
+                        grouped: true,
+                    },
+                    &config,
+                )? {
+                    graphs.push(rebuilt);
+                    repaired += (gend - gstart) as usize;
+                    continue;
+                }
+            }
+            for mut member in members {
+                let dead = (member.start..member.end)
+                    .filter(|slot| tombstones.bit(*slot as usize))
+                    .count();
+                if dead > 0 {
+                    let metrics = self.metrics_arc();
+                    let dtype = data.vectors.dtype_meta();
+                    for slot in member.start..member.end {
+                        if tombstones.bit(slot as usize) {
+                            member.graph.heal_deleted_with_dtype(
+                                slot - member.start,
+                                &crate::index::hnsw::SegmentVectors {
+                                    vectors: &vectors,
+                                    segment_slots,
+                                    slot_base: member.start,
+                                    dtype,
+                                },
+                                |global| tombstones.bit(global as usize),
+                                &metrics,
+                            );
+                        }
+                    }
+                    repaired += dead;
+                }
+                graphs.push(member);
+            }
+        }
+        // Tail entries keep the per-entry discipline: heal live
+        // neighborhoods, rebuild only the tail range when too stale.
+        for segment in tail_entries {
             let len = (segment.end - segment.start).max(1) as usize;
             let dead = (segment.start..segment.end)
                 .filter(|slot| tombstones.bit(*slot as usize))
@@ -499,6 +584,7 @@ impl CollectionStore {
                         dim,
                         metric,
                         segment_slots,
+                        grouped: false,
                     },
                     &config,
                 )? {
@@ -507,7 +593,7 @@ impl CollectionStore {
                     continue;
                 }
             } else if dead > 0 {
-                let mut segment = segment.clone();
+                let mut segment = segment;
                 let metrics = self.metrics_arc();
                 let dtype = data.vectors.dtype_meta();
                 for slot in segment.start..segment.end {
@@ -529,7 +615,7 @@ impl CollectionStore {
                 graphs.push(segment);
                 continue;
             }
-            graphs.push(segment.clone());
+            graphs.push(segment);
         }
         data.hnsw_segments.store(Arc::new(graphs));
         // The sweep consumed every tombstone that existed when it started.

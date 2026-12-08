@@ -16,7 +16,7 @@ use std::sync::Arc;
 use memmap2::Mmap;
 
 use crate::error::Result;
-use crate::index::hnsw::{FrozenHnsw, SegmentVectors};
+use crate::index::hnsw::{FrozenHnsw, HnswProbeStats, SegmentVectors};
 use crate::index::HnswIndex;
 use crate::types::HnswConfig;
 
@@ -196,33 +196,37 @@ impl SegmentGraph {
         index.heal_deleted_with_dtype(slot, source, deleted);
     }
 
-    pub(super) fn probe_candidates(
+    /// Same fan-out as the segment-graph probe, plus the summed layer-0
+    /// beam counts for the one-shot query profiler. The normal search path
+    /// keeps calling the stats variant and ignores the counts unless the
+    /// profiler is armed.
+    pub(super) fn probe_candidates_with_stats(
         &self,
         ef: usize,
         k: usize,
         ctx: &crate::index::hnsw::HnswSearchContext<'_>,
-    ) -> Result<Vec<(f32, u32)>> {
+    ) -> Result<(Vec<(f32, u32)>, HnswProbeStats)> {
         match self {
-            SegmentGraph::Resident { frozen, .. } => frozen.probe_candidates(ef, k, ctx),
-            SegmentGraph::Materialized { index } => index.probe_candidates(ef, k, ctx),
+            SegmentGraph::Resident { frozen, .. } => frozen.probe_candidates_with_stats(ef, k, ctx),
+            SegmentGraph::Materialized { index } => index.probe_candidates_with_stats(ef, k, ctx),
         }
     }
 
-    pub(super) fn probe_candidates_iterative(
+    /// Same fan-out as the iterative segment-graph probe, plus the summed
+    /// layer-0 beam counts for the one-shot query profiler.
+    pub(super) fn probe_candidates_iterative_with_stats(
         &self,
         ef: usize,
         k: usize,
         max_iterations: usize,
         max_scan_tuples: Option<u64>,
         ctx: &crate::index::hnsw::HnswSearchContext<'_>,
-    ) -> Result<Vec<(f32, u32)>> {
+    ) -> Result<(Vec<(f32, u32)>, HnswProbeStats)> {
         match self {
-            SegmentGraph::Resident { frozen, .. } => {
-                frozen.probe_candidates_iterative(ef, k, max_iterations, max_scan_tuples, ctx)
-            }
-            SegmentGraph::Materialized { index } => {
-                index.probe_candidates_iterative(ef, k, max_iterations, max_scan_tuples, ctx)
-            }
+            SegmentGraph::Resident { frozen, .. } => frozen
+                .probe_candidates_iterative_with_stats(ef, k, max_iterations, max_scan_tuples, ctx),
+            SegmentGraph::Materialized { index } => index
+                .probe_candidates_iterative_with_stats(ef, k, max_iterations, max_scan_tuples, ctx),
         }
     }
 }
@@ -259,7 +263,26 @@ impl SegmentHnsw {
     }
 }
 
-/// File holding the graph of the segment starting at `start`.
+/// File holding the graph of the group starting at `start`.
+///
+/// Group graphs live at the generation root, not inside a segment
+/// directory: a group spans segments, so no single segment owns it. The
+/// name cannot collide with per-segment `hnsw_seg_*` files (which only a
+/// no-backcompat cleanup removes) or with the appendable-tail graph (which
+/// keeps the per-segment naming at the tail boundary).
+pub(crate) fn group_file_name(start: u32) -> String {
+    format!("hnsw_grp_{start:010}.bin")
+}
+
+/// Path of one HNSW group graph without creating anything: read paths use
+/// this so opening a store never mutates the directory it inspects.
+pub(crate) fn group_file_path(dir: &Path, start: u32) -> PathBuf {
+    dir.join(group_file_name(start))
+}
+
+pub(super) fn is_group_file(name: &str) -> bool {
+    name.starts_with("hnsw_grp_") && name.ends_with(".bin")
+}
 pub(crate) fn file_name(start: u32) -> String {
     format!("hnsw_seg_{start:010}.bin")
 }

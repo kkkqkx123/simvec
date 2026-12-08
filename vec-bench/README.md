@@ -52,14 +52,23 @@ python -m vec_bench run --backend simvec --dataset cohere_small_100k \
 # 指定索引与查询参数（画 recall-latency 曲线时逐档跑）
 python -m vec_bench run --backend simvec --dataset cohere_small_100k \
     --index-params '{"type": "hnsw", "m": 32, "ef_construct": 200}' \
-    --search-params '{"ef_search": 128}'
+    --search-params '{"ef_search": 64}'
 python -m vec_bench run --backend qdrant --dataset cohere_small_100k \
     --index-params '{"m": 32, "ef_construct": 200}' \
-    --search-params '{"hnsw_ef": 128}'
+    --search-params '{"hnsw_ef": 64}'
 python -m vec_bench run --backend pgvector --dataset cohere_small_100k \
     --dsn postgresql://user:pass@localhost/bench \
     --index-params '{"type": "hnsw", "m": 32, "ef_construction": 200}' \
-    --search-params '{"ef_search": 128}'
+    --search-params '{"ef_search": 64}'
+
+# 锚点曲线快捷档：一次插入、五档背靠背（32/48/64/96/128），与上面逐档跑等价
+python -m vec_bench run --backend simvec --dataset cohere_small_100k --sweep-preset anchor
+
+# flat-vs-flat 扫描底座对照（qdrant 精确扫描 vs simvec flat，召回恒为 1.0）
+python -m vec_bench run --backend simvec --dataset cohere_small_100k \
+    --index-params '{"type": "flat"}'
+python -m vec_bench run --backend qdrant --dataset cohere_small_100k \
+    --qdrant-url http://127.0.0.1:16333 --search-params '{"exact": true}'
 
 # qdrant 服务端模式（本地嵌入为默认；服务端需先起服务，集合按运行复用/清理）
 python -m vec_bench run --backend qdrant --dataset cohere_small_100k \
@@ -118,7 +127,14 @@ devs 服务器上数据集同步与离线 Python 环境见
 
 ## 结果对比建议
 
-同一数据集、同一 k 下，对每个后端跑 2–3 档索引参数（如 ef_search 128/256/512）
+锚点档为 ef64（`DEFAULT_ANCHOR_EF`），高召回档为 ef128：50k×1536 参考集上
+simvec ef32 即饱和（召回四档全同），ef64→ef128 纯多付延迟零召回收益。
+此后每轮基准必带 ef 曲线（`--sweep-preset anchor`，32/48/64/96/128 一次插入
+背靠背）与召回对齐声明，不以单点 p50 排名为结论；flat-vs-flat（qdrant
+`{"exact": true}` 对 simvec `{"type": "flat"}`）纳入常态对照，扫描底座
+回归以此为准。
+
+同一数据集、同一 k 下，对每个后端跑 2–3 档索引参数（如 ef_search 64/128/256）
 画 recall-latency 曲线；结果 JSON 中记录了全部参数，可直接并排比较。
 HNSW 曲线固定数据集与 k，建图参数取三档 × `--sweep-search-params` 扫 `ef_search`，
 并排比较要求召回对齐后再看延迟，不以单点 p50 排名为结论。
@@ -157,7 +173,10 @@ HNSW 曲线固定数据集与 k，建图参数取三档 × `--sweep-search-param
 ```bash
 cd vec-bench
 python insert_profile.py --dataset openai_small_50k \
-  --data-root /tmp/vec-bench/dataset --insert-batches 1000,5000
+  --data-root /tmp/vec-bench/dataset --insert-batches 100,1000,5000
 ```
+
+批量大小敏感性（写路径轻量复测，不动引擎）：flat 档跑 100/1000/5000 三档背靠背，
+量化每批固定成本；HNSW 形态不进该复测（建图噪声淹没批次效应）。
 
 默认值保持串行（`max_indexing_threads` 缺省），并行档只作可调档位，不承诺加速比。

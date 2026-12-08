@@ -144,6 +144,7 @@ impl HnswIndex {
         }
         let mut visited_count = 0usize;
         let mut live_results = 0usize;
+        let mut decoded_count = 0usize;
 
         for &cand in entries {
             if !live(cand.slot) || !scratch.mark_visited(cand.slot) {
@@ -201,6 +202,7 @@ impl HnswIndex {
                     .neighbors
                     .extend_from_slice(&node.layer(layer).read());
             }
+            decoded_count += 1;
             for idx in 0..scratch.neighbors.len() {
                 let slot = scratch.neighbors[idx];
                 if !scratch.mark_visited(slot) || !live(slot) {
@@ -239,6 +241,7 @@ impl HnswIndex {
             live: live_out,
             discarded: discarded_out,
             visited: visited_count,
+            decoded: decoded_count,
         }
     }
 
@@ -251,11 +254,22 @@ impl HnswIndex {
         k: usize,
         ctx: &HnswSearchContext<'_>,
     ) -> Result<Vec<(f32, u32)>> {
+        Ok(self.probe_candidates_with_stats(ef, k, ctx)?.0)
+    }
+
+    /// Same traversal as [`Self::probe_candidates`], plus the layer-0 beam
+    /// counts summed for the one-shot query profiler.
+    pub(crate) fn probe_candidates_with_stats(
+        &self,
+        ef: usize,
+        k: usize,
+        ctx: &HnswSearchContext<'_>,
+    ) -> Result<(Vec<(f32, u32)>, super::HnswProbeStats)> {
         let Some(entry) = *self.entry.read() else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), super::HnswProbeStats::default()));
         };
         let Some(dist) = self.cand_dist(ctx, entry.slot) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), super::HnswProbeStats::default()));
         };
 
         let mut best = Cand {
@@ -269,15 +283,22 @@ impl HnswIndex {
         }
 
         let w = self.search_layer(&[best], ef.max(k), 0, ctx);
-        Ok(w.live
-            .into_iter()
-            .map(|c| {
-                (
-                    crate::distance::to_score(self.metric, c.dist),
-                    c.slot + ctx.slot_base,
-                )
-            })
-            .collect())
+        let stats = super::HnswProbeStats {
+            visited: w.visited,
+            decoded: w.decoded,
+        };
+        Ok((
+            w.live
+                .into_iter()
+                .map(|c| {
+                    (
+                        crate::distance::to_score(self.metric, c.dist),
+                        c.slot + ctx.slot_base,
+                    )
+                })
+                .collect(),
+            stats,
+        ))
     }
 
     /// Iterative kNN: like `probe_candidates` but resumes from discarded
@@ -291,19 +312,22 @@ impl HnswIndex {
     /// `ef_search` is too small to cover the result set, the search resumes
     /// from candidates that were evicted from the live set rather than simply
     /// doubling `ef`.
-    pub(crate) fn probe_candidates_iterative(
+    ///
+    /// Returns the candidates plus the summed layer-0 beam counts for the
+    /// one-shot query profiler.
+    pub(crate) fn probe_candidates_iterative_with_stats(
         &self,
         ef: usize,
         k: usize,
         max_iterations: usize,
         max_scan_tuples: Option<u64>,
         ctx: &HnswSearchContext<'_>,
-    ) -> Result<Vec<(f32, u32)>> {
+    ) -> Result<(Vec<(f32, u32)>, super::HnswProbeStats)> {
         let Some(entry) = *self.entry.read() else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), super::HnswProbeStats::default()));
         };
         let Some(dist) = self.cand_dist(ctx, entry.slot) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), super::HnswProbeStats::default()));
         };
 
         let mut best = Cand {
@@ -320,12 +344,14 @@ impl HnswIndex {
         let mut all_discarded: Vec<Cand> = Vec::with_capacity(ef * max_iterations.max(1));
         let mut current_entries = vec![best];
         let mut visited_total: u64 = 0;
+        let mut decoded_total: u64 = 0;
 
         for _ in 0..max_iterations {
             let result = self.search_layer(&current_entries, ef, 0, ctx);
             all_results.extend(result.live);
             all_discarded.extend(result.discarded);
             visited_total += result.visited as u64;
+            decoded_total += result.decoded as u64;
 
             if all_results.len() >= k {
                 break;
@@ -349,15 +375,22 @@ impl HnswIndex {
         // Deduplicate by slot (keep closest), sort, and take top-k.
         all_results.sort_unstable_by(|a, b| a.dist.total_cmp(&b.dist));
         all_results.dedup_by_key(|c| c.slot);
-        Ok(all_results
-            .into_iter()
-            .take(k)
-            .map(|c| {
-                (
-                    crate::distance::to_score(self.metric, c.dist),
-                    c.slot + ctx.slot_base,
-                )
-            })
-            .collect())
+        let stats = super::HnswProbeStats {
+            visited: visited_total as usize,
+            decoded: decoded_total as usize,
+        };
+        Ok((
+            all_results
+                .into_iter()
+                .take(k)
+                .map(|c| {
+                    (
+                        crate::distance::to_score(self.metric, c.dist),
+                        c.slot + ctx.slot_base,
+                    )
+                })
+                .collect(),
+            stats,
+        ))
     }
 }
