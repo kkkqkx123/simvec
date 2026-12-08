@@ -1,6 +1,6 @@
-//! WAL replay cost: scan vs apply split, and what a segment index would save.
+//! WAL replay cost: scan vs apply split, and what a record index would save.
 //!
-//! The replay path scans every WAL segment mmap sequentially and then
+//! The replay path scans the single log mapping sequentially and then
 //! applies every record above the generation floor. A sparse offset index
 //! would only remove the *scan* part, so this bench reports the two parts
 //! separately:
@@ -65,8 +65,8 @@ fn build_fixture(live: u64, blob: bool) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().join("bench");
     let storage = simvec::types::StorageConfig {
-        // Small log segments force multi-segment replay, which is what an
-        // offset index would accelerate.
+        // A small initial capacity forces file growth during the fixture,
+        // which is what a production log looks like after sustained writes.
         wal_segment_bytes: 64 * 1024,
         ..simvec::types::StorageConfig::default()
     };
@@ -85,9 +85,8 @@ fn build_fixture(live: u64, blob: bool) -> tempfile::TempDir {
             }])
             .expect("upsert");
         // Keep WAL batches production-shaped: a tight loop lets the commit
-        // queue coalesce everything into one giant batch (and one giant
-        // segment, since a segment always grows to fit a batch). Yielding
-        // periodically restores multi-batch, multi-segment logs.
+        // queue coalesce everything into one giant batch. Yielding
+        // periodically restores multi-batch logs.
         if id % 97 == 0 {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -100,7 +99,7 @@ fn build_fixture(live: u64, blob: bool) -> tempfile::TempDir {
 struct Row {
     txns: u64,
     wal_bytes: u64,
-    segments: usize,
+    live_window: u64,
     scan_ms: f64,
     open_ms: f64,
 }
@@ -114,7 +113,7 @@ fn run_case(live: u64, blob: bool) -> Row {
     // Pure scan cost: decode every record, apply nothing.
     let started = Instant::now();
     let wal = Wal::open_or_create(&wal_dir, 64 * 1024).expect("wal open");
-    let segments = wal.segment_names().len();
+    let (win_start, win_end) = wal.valid_range().expect("the log has a window");
     let mut decoded = 0u64;
     wal.replay(|_| {
         decoded += 1;
@@ -134,7 +133,7 @@ fn run_case(live: u64, blob: bool) -> Row {
     Row {
         txns: live,
         wal_bytes,
-        segments,
+        live_window: win_end - win_start,
         scan_ms,
         open_ms,
     }
@@ -144,8 +143,8 @@ fn main() {
     let live = quick::scale(20_000, 2_000) as u64;
     println!("\nwal replay cost (live={live}, dim={DIM}, wal_segment_bytes=64KiB)");
     println!(
-        "{:>8} {:>6} {:>10} {:>9} {:>10} {:>9} {:>10}",
-        "blob", "txns", "wal_bytes", "segments", "scan_ms", "open_ms", "scan/open"
+        "{:>8} {:>6} {:>10} {:>10} {:>10} {:>9} {:>10}",
+        "blob", "txns", "wal_bytes", "live_window", "scan_ms", "open_ms", "scan/open"
     );
     for blob in [false, true] {
         let row = run_case(live, blob);
@@ -156,7 +155,7 @@ fn main() {
             if blob { "yes" } else { "no" },
             row.txns,
             row.wal_bytes,
-            row.segments,
+            row.live_window,
             row.scan_ms,
             row.open_ms,
             ratio,

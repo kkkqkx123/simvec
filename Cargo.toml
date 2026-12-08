@@ -107,6 +107,10 @@ name = "wal_replay_bench"
 harness = false
 
 [[bench]]
+name = "wal_append_bench"
+harness = false
+
+[[bench]]
 name = "snapshot_window_bench"
 harness = false
 

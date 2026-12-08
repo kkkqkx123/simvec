@@ -93,10 +93,23 @@ def _spread(xs: list[float]) -> float | None:
     return (max(xs) - min(xs)) / abs(med)
 
 
+def _abs_spread(xs: list[float]) -> float:
+    """Absolute spread (max-min) in native units; 0.0 when empty.
+
+    Relative spread over-triggers at small scales (+-0.3ms on a 2ms query
+    reads as 0.15): judges must read the absolute number alongside the
+    relative one before declaring a sub-millisecond gap real or noise.
+    """
+    if not xs:
+        return 0.0
+    return float(max(xs) - min(xs))
+
+
 def _repeat_track(r: dict) -> dict:
     return {
         "insert_vec_per_s": r.get("insert_vec_per_s", 0.0),
         "insert_seconds": r.get("insert_seconds", 0.0),
+        "ready_seconds": r.get("ready_seconds", 0.0),
         "p50_ms": (r.get("latency") or {}).get("p50_ms") or 0.0,
         "p95_ms": (r.get("latency") or {}).get("p95_ms") or 0.0,
         "recall_mean": (r.get("recall") or {}).get("mean") or 0.0,
@@ -109,6 +122,7 @@ def summarize_repeats(runs: list[dict], threshold: float = REPEAT_SPREAD_THRESHO
     keys = list(tracked[0]) if tracked else []
     median = {k: _median([t[k] for t in tracked]) for k in keys}
     spread = {k: _spread([t[k] for t in tracked]) for k in keys}
+    abs_spread = {k: _abs_spread([t[k] for t in tracked]) for k in keys}
     judged = {k: v for k, v in spread.items() if v is not None}
     worst = max(judged.values()) if judged else 0.0
     hosts = sorted({r.get("host") for r in runs})
@@ -126,6 +140,7 @@ def summarize_repeats(runs: list[dict], threshold: float = REPEAT_SPREAD_THRESHO
         "threshold": threshold,
         "median": median,
         "spread": spread,
+        "abs_spread": abs_spread,
         "worst_spread": worst,
         "verdict": verdict,
         "hosts": hosts,
@@ -291,6 +306,11 @@ def run(
         "insert_seconds": insert_s,
         "insert_vec_per_s": inserted / insert_s if insert_s else 0.0,
         "optimize_seconds": optimize_s,
+        # Time from first insert byte to query-ready: the honest bulk-load
+        # cost. Insert and optimize partition the same work differently on
+        # every backend (index-during-insert vs deferred rebuild), so only
+        # the total is comparable across backends.
+        "ready_seconds": insert_s + optimize_s,
         "search_seconds": search_s,
         "search_qps": len(queries) / search_s if search_s else 0.0,
         "recall": {
@@ -389,6 +409,8 @@ def run_sweep(
             "insert_seconds": insert_s,
             "insert_vec_per_s": inserted / insert_s if insert_s else 0.0,
             "optimize_seconds": optimize_s,
+            # See `run`: only insert+optimize total is comparable across backends.
+            "ready_seconds": insert_s + optimize_s,
             "search_seconds": search_s,
             "search_qps": len(queries) / search_s if search_s else 0.0,
             "recall": {

@@ -177,6 +177,11 @@ python insert_profile.py --dataset openai_small_50k \
 ```
 
 批量大小敏感性（写路径轻量复测，不动引擎）：flat 档跑 100/1000/5000 三档背靠背，
-量化每批固定成本；HNSW 形态不进该复测（建图噪声淹没批次效应）。
+量化每批固定成本；HNSW 形态不进该复测（建图噪声淹没批次效应）。每次运行自带
+四重防护：throwaway 预热插入（首档免冷启动）、工作目录文件系统设备地板校准
+（`device_floor_ms`，单批 FFI 不可能快过它，慢盘读成慢盘不读成慢代码）、
+`--bulk-load/--no-bulk-load` 显式开关（与 sweep 的 bulk 档对齐，记入报告）、
+`--preload/--no-preload`（默认预载全部批次再计时，测量窗内不再有 parquet
+解码与文件读跟引擎线程抢 CPU；关掉则回到旧流式形状）。
 
 默认值保持串行（`max_indexing_threads` 缺省），并行档只作可调档位，不承诺加速比。
