@@ -302,10 +302,7 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
                         json!(state.ann_needs_rebuild),
                     );
                     row.insert("ann_dirty".to_string(), json!(state.ann_dirty));
-                    row.insert(
-                        "quantization_state".to_string(),
-                        json!(state.quantization),
-                    );
+                    row.insert("quantization_state".to_string(), json!(state.quantization));
                     row.insert("garbage_ratio".to_string(), json!(state.garbage_ratio));
                 }
                 rows.push(Value::Object(row));
@@ -456,7 +453,12 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
             }))
         }
         "import" => {
-            require(args, 2, usize::MAX, "import <collection> <path|-> [options]")?;
+            require(
+                args,
+                2,
+                usize::MAX,
+                "import <collection> <path|-> [options]",
+            )?;
             let collection = &args[0];
             let source = &args[1];
             let mut options = ImportOptions {
@@ -509,9 +511,7 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
                     }
                     "--infer-types" => options.infer_types = true,
                     other => {
-                        return Err(CliError::usage(format!(
-                            "import: unknown option {other:?}"
-                        )))
+                        return Err(CliError::usage(format!("import: unknown option {other:?}")))
                     }
                 }
             }
@@ -530,7 +530,12 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
             output.print_json(&json!({ "imported": total }))
         }
         "export" => {
-            require(args, 2, usize::MAX, "export <collection> <path|-> [options]")?;
+            require(
+                args,
+                2,
+                usize::MAX,
+                "export <collection> <path|-> [options]",
+            )?;
             let collection = &args[0];
             let target = &args[1];
             let mut format = DataFormat::Auto;
@@ -546,8 +551,9 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
                         let raw = iter
                             .next()
                             .ok_or_else(|| CliError::usage("export: --format needs a value"))?;
-                        format = DataFormat::parse(raw)
-                            .ok_or_else(|| CliError::usage(format!("export: unknown format {raw:?}")))?;
+                        format = DataFormat::parse(raw).ok_or_else(|| {
+                            CliError::usage(format!("export: unknown format {raw:?}"))
+                        })?;
                         if format == DataFormat::Auto {
                             return Err(CliError::usage(
                                 "export: --format must be json, jsonl or csv",
@@ -589,9 +595,7 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
                     }
                     "--no-vector" => with_vector = false,
                     other => {
-                        return Err(CliError::usage(format!(
-                            "export: unknown option {other:?}"
-                        )))
+                        return Err(CliError::usage(format!("export: unknown option {other:?}")))
                     }
                 }
             }
@@ -603,9 +607,9 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
             } else if format == DataFormat::Auto {
                 format = DataFormat::Jsonl;
             }
-            let config = engine
-                .collection_config(collection)?
-                .ok_or_else(|| CliError::not_found(format!("collection not found: {collection}")))?;
+            let config = engine.collection_config(collection)?.ok_or_else(|| {
+                CliError::not_found(format!("collection not found: {collection}"))
+            })?;
             let single_space = config.vectors.len() == 1;
             if format == DataFormat::Csv && !single_space {
                 return Err(CliError::usage(

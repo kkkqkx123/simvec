@@ -21,10 +21,17 @@ fn usage_errors_exit_two() {
 
     // Mutually exclusive search controls.
     create_dense(root, "docs", 2);
-    simvec(root, "search_vector docs '[1,0]' --radius 0.5 --threshold 0.2").fails(2);
-    simvec(root, "search_vector docs '[1,0]' --threshold 0.2 --no-threshold")
-        .fails(2)
-        .err_has("mutually exclusive");
+    simvec(
+        root,
+        "search_vector docs '[1,0]' --radius 0.5 --threshold 0.2",
+    )
+    .fails(2);
+    simvec(
+        root,
+        "search_vector docs '[1,0]' --threshold 0.2 --no-threshold",
+    )
+    .fails(2)
+    .err_has("mutually exclusive");
     // Unknown flag on the one-shot search path.
     simvec(root, "search_vector docs '[1,0]' --wat").fails(2);
 }
@@ -105,8 +112,12 @@ fn json_error_format_is_machine_readable() {
 fn unknown_command_suggests_the_nearest_one() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    simvec(root, "serch docs").fails(2).err_has("did you mean search");
-    simvec(root, ".tabel").fails(2).err_has("did you mean .tables");
+    simvec(root, "serch docs")
+        .fails(2)
+        .err_has("did you mean search");
+    simvec(root, ".tabel")
+        .fails(2)
+        .err_has("did you mean .tables");
 }
 
 #[test]

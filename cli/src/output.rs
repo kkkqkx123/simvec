@@ -192,10 +192,7 @@ impl Output {
         match value {
             Value::Array(items) if items.len() > max => {
                 let kept = items.iter().take(max).cloned().collect();
-                (
-                    Value::Array(kept),
-                    Some((max, items.len())),
-                )
+                (Value::Array(kept), Some((max, items.len())))
             }
             other => (other.clone(), None),
         }
@@ -418,10 +415,7 @@ fn render_table(value: &Value) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-fn format_row<'a>(
-    cells: impl Iterator<Item = (&'a str, bool)>,
-    widths: &[usize],
-) -> String {
+fn format_row<'a>(cells: impl Iterator<Item = (&'a str, bool)>, widths: &[usize]) -> String {
     let mut line = String::new();
     for (index, (text, numeric)) in cells.enumerate() {
         if index > 0 {

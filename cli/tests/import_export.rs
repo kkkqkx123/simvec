@@ -142,7 +142,10 @@ fn limits_filters_and_vectors_are_honoured() {
     )
     .ok()
     .out_has("{\"exported\":2");
-    assert_eq!(std::fs::read_to_string(&limited).unwrap().lines().count(), 2);
+    assert_eq!(
+        std::fs::read_to_string(&limited).unwrap().lines().count(),
+        2
+    );
 
     let filtered = root.join("filtered.jsonl");
     simvec(
@@ -241,7 +244,10 @@ fn infer_types_restores_scalars_but_keeps_leading_zeros() {
     // a string so identifiers like 007 do not turn into 7.
     simvec(
         root,
-        &format!("import typed '{}' --format csv --infer-types", file.display()),
+        &format!(
+            "import typed '{}' --format csv --infer-types",
+            file.display()
+        ),
     )
     .ok();
     simvec(root, "get typed p1")

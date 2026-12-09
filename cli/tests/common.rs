@@ -97,10 +97,7 @@ fn spawn(root: &Path, options: &[&str], command: Option<&str>) -> Run {
     if let Some(command) = command {
         args.push(command.to_string());
     }
-    let output = base_command()
-        .args(&args)
-        .output()
-        .expect("run simvec");
+    let output = base_command().args(&args).output().expect("run simvec");
     Run {
         code: output.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&output.stdout).to_string(),

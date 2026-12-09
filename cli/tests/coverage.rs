@@ -23,7 +23,9 @@ fn collection_commands_report_what_they_did() {
     simvec(root, "exists nope").ok().out_has("0");
     simvec(root, "list").ok().out_has("[\"docs\"]");
     simvec(root, "info docs").ok().out_has("\"vector_size\":2");
-    simvec(root, "config docs").ok().out_has("\"distance\":\"Cosine\"");
+    simvec(root, "config docs")
+        .ok()
+        .out_has("\"distance\":\"Cosine\"");
 
     // `path` names the engine root; it must be the directory we opened.
     simvec(root, "path")
@@ -145,7 +147,9 @@ fn read_commands_page_and_filter() {
         .out_has("\"id\":\"a\"");
 
     // Paging: the cursor is a point id, and `after` is optional.
-    simvec(root, "scroll docs 2").ok().out_has("\"next_offset\":\"b\"");
+    simvec(root, "scroll docs 2")
+        .ok()
+        .out_has("\"next_offset\":\"b\"");
     simvec(root, "scroll docs 2 after b")
         .ok()
         .out_has("\"points\":[{\"id\":\"c\"");
@@ -170,9 +174,12 @@ fn transaction_applies_upserts_and_deletes() {
     .out_has("{\"applied\":2}");
     simvec(root, "count docs").ok().out_has("2");
 
-    simvec(root, "txn '[{\"op\":\"delete\",\"collection\":\"docs\",\"id\":\"a\"}]'")
-        .ok()
-        .out_has("{\"applied\":1}");
+    simvec(
+        root,
+        "txn '[{\"op\":\"delete\",\"collection\":\"docs\",\"id\":\"a\"}]'",
+    )
+    .ok()
+    .out_has("{\"applied\":1}");
     simvec(root, "count docs").ok().out_has("1");
 }
 
@@ -200,11 +207,15 @@ fn maintenance_commands_report_state() {
         .ok()
         .out_has("\"drained\":\"docs\"");
     simvec(root, "compact docs").ok().out_has("\"compacted\":");
-    simvec(root, "metrics docs").ok().out_has("\"search_total\"");
+    simvec(root, "metrics docs")
+        .ok()
+        .out_has("\"search_total\"");
     simvec(root, "maintenance_status docs")
         .ok()
         .out_has("\"healthy\":true");
-    simvec(root, "maintenance").ok().out_has("\"sweep\":\"done\"");
+    simvec(root, "maintenance")
+        .ok()
+        .out_has("\"sweep\":\"done\"");
 }
 
 #[test]
@@ -302,12 +313,9 @@ fn update_vectors_patches_one_named_space() {
     )
     .ok();
 
-    simvec(
-        root,
-        r#"update_vectors multi p '{"a":{"Dense":[0,1]}}'"#,
-    )
-    .ok()
-    .out_has("{\"updated\":\"p\"}");
+    simvec(root, r#"update_vectors multi p '{"a":{"Dense":[0,1]}}'"#)
+        .ok()
+        .out_has("{\"updated\":\"p\"}");
 
     // The patched space changed, the untouched one did not.
     simvec(root, "get multi p")

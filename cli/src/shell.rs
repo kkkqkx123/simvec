@@ -27,10 +27,22 @@ const DOT_COMMANDS: &[(&str, &str)] = &[
     (".echo on|off", "echo commands before execution"),
     (".bail on|off", "stop scripts on the first error"),
     (".timer on|off", "time engine commands on stderr"),
-    (".stats on|off", "print rows/bytes/milliseconds after each command"),
-    (".mode json|pretty|jsonl|csv|table|raw", "select result rendering"),
-    (".error-format auto|text|json", "select error rendering (auto = json under an agent runtime)"),
-    (".read-only on|off", "refuse write commands for the rest of the session"),
+    (
+        ".stats on|off",
+        "print rows/bytes/milliseconds after each command",
+    ),
+    (
+        ".mode json|pretty|jsonl|csv|table|raw",
+        "select result rendering",
+    ),
+    (
+        ".error-format auto|text|json",
+        "select error rendering (auto = json under an agent runtime)",
+    ),
+    (
+        ".read-only on|off",
+        "refuse write commands for the rest of the session",
+    ),
     (".max-rows <n|off>", "truncate data rows in array results"),
     (".version", "print the shell version"),
 ];
@@ -239,9 +251,7 @@ impl Shell {
             let engine = match self.engine.as_ref() {
                 Some(engine) => engine,
                 None => {
-                    self.report_error(CliError::usage(
-                        "no engine is open; use .open <path>",
-                    ));
+                    self.report_error(CliError::usage("no engine is open; use .open <path>"));
                     return;
                 }
             };
@@ -461,7 +471,8 @@ fn command_names() -> impl Iterator<Item = &'static str> {
 fn is_dot_command(name: &str) -> bool {
     DOT_COMMANDS
         .iter()
-        .any(|(usage, _)| usage.split_whitespace().next() == Some(name)) || name == ".exit"
+        .any(|(usage, _)| usage.split_whitespace().next() == Some(name))
+        || name == ".exit"
 }
 
 fn dot_names() -> impl Iterator<Item = &'static str> {

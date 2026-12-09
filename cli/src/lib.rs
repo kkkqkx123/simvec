@@ -131,9 +131,7 @@ const AGENT_MARKERS: &[&str] = &[
 
 fn agent_environment() -> bool {
     AGENT_MARKERS.iter().any(|name| match std::env::var(name) {
-        Ok(value) => {
-            !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
-        }
+        Ok(value) => !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false"),
         Err(_) => false,
     })
 }
@@ -239,9 +237,7 @@ fn parse_args(args: Vec<String>) -> std::result::Result<Invocation, CliError> {
                 file = Some(require_value(&mut iter, "--file")?);
             }
             "--storage" => storage_json = Some(require_value(&mut iter, "--storage")?),
-            "--storage-file" => {
-                storage_file = Some(require_value(&mut iter, "--storage-file")?)
-            }
+            "--storage-file" => storage_file = Some(require_value(&mut iter, "--storage-file")?),
             "--mode" => {
                 let raw = require_value(&mut iter, "--mode")?;
                 mode = Some(OutputMode::parse(&raw).ok_or_else(|| {
@@ -252,9 +248,9 @@ fn parse_args(args: Vec<String>) -> std::result::Result<Invocation, CliError> {
             }
             "--max-rows" => {
                 let raw = require_value(&mut iter, "--max-rows")?;
-                let rows: usize = raw
-                    .parse()
-                    .map_err(|err| CliError::usage(format!("--max-rows: invalid number {raw:?}: {err}")))?;
+                let rows: usize = raw.parse().map_err(|err| {
+                    CliError::usage(format!("--max-rows: invalid number {raw:?}: {err}"))
+                })?;
                 max_rows = Some(rows);
             }
             "--error-format" => {

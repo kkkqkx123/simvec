@@ -212,9 +212,9 @@ fn array_vector(command: &str, value: &Value) -> Result<VectorData> {
 fn sparse_vector(command: &str, value: &Value) -> Result<VectorData> {
     match value {
         Value::Object(map) => {
-            let indices = map
-                .get("indices")
-                .ok_or_else(|| CliError::usage(format!("{command}: sparse vector needs indices")))?;
+            let indices = map.get("indices").ok_or_else(|| {
+                CliError::usage(format!("{command}: sparse vector needs indices"))
+            })?;
             let values = map
                 .get("values")
                 .ok_or_else(|| CliError::usage(format!("{command}: sparse vector needs values")))?;
@@ -359,7 +359,8 @@ pub fn points(command: &str, text: &str) -> Result<Vec<VectorPoint>> {
 
 /// One point from a JSON value; shared by `upsert` and `import`.
 pub fn point_from_value(command: &str, value: Value) -> Result<VectorPoint> {
-    let dto: PointDto = serde_json::from_value(value).map_err(|err| CliError::json(command, err))?;
+    let dto: PointDto =
+        serde_json::from_value(value).map_err(|err| CliError::json(command, err))?;
     dto.into_point(command)
 }
 

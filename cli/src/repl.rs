@@ -83,8 +83,7 @@ impl Repl {
             .ok()?
             .auto_add_history(false)
             .build();
-        let mut editor: Editor<SimvecHelper, DefaultHistory> =
-            Editor::with_config(config).ok()?;
+        let mut editor: Editor<SimvecHelper, DefaultHistory> = Editor::with_config(config).ok()?;
         let names = Arc::new(Mutex::new(Vec::new()));
         editor.set_helper(Some(SimvecHelper {
             commands,
@@ -242,7 +241,10 @@ mod tests {
         for command in [".read", ".output", ".open"] {
             assert!(wants_path_completion(command), "{command}");
             // head may already carry part of the path being completed.
-            assert!(wants_path_completion(&format!("{command} /tmp/")), "{command}");
+            assert!(
+                wants_path_completion(&format!("{command} /tmp/")),
+                "{command}"
+            );
         }
         // Non-path dot commands and engine commands keep the generic branch.
         assert!(!wants_path_completion(".tables"));
@@ -270,7 +272,10 @@ mod tests {
         let hit = candidates
             .iter()
             .any(|pair| pair.display.contains("simvec_completion_probe.simvec"));
-        let shown: Vec<&str> = candidates.iter().map(|pair| pair.display.as_str()).collect();
+        let shown: Vec<&str> = candidates
+            .iter()
+            .map(|pair| pair.display.as_str())
+            .collect();
         assert!(hit, "expected a filename candidate for {line:?}: {shown:?}");
 
         let _ = std::fs::remove_file(&unique);

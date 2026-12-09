@@ -150,9 +150,7 @@ impl From<VectorSearchError> for CliError {
             VectorSearchError::InsufficientSpace { .. } => ErrorKind::Capacity,
             VectorSearchError::Io(_) => ErrorKind::Io,
             VectorSearchError::Internal(_) => ErrorKind::Internal,
-            VectorSearchError::Serialization(_) | VectorSearchError::Json(_) => {
-                ErrorKind::Internal
-            }
+            VectorSearchError::Serialization(_) | VectorSearchError::Json(_) => ErrorKind::Internal,
             VectorSearchError::InvalidCollectionName(_)
             | VectorSearchError::InvalidConfig(_)
             | VectorSearchError::InvalidVectorDimension { .. }

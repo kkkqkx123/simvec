@@ -112,7 +112,10 @@ pub fn read_jsonl(command: &str, text: &str) -> Result<Vec<VectorPoint>> {
             continue;
         }
         let value: Value = serde_json::from_str(trimmed).map_err(|err| {
-            CliError::usage(format!("{command}: line {}: invalid JSON: {err}", index + 1))
+            CliError::usage(format!(
+                "{command}: line {}: invalid JSON: {err}",
+                index + 1
+            ))
         })?;
         points.push(dto::point_from_value(command, value)?);
     }
@@ -126,12 +129,12 @@ fn read_csv(command: &str, text: &str, options: &ImportOptions) -> Result<Vec<Ve
     let records = parse_csv(text);
     let mut rows = records.into_iter();
     let header = rows.next().ok_or_else(|| {
-        CliError::usage(format!("{command}: CSV input is empty (a header row is required)"))
+        CliError::usage(format!(
+            "{command}: CSV input is empty (a header row is required)"
+        ))
     })?;
     let id_at = header.iter().position(|name| name == &options.id_field);
-    let vector_at = header
-        .iter()
-        .position(|name| name == &options.vector_field);
+    let vector_at = header.iter().position(|name| name == &options.vector_field);
     let (Some(id_at), Some(vector_at)) = (id_at, vector_at) else {
         return Err(CliError::usage(format!(
             "{command}: CSV needs \"{}\" (id) and \"{}\" (vector) columns; found [{}]",
@@ -152,7 +155,11 @@ fn read_csv(command: &str, text: &str, options: &ImportOptions) -> Result<Vec<Ve
                 index + 2
             )));
         }
-        let raw_vector = record.get(vector_at).map(String::as_str).unwrap_or("").trim();
+        let raw_vector = record
+            .get(vector_at)
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim();
         let data = parse_csv_vector(command, raw_vector, options.vector_sep)?;
         let mut payload = Map::new();
         for (column, name) in header.iter().enumerate() {
@@ -252,9 +259,8 @@ fn parse_csv_vector(command: &str, cell: &str, separator: char) -> Result<Vector
         )));
     }
     if cell.starts_with('[') || cell.starts_with('{') {
-        let value: Value = serde_json::from_str(cell).map_err(|err| {
-            CliError::usage(format!("{command}: CSV vector is not JSON: {err}"))
-        })?;
+        let value: Value = serde_json::from_str(cell)
+            .map_err(|err| CliError::usage(format!("{command}: CSV vector is not JSON: {err}")))?;
         return dto::vector_data(command, &value);
     }
     let mut floats = Vec::new();
@@ -263,9 +269,9 @@ fn parse_csv_vector(command: &str, cell: &str, separator: char) -> Result<Vector
         if part.is_empty() {
             continue;
         }
-        let value: f32 = part
-            .parse()
-            .map_err(|err| CliError::usage(format!("{command}: invalid vector number {part:?}: {err}")))?;
+        let value: f32 = part.parse().map_err(|err| {
+            CliError::usage(format!("{command}: invalid vector number {part:?}: {err}"))
+        })?;
         floats.push(value);
     }
     if floats.is_empty() {

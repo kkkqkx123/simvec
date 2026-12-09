@@ -124,7 +124,9 @@ fn version_and_schema_are_available() {
     simvec(root, ".schema docs")
         .ok()
         .out_has("\"vector_size\":2");
-    simvec(root, ".info docs").ok().out_has("\"points_count\":4");
+    simvec(root, ".info docs")
+        .ok()
+        .out_has("\"points_count\":4");
 }
 
 #[test]
@@ -159,15 +161,22 @@ fn agent_environments_get_json_errors() {
     assert_eq!(parsed["error"]["kind"], "not_found");
     assert_eq!(parsed["error"]["code"], 3);
     assert!(
-        parsed["error"]["message"].as_str().is_some_and(|m| !m.is_empty()),
+        parsed["error"]["message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty()),
         "{}",
         run.stderr
     );
 
     // An explicit format always wins, so scripts stay predictable.
-    simvec_env(root, &["--error-format", "text"], &[("CLAUDECODE", "1")], "count nope")
-        .fails(3)
-        .err_has("collection not found");
+    simvec_env(
+        root,
+        &["--error-format", "text"],
+        &[("CLAUDECODE", "1")],
+        "count nope",
+    )
+    .fails(3)
+    .err_has("collection not found");
     // A marker set to a false-y value does not trigger JSON.
     simvec_env(root, &[], &[("SIMVEC_AGENT", "0")], "count nope")
         .fails(3)
@@ -215,7 +224,11 @@ fn error_format_dot_command_switches_the_failure_channel() {
     // The dot command accepts the same three spellings as the startup flag,
     // including `auto`: with an agent marker set it switches to JSON at the
     // moment the failure is reported, and without one it stays text.
-    let auto_agent = script_env(root, &[("GEMINI_CLI", "1")], ".error-format auto\ncount nope\n");
+    let auto_agent = script_env(
+        root,
+        &[("GEMINI_CLI", "1")],
+        ".error-format auto\ncount nope\n",
+    );
     auto_agent.fails(3);
     let last = auto_agent.stderr.lines().last().expect("one error line");
     let parsed: serde_json::Value =
@@ -227,7 +240,9 @@ fn error_format_dot_command_switches_the_failure_channel() {
     assert!(!auto_text.stderr.trim_start().starts_with('{'));
 
     // An unknown spelling is a usage error, not a silent fallback.
-    script(root, ".error-format bogus\n").fails(2).err_has("expected auto, text or json");
+    script(root, ".error-format bogus\n")
+        .fails(2)
+        .err_has("expected auto, text or json");
 }
 
 #[test]
@@ -237,7 +252,13 @@ fn additional_agent_markers_are_detected() {
 
     // Markers aligned with ladybug's shell (beyond the original four) also
     // switch the failure channel to JSON.
-    for marker in ["GEMINI_CLI", "COPILOT_AGENT", "CODEX_CI", "AI_AGENT", "AGENT"] {
+    for marker in [
+        "GEMINI_CLI",
+        "COPILOT_AGENT",
+        "CODEX_CI",
+        "AI_AGENT",
+        "AGENT",
+    ] {
         let run = simvec_env(root, &[], &[(marker, "1")], "count nope");
         run.fails(3);
         let parsed: serde_json::Value = serde_json::from_str(run.stderr.trim())
