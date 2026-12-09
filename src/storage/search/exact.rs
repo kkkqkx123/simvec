@@ -177,7 +177,8 @@ impl CollectionStore {
         }
         let Some(v) = Vectors::read_mapped_cow(mapping, local, snap.dim, snap.dtype_meta)
             .ok()
-            .flatten() else {
+            .flatten()
+        else {
             return;
         };
         let dist = crate::distance::distance_with_query_norm(

@@ -436,4 +436,3 @@ fn wal_single_file_grows_and_a_checkpoint_truncates_it() {
     assert_eq!(reopened.count(), 25);
     assert!(reopened.get(&PointId::Num(100)).unwrap().is_some());
 }
-

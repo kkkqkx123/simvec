@@ -186,14 +186,10 @@ impl MmapHnswLinks {
             }
         }
         let ordinal = *self.ordinal_base.get(node_idx).ok_or_else(|| {
-            VectorSearchError::CorruptData(
-                "hnsw link view range table mismatch".to_string(),
-            )
+            VectorSearchError::CorruptData("hnsw link view range table mismatch".to_string())
         })? + layer as usize;
         let (from, to) = *self.ranges.get(ordinal).ok_or_else(|| {
-            VectorSearchError::CorruptData(
-                "hnsw link view range table mismatch".to_string(),
-            )
+            VectorSearchError::CorruptData("hnsw link view range table mismatch".to_string())
         })?;
         Self::decode_list(&self.links[from..to], self.layer_cap(layer))
     }

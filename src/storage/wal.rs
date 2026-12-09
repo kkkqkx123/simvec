@@ -55,7 +55,6 @@ pub use record::{WalPoint, WalRecord, WalTxn};
 use ack::read_ack;
 use file::OpenedLog;
 
-
 /// Initial log capacity (and growth step). Not persisted: changing it
 /// applies to the next growth or compaction only. Kept under its historical
 /// name so the storage configuration stays stable.

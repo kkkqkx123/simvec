@@ -120,9 +120,7 @@ impl Wal {
         // leaves the old file serving the same window, and a crash after it
         // leaves the compacted file.
         let file_len = log.mmap.len() as u64;
-        if log.valid_start - super::LOG_HEADER_LEN > file_len / 2
-            && file_len > self.file_capacity
-        {
+        if log.valid_start - super::LOG_HEADER_LEN > file_len / 2 && file_len > self.file_capacity {
             super::file::compact_prefix(&self.dir, log, cut_crc, self.file_capacity)?;
         }
         drop(state);

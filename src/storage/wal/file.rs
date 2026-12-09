@@ -72,12 +72,7 @@ pub(super) fn sync_dir(dir: &Path) -> Result<()> {
 /// Write the log header: magic, version, seed, valid window and the chain
 /// value at the window start, checksummed. A torn header fails verification
 /// instead of parking the valid window over live records.
-pub(super) fn write_header(
-    file: &File,
-    seed: u32,
-    valid_start: u64,
-    start_crc: u32,
-) -> Result<()> {
+pub(super) fn write_header(file: &File, seed: u32, valid_start: u64, start_crc: u32) -> Result<()> {
     let mut header = [0u8; LOG_HEADER_LEN as usize];
     header[0..4].copy_from_slice(&LOG_MAGIC);
     header[4..8].copy_from_slice(&LOG_VERSION.to_le_bytes());
@@ -102,9 +97,7 @@ pub(super) fn write_header(
 /// does not verify is `CorruptData` — a synced header cannot tear, so only
 /// bit rot gets here, and parking the window on a guessed offset could
 /// silently skip live records.
-pub(super) fn read_header(
-    bytes: &[u8],
-) -> Result<Option<(u32, u64, u32)>> {
+pub(super) fn read_header(bytes: &[u8]) -> Result<Option<(u32, u64, u32)>> {
     if bytes.len() < LOG_HEADER_LEN as usize {
         return Ok(None);
     }
@@ -123,8 +116,7 @@ pub(super) fn read_header(
         ));
     }
     let seed = u32::from_le_bytes(header[8..12].try_into().expect("seed slice"));
-    let valid_start =
-        u64::from_le_bytes(header[12..20].try_into().expect("valid-start slice"));
+    let valid_start = u64::from_le_bytes(header[12..20].try_into().expect("valid-start slice"));
     let start_crc = u32::from_le_bytes(header[20..24].try_into().expect("start-crc slice"));
     let expected = u32::from_le_bytes(header[24..28].try_into().expect("header-crc slice"));
     let mut checked = [0u8; 16];

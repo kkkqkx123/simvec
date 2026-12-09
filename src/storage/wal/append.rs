@@ -114,7 +114,10 @@ impl Wal {
             ));
         }
         if state.log.is_none() {
-            state.log = Some(super::file::open_or_create_file(&self.dir, self.file_capacity)?);
+            state.log = Some(super::file::open_or_create_file(
+                &self.dir,
+                self.file_capacity,
+            )?);
             state.last_lsn = None;
         }
         let log = state.log.as_mut().expect("log opened above");

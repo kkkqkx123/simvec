@@ -496,13 +496,13 @@ impl FrozenHnsw {
             all_results
                 .into_iter()
                 .take(k)
-            .map(|c| {
-                (
-                    crate::distance::to_score(self.metric, c.dist),
-                    c.slot + ctx.slot_base,
-                )
-            })
-            .collect(),
+                .map(|c| {
+                    (
+                        crate::distance::to_score(self.metric, c.dist),
+                        c.slot + ctx.slot_base,
+                    )
+                })
+                .collect(),
             stats,
         ))
     }
@@ -603,10 +603,7 @@ mod tests {
                 query_norm: None,
             };
             let want = heap.probe_candidates(24, 10, &ctx).unwrap();
-            let got = frozen
-                .probe_candidates_with_stats(24, 10, &ctx)
-                .unwrap()
-                .0;
+            let got = frozen.probe_candidates_with_stats(24, 10, &ctx).unwrap().0;
             assert_eq!(scored_key(&got), scored_key(&want), "plain probe differs");
             let want_it = heap
                 .probe_candidates_iterative_with_stats(12, 10, 3, None, &ctx)
@@ -659,10 +656,7 @@ mod tests {
             quant: None,
             query_norm: None,
         };
-        let want = frozen
-            .probe_candidates_with_stats(24, 10, &ctx)
-            .unwrap()
-            .0;
+        let want = frozen.probe_candidates_with_stats(24, 10, &ctx).unwrap().0;
         let got = restored.probe_candidates(24, 10, &ctx).unwrap();
         assert_eq!(scored_key(&got), scored_key(&want));
     }

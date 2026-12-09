@@ -47,10 +47,7 @@ fn append_batches(wal: &Wal, batch: usize, iters: u64) -> std::time::Duration {
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let start = Instant::now();
     for _ in 0..iters {
-        let base = NEXT_ID.fetch_add(
-            batch as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let base = NEXT_ID.fetch_add(batch as u64, std::sync::atomic::Ordering::Relaxed);
         let mut records = Vec::with_capacity(batch);
         for i in 0..batch as u64 {
             let lsn = NEXT_LSN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -88,8 +85,7 @@ fn bench_wal_append(c: &mut Criterion) {
                 Ok(root) => tempfile::tempdir_in(root).unwrap(),
                 Err(_) => tempfile::tempdir().unwrap(),
             };
-            let wal = Wal::open_or_create(&holder.path().join("wal"), 64 * 1024 * 1024)
-                .unwrap();
+            let wal = Wal::open_or_create(&holder.path().join("wal"), 64 * 1024 * 1024).unwrap();
             // Warm up: file creation and the first mapping are one-time
             // costs, not steady-state append costs.
             append_batches(&wal, batch, 2);

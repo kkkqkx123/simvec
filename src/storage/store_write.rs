@@ -208,8 +208,7 @@ impl CollectionStore {
             // cold scan per fresh point while ingestion is sequential.
             let known = match &id {
                 PointId::Num(n) if frozen_max.is_some_and(|m| *n > m) => {
-                    inner.reverse.get(&id).is_some()
-                        || inner.reserved.contains_id(&id)
+                    inner.reverse.get(&id).is_some() || inner.reserved.contains_id(&id)
                 }
                 _ => inner.contains_id(&id) || inner.reserved.contains_id(&id),
             };
@@ -320,9 +319,7 @@ impl CollectionStore {
                     // An overwrite moves the id to a new slot and tombstones
                     // the old one, so both segments have dirty bytes to flush.
                     let previous = match &id {
-                        PointId::Num(n)
-                            if frozen_max.is_some_and(|m| *n > m) =>
-                        {
+                        PointId::Num(n) if frozen_max.is_some_and(|m| *n > m) => {
                             inner.reverse.get(&id)
                         }
                         _ => inner.lookup_slot(&id),

@@ -494,10 +494,7 @@ fn test_checkpoint_marker_at_full_segment_reopens_cleanly() {
         );
         store.checkpoint().unwrap();
         let (start, end) = store.wal().valid_range().expect("the log has a window");
-        assert!(
-            end > start,
-            "the marker record must survive the checkpoint"
-        );
+        assert!(end > start, "the marker record must survive the checkpoint");
         // The surviving log replays to exactly one no-op marker above the
         // checkpoint watermark.
         let (txns, _) = store.wal().read_all_from(store.wal().acked_lsn()).unwrap();

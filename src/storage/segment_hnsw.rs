@@ -223,10 +223,20 @@ impl SegmentGraph {
         ctx: &crate::index::hnsw::HnswSearchContext<'_>,
     ) -> Result<(Vec<(f32, u32)>, HnswProbeStats)> {
         match self {
-            SegmentGraph::Resident { frozen, .. } => frozen
-                .probe_candidates_iterative_with_stats(ef, k, max_iterations, max_scan_tuples, ctx),
-            SegmentGraph::Materialized { index } => index
-                .probe_candidates_iterative_with_stats(ef, k, max_iterations, max_scan_tuples, ctx),
+            SegmentGraph::Resident { frozen, .. } => frozen.probe_candidates_iterative_with_stats(
+                ef,
+                k,
+                max_iterations,
+                max_scan_tuples,
+                ctx,
+            ),
+            SegmentGraph::Materialized { index } => index.probe_candidates_iterative_with_stats(
+                ef,
+                k,
+                max_iterations,
+                max_scan_tuples,
+                ctx,
+            ),
         }
     }
 }

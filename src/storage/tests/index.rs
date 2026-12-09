@@ -236,19 +236,18 @@ fn test_segment_graph_corruption_is_isolated() {
         store.build_index().unwrap();
         assert!(store.has_index());
         let data = store.data_dir();
-        std::fs::write(crate::storage::segment_hnsw::group_file_path(&data, 0), b"broken")
-            .unwrap();
+        std::fs::write(
+            crate::storage::segment_hnsw::group_file_path(&data, 0),
+            b"broken",
+        )
+        .unwrap();
     }
     let reopened = CollectionStore::open(&store_dir).unwrap();
     assert!(reopened.has_index(), "the intact tail still has a graph");
     let hits = reopened
         .search(&SearchQuery::new(vec![0.0, 1.0], 9))
         .unwrap();
-    assert_eq!(
-        hits.len(),
-        9,
-        "the corrupt group falls back to exact scan"
-    );
+    assert_eq!(hits.len(), 9, "the corrupt group falls back to exact scan");
 }
 
 /// Per-segment IVF files are independent derived artifacts.

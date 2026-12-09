@@ -314,7 +314,9 @@ impl CollectionStore {
                 stats,
                 probe_ms.unwrap_or(0.0),
                 merge_ms.unwrap_or(0.0),
-                finish_started.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0),
+                finish_started
+                    .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0),
             );
         }
         let wanted = query.effective_limit();
@@ -350,7 +352,9 @@ impl CollectionStore {
                 stats,
                 probe_ms.unwrap_or(0.0),
                 merge_ms.unwrap_or(0.0),
-                finish_started.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0),
+                finish_started
+                    .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0),
             );
         }
         if results.len() >= wanted || ef >= snap.hnsw_segments[0].graph.node_count() {
@@ -379,7 +383,9 @@ impl CollectionStore {
                 stats,
                 probe_ms.unwrap_or(0.0),
                 merge_ms.unwrap_or(0.0),
-                finish_started.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0),
+                finish_started
+                    .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0),
             );
         }
         self.metrics

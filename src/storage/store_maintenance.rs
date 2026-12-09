@@ -485,8 +485,7 @@ impl CollectionStore {
         // frame (one rebuild covers the whole current frame, absorbing
         // stale partial ranges left over from an earlier tail era), while
         // tail entries keep per-entry handling below.
-        let mut frames: BTreeMap<u32, Vec<super::segment_hnsw::SegmentHnsw>> =
-            BTreeMap::new();
+        let mut frames: BTreeMap<u32, Vec<super::segment_hnsw::SegmentHnsw>> = BTreeMap::new();
         let mut tail_entries: Vec<super::segment_hnsw::SegmentHnsw> = Vec::new();
         for segment in segments.iter() {
             if segment.start >= boundary {

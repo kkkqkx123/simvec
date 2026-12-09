@@ -133,7 +133,10 @@ pub enum WalRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) enum WalRecordOnDisk {
     /// Dense upsert carrying the full point.
-    Upsert { id: String, point: WalPoint },
+    Upsert {
+        id: String,
+        point: WalPoint,
+    },
     Delete {
         point_id: String,
     },

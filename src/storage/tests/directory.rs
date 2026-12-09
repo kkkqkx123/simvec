@@ -300,8 +300,7 @@ fn test_grouped_graphs_cover_multiple_segments() {
     let dir = tempfile::tempdir().unwrap();
     let store_dir = dir.path().join("col_grp");
     let cfg = config(2).with_index_type(IndexType::HNSW);
-    let store =
-        CollectionStore::create_with_segment_slots(&store_dir, "col_grp", &cfg, 4).unwrap();
+    let store = CollectionStore::create_with_segment_slots(&store_dir, "col_grp", &cfg, 4).unwrap();
     // 40 points with 4-slot segments: 10 complete segments form two groups.
     for id in 0..40u64 {
         upsert_logged(&store, &VectorPoint::new(id, vec![id as f32 * 0.01, 1.0]));
@@ -314,7 +313,10 @@ fn test_grouped_graphs_cover_multiple_segments() {
     assert!(store.data_dir().join("hnsw_grp_0000000000.bin").exists());
     assert!(store.data_dir().join("hnsw_grp_0000000032.bin").exists());
     let mut legacy = 0;
-    for seg in std::fs::read_dir(store.data_dir().join("segments")).unwrap().flatten() {
+    for seg in std::fs::read_dir(store.data_dir().join("segments"))
+        .unwrap()
+        .flatten()
+    {
         for entry in std::fs::read_dir(seg.path()).unwrap().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with("hnsw_seg_") {

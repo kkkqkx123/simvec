@@ -327,8 +327,7 @@ pub(crate) fn copy_snapshot_file(
     // snapshot's hard link.
     let limit = wal
         .filter(|wal| {
-            src.parent() == Some(wal.root)
-                && src.file_name().is_some_and(|name| name == "log.bin")
+            src.parent() == Some(wal.root) && src.file_name().is_some_and(|name| name == "log.bin")
         })
         .map(|wal| wal.valid_end);
     let target = dest_root.join(rel);

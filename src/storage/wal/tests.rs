@@ -25,11 +25,8 @@ fn big_txn(id: u64, point_id: u64) -> WalTxn {
     WalTxn {
         txn_id: id,
         ops: vec![WalRecord::Upsert {
-            point: WalPoint::from_point(&VectorPoint::new(
-                PointId::Num(point_id),
-                vec![0.5; 400],
-            ))
-            .unwrap(),
+            point: WalPoint::from_point(&VectorPoint::new(PointId::Num(point_id), vec![0.5; 400]))
+                .unwrap(),
         }],
     }
 }
@@ -282,7 +279,10 @@ fn test_file_grows_and_replays_in_order() {
     let wal = Wal::open_or_create(&path, 128).unwrap();
     let ids = append_many(&wal, 9);
     let (start, end) = wal.valid_range().unwrap();
-    assert!(end - start > 128, "the log must have grown, got [{start}, {end})");
+    assert!(
+        end - start > 128,
+        "the log must have grown, got [{start}, {end})"
+    );
     assert_eq!(wal.wal_file_path(), path.join("log.bin"));
 
     let mut seen = Vec::new();
@@ -337,7 +337,10 @@ fn test_truncate_through_advances_the_window() {
     // it, and drops the first two records from the window.
     wal.truncate_through(3).unwrap();
     let (start, _) = wal.valid_range().unwrap();
-    assert!(start > LOG_HEADER_LEN, "covered records must leave the window");
+    assert!(
+        start > LOG_HEADER_LEN,
+        "covered records must leave the window"
+    );
     assert!(wal.appended_bytes() < before);
 
     // Every surviving record is still replayable and ordered.
@@ -576,17 +579,18 @@ fn test_mapped_records_match_replay_order() {
     let ids = append_many(&wal, 5);
     // Walk the log mapping directly and check that framed records decode to
     // the next lsn in log order.
-    let mapped = unsafe {
-        memmap2::Mmap::map(&std::fs::File::open(path.join("log.bin")).unwrap())
-    }
-    .unwrap();
+    let mapped =
+        unsafe { memmap2::Mmap::map(&std::fs::File::open(path.join("log.bin")).unwrap()) }.unwrap();
     let mut expected = 1u64;
     let mut offset = LOG_HEADER_LEN;
     let (start, end) = wal.valid_range().unwrap();
     assert_eq!(start, LOG_HEADER_LEN);
     while offset < end {
-        let record_len =
-            u32::from_le_bytes(mapped[offset as usize..offset as usize + 4].try_into().unwrap());
+        let record_len = u32::from_le_bytes(
+            mapped[offset as usize..offset as usize + 4]
+                .try_into()
+                .unwrap(),
+        );
         assert!(record_len != 0);
         let framed = record_total_len(record_len as usize) as u64;
         let txn: WalTxnOnDisk = postcard::from_bytes(
@@ -662,10 +666,13 @@ fn test_small_payloads_inline_without_blob_shard() {
 }
 
 fn no_sidecar_files(dir: &Path) -> bool {
-    std::fs::read_dir(dir).unwrap().filter_map(|entry| entry.ok()).all(|entry| {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        !(name.starts_with("blobs-") && name.ends_with(".bin"))
-    })
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .all(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            !(name.starts_with("blobs-") && name.ends_with(".bin"))
+        })
 }
 
 /// Corrupting a WAL record behind the frontier must be CorruptData:
@@ -682,8 +689,7 @@ fn test_corrupt_record_is_reported() {
     // cannot treat that as a torn tail, so it must surface CorruptData.
     let log = path.join("log.bin");
     let mut bytes = std::fs::read(&log).unwrap();
-    let target =
-        (LOG_HEADER_LEN as usize + RECORD_HEADER_LEN as usize).min(bytes.len() - 1);
+    let target = (LOG_HEADER_LEN as usize + RECORD_HEADER_LEN as usize).min(bytes.len() - 1);
     bytes[target] ^= 0xFF;
     std::fs::write(&log, bytes).unwrap();
 

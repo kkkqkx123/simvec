@@ -181,8 +181,7 @@ pub(super) fn stage_hnsw_segments(
     let snapshot = vectors.snapshot();
     let name = meta.collection.as_str();
     let mut graphs = Vec::new();
-    for (start, end) in segments::hnsw_group_ranges(boundary, meta.segment_slots)
-    {
+    for (start, end) in segments::hnsw_group_ranges(boundary, meta.segment_slots) {
         let local: Vec<u32> = (0..end - start).collect();
         let index = HnswIndex::build(
             &IndexBuildParams::new(
@@ -235,8 +234,10 @@ pub(super) fn stage_hnsw_segments(
         };
         // Serve the staged file from its resident view, matching the live
         // rebuild path; the heap graph above only existed to run the build.
-        let Some(frozen) =
-            crate::index::hnsw::FrozenHnsw::open(&segment_hnsw::group_file_path(dir, start), config)?
+        let Some(frozen) = crate::index::hnsw::FrozenHnsw::open(
+            &segment_hnsw::group_file_path(dir, start),
+            config,
+        )?
         else {
             continue;
         };

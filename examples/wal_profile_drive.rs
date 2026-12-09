@@ -48,8 +48,10 @@ fn main() {
                 }],
             ));
         }
-        let refs: Vec<(u64, &[WalRecord])> =
-            records.iter().map(|(l, ops)| (*l, ops.as_slice())).collect();
+        let refs: Vec<(u64, &[WalRecord])> = records
+            .iter()
+            .map(|(l, ops)| (*l, ops.as_slice()))
+            .collect();
         let start = Instant::now();
         wal.append_batch(&refs).unwrap();
         start.elapsed()
