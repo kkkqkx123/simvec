@@ -116,9 +116,12 @@ pgvector 无参 HNSW + `ef_search=256`）。
 | gist_small_100k | 960 | l2 | 10 万 | 1 |
 | gist_medium_1m | 960 | l2 | 100 万 | 1 |
 | openai_small_50k | 1536 | cosine | 5 万 | 1 |
+| synth_clusters_5k | 1536 | cosine | 5 千（500 簇×10，本地生成） | 1 |
 
 镜像上有 `sift_*` / `glove_*` 的 train/test 文件，但均无 `neighbors.parquet`，
-无法计算召回，故未注册；等有真值来源再加。
+无法计算召回，故未注册；等有真值来源再加。`synth_clusters_5k` 不经过镜像：
+本地确定性生成（簇中心查询，GT 为本簇成员，brute-force 验 1.0），跑引擎开销
+A/B、重复性、通道校准专用；不区分 ef 曲线、不回答规模效应（那是 50k 的事）。
 
 缓存根目录默认 `/tmp/vec-bench/dataset`（`--data-root` 可改），目录名与
 VectorDBBench 一致（如 `cohere_small_100k`），两边可共用同一份缓存。
