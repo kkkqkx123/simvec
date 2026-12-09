@@ -75,8 +75,11 @@ struct Options {
 }
 
 /// How failures are rendered on stderr.
+///
+/// Shared by the startup flag and the interactive `.error-format` dot command
+/// so both accept the same values and resolve `auto` the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ErrorFormat {
+pub(crate) enum ErrorFormat {
     /// `json` when an agent runtime is detected, `text` otherwise.
     Auto,
     Text,
@@ -84,7 +87,18 @@ enum ErrorFormat {
 }
 
 impl ErrorFormat {
-    fn resolve(self) -> bool {
+    /// Parse the three accepted spellings. Kept next to `resolve` so the flag
+    /// and the dot command cannot drift apart.
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(ErrorFormat::Auto),
+            "text" => Some(ErrorFormat::Text),
+            "json" => Some(ErrorFormat::Json),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn resolve(self) -> bool {
         match self {
             ErrorFormat::Auto => agent_environment(),
             ErrorFormat::Text => false,
@@ -95,11 +109,25 @@ impl ErrorFormat {
 
 /// Environment markers set by agent runtimes.
 ///
-/// Under any of them errors default to one JSON object per line: a model can
-/// parse `{"error":{"kind","code","message"}}` without guessing from prose.
-/// Explicit `--error-format text|json` always wins, so scripts stay predict-
-/// able.
-const AGENT_MARKERS: &[&str] = &["SIMVEC_AGENT", "CLAUDECODE", "CURSOR_AGENT", "CODEX_SANDBOX"];
+/// Aligned with ladybug's `tools/shell/include/agent_mode.h`, plus simvec's own
+/// `SIMVEC_AGENT`. Under any of them errors default to one JSON object per
+/// line: a model can parse `{"error":{"kind","code","message"}}` without
+/// guessing from prose. Explicit `--error-format`/`.error-format text|json`
+/// always wins, so scripts stay predictable.
+const AGENT_MARKERS: &[&str] = &[
+    "SIMVEC_AGENT",
+    "AI_AGENT",
+    "AGENT",
+    "CLAUDECODE",
+    "CODEX_CI",
+    "CODEX_SANDBOX",
+    "CODEX_THREAD_ID",
+    "CURSOR_AGENT",
+    "GEMINI_CLI",
+    "COPILOT_AGENT",
+    "COPILOT_CLI",
+    "COPILOT_AGENT_SESSION_ID",
+];
 
 fn agent_environment() -> bool {
     AGENT_MARKERS.iter().any(|name| match std::env::var(name) {
@@ -118,15 +146,17 @@ enum Invocation {
 }
 
 fn run_shell(options: Options) -> i32 {
-    let error_json = options.error_format.resolve();
+    // Pass the format, not a resolved bool: `.error-format auto` inside the
+    // session must re-detect the environment at the moment an error occurs.
+    let error_format = options.error_format;
     let mut shell = match Shell::open(&options.path, options.storage) {
         Ok(shell) => shell,
         Err(err) => {
-            report(&err, error_json);
+            report(&err, error_format.resolve());
             return err.exit_code();
         }
     };
-    shell.set_error_json(error_json);
+    shell.set_error_format(error_format);
     shell.set_read_only(options.read_only);
     shell.set_stats(options.stats);
     if let Some(mode) = options.mode {
@@ -144,7 +174,7 @@ fn run_shell(options: Options) -> i32 {
 
     if let Some(file) = options.file.as_deref() {
         if let Err(err) = shell.run_file(file) {
-            report(&err, error_json);
+            report(&err, error_format.resolve());
             return err.exit_code();
         }
     }
@@ -229,16 +259,11 @@ fn parse_args(args: Vec<String>) -> std::result::Result<Invocation, CliError> {
             }
             "--error-format" => {
                 let raw = require_value(&mut iter, "--error-format")?;
-                error_format = match raw.as_str() {
-                    "auto" => ErrorFormat::Auto,
-                    "text" => ErrorFormat::Text,
-                    "json" => ErrorFormat::Json,
-                    other => {
-                        return Err(CliError::usage(format!(
-                            "--error-format: expected auto, text or json, got {other:?}"
-                        )))
-                    }
-                };
+                error_format = ErrorFormat::parse(&raw).ok_or_else(|| {
+                    CliError::usage(format!(
+                        "--error-format: expected auto, text or json, got {raw:?}"
+                    ))
+                })?;
             }
             other if other.starts_with('-') && other.len() > 1 => {
                 return Ok(Invocation::Invalid(format!("unknown option: {other}")))

@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{interactive_pipe, script, seed_dense, simvec, simvec_env};
+use common::{interactive_pipe, script, script_env, seed_dense, simvec, simvec_env};
 use tempfile::tempdir;
 
 #[test]
@@ -211,4 +211,37 @@ fn error_format_dot_command_switches_the_failure_channel() {
     let text = script(root, ".error-format text\ncount nope\n");
     text.fails(3).err_has("collection not found");
     assert!(!text.stderr.trim_start().starts_with('{'));
+
+    // The dot command accepts the same three spellings as the startup flag,
+    // including `auto`: with an agent marker set it switches to JSON at the
+    // moment the failure is reported, and without one it stays text.
+    let auto_agent = script_env(root, &[("GEMINI_CLI", "1")], ".error-format auto\ncount nope\n");
+    auto_agent.fails(3);
+    let last = auto_agent.stderr.lines().last().expect("one error line");
+    let parsed: serde_json::Value =
+        serde_json::from_str(last).unwrap_or_else(|_| panic!("stderr: {:?}", auto_agent.stderr));
+    assert_eq!(parsed["error"]["code"], 3);
+
+    let auto_text = script(root, ".error-format auto\ncount nope\n");
+    auto_text.fails(3).err_has("collection not found");
+    assert!(!auto_text.stderr.trim_start().starts_with('{'));
+
+    // An unknown spelling is a usage error, not a silent fallback.
+    script(root, ".error-format bogus\n").fails(2).err_has("expected auto, text or json");
+}
+
+#[test]
+fn additional_agent_markers_are_detected() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    // Markers aligned with ladybug's shell (beyond the original four) also
+    // switch the failure channel to JSON.
+    for marker in ["GEMINI_CLI", "COPILOT_AGENT", "CODEX_CI", "AI_AGENT", "AGENT"] {
+        let run = simvec_env(root, &[], &[(marker, "1")], "count nope");
+        run.fails(3);
+        let parsed: serde_json::Value = serde_json::from_str(run.stderr.trim())
+            .unwrap_or_else(|_| panic!("{marker} must produce JSON: {:?}", run.stderr));
+        assert_eq!(parsed["error"]["code"], 3, "{marker}");
+    }
 }

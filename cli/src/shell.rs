@@ -10,6 +10,7 @@ use crate::error::{CliError, ErrorKind, Result};
 use crate::lexer::{self, Split};
 use crate::output::{Output, OutputMode};
 use crate::suggest;
+use crate::ErrorFormat;
 
 const DOT_COMMANDS: &[(&str, &str)] = &[
     (".open <path>", "open an engine root directory"),
@@ -28,7 +29,7 @@ const DOT_COMMANDS: &[(&str, &str)] = &[
     (".timer on|off", "time engine commands on stderr"),
     (".stats on|off", "print rows/bytes/milliseconds after each command"),
     (".mode json|pretty|jsonl|csv|table|raw", "select result rendering"),
-    (".error-format text|json", "select error rendering"),
+    (".error-format auto|text|json", "select error rendering (auto = json under an agent runtime)"),
     (".read-only on|off", "refuse write commands for the rest of the session"),
     (".max-rows <n|off>", "truncate data rows in array results"),
     (".version", "print the shell version"),
@@ -44,7 +45,7 @@ pub struct Shell {
     echo: bool,
     timer: bool,
     stats: bool,
-    error_json: bool,
+    error_format: ErrorFormat,
     read_only: bool,
     quit: bool,
     exit_code: i32,
@@ -65,7 +66,7 @@ impl Shell {
             echo: false,
             timer: false,
             stats: false,
-            error_json: false,
+            error_format: ErrorFormat::Auto,
             read_only: false,
             quit: false,
             exit_code: 0,
@@ -80,9 +81,11 @@ impl Shell {
         self.stats = stats;
     }
 
-    /// Machine-readable errors, one JSON object per failure on stderr.
-    pub fn set_error_json(&mut self, json: bool) {
-        self.error_json = json;
+    /// Error rendering, shared with the startup `--error-format` flag. Keeping
+    /// the enum (not a resolved bool) lets `.error-format auto` detect an agent
+    /// at the time a failure is reported.
+    pub(crate) fn set_error_format(&mut self, format: ErrorFormat) {
+        self.error_format = format;
     }
 
     /// Refuse every write command. A session guard, not a storage-level lock:
@@ -369,16 +372,13 @@ impl Shell {
                 Ok(())
             }
             ".error-format" => {
-                self.exact(argv, 2, ".error-format text|json")?;
-                self.error_json = match argv[1].as_str() {
-                    "text" => false,
-                    "json" => true,
-                    other => {
-                        return Err(CliError::usage(format!(
-                            ".error-format: expected text or json, got {other:?}"
-                        )))
-                    }
-                };
+                self.exact(argv, 2, ".error-format auto|text|json")?;
+                self.error_format = ErrorFormat::parse(&argv[1]).ok_or_else(|| {
+                    CliError::usage(format!(
+                        ".error-format: expected auto, text or json, got {:?}",
+                        argv[1]
+                    ))
+                })?;
                 Ok(())
             }
             ".read-only" => {
@@ -430,7 +430,7 @@ impl Shell {
     }
 
     fn report_error(&mut self, err: CliError) {
-        if self.error_json {
+        if self.error_format.resolve() {
             eprintln!("{}", err.to_json());
         } else {
             eprintln!("Error: {err}");

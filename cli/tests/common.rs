@@ -18,8 +18,22 @@ pub struct Run {
 
 /// Environment variables that make the binary switch errors to JSON. The test
 /// suite may itself run under an agent (these are exported by CI runners), so
-/// every child clears them and only the agent tests set one back.
-const AGENT_MARKERS: &[&str] = &["SIMVEC_AGENT", "CLAUDECODE", "CURSOR_AGENT", "CODEX_SANDBOX"];
+/// every child clears them and only the agent tests set one back. Kept in sync
+/// with `cli/src/lib.rs::AGENT_MARKERS`.
+const AGENT_MARKERS: &[&str] = &[
+    "SIMVEC_AGENT",
+    "AI_AGENT",
+    "AGENT",
+    "CLAUDECODE",
+    "CODEX_CI",
+    "CODEX_SANDBOX",
+    "CODEX_THREAD_ID",
+    "CURSOR_AGENT",
+    "GEMINI_CLI",
+    "COPILOT_AGENT",
+    "COPILOT_CLI",
+    "COPILOT_AGENT_SESSION_ID",
+];
 
 fn base_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_simvec"));
@@ -158,6 +172,35 @@ pub fn script(root: &Path, text: &str) -> Run {
 pub fn script_with(root: &Path, options: &[&str], text: &str) -> Run {
     let mut child = base_command()
         .args(options)
+        .arg("--batch")
+        .arg(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn simvec");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(text.as_bytes())
+        .expect("write script");
+    let output = child.wait_with_output().expect("wait simvec");
+    Run {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+    }
+}
+
+/// Feed a script to a batch session with extra environment variables set.
+/// Used to check that `.error-format auto` re-detects an agent at error time.
+pub fn script_env(root: &Path, env: &[(&str, &str)], text: &str) -> Run {
+    let mut child = base_command();
+    for (key, value) in env {
+        child.env(key, value);
+    }
+    let mut child = child
         .arg("--batch")
         .arg(root)
         .stdin(Stdio::piped())

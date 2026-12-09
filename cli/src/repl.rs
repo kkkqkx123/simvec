@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use rustyline::completion::{Completer, Pair};
+use rustyline::completion::{Completer, FilenameCompleter, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
 use rustyline::hint::Hinter;
@@ -20,6 +20,12 @@ use rustyline::{Config, Context, Editor, Helper};
 const HISTORY_LIMIT: usize = 1000;
 
 /// Commands whose first argument is not a collection name.
+/// Dot commands whose first argument is a filesystem path. E6 promised Tab
+/// completion for these; the generic branch below would try to complete a
+/// collection name instead, so they are routed to rustyline's filename
+/// completer.
+const PATH_ARG_COMMANDS: &[&str] = &[".read", ".output", ".open"];
+
 const NO_COLLECTION_ARG: &[&str] = &[
     "list",
     "path",
@@ -56,6 +62,16 @@ pub struct Repl {
     names: Arc<Mutex<Vec<String>>>,
 }
 
+/// Decide whether `head` (everything before the word being completed) starts
+/// with a path-taking dot command. `head` may already contain part of the path
+/// (e.g. `.read sub/`); rustyline's filename completer resolves the current
+/// word from `line`/`pos`, so only the leading command matters here. Kept as a
+/// pure function so the routing can be unit-tested without a terminal.
+fn wants_path_completion(head: &str) -> bool {
+    let command = head.split_whitespace().next().unwrap_or("");
+    PATH_ARG_COMMANDS.contains(&command)
+}
+
 impl Repl {
     /// Build a REPL for `commands` (engine commands) and `dot` (shell
     /// commands), or `None` when the environment cannot host one.
@@ -74,6 +90,7 @@ impl Repl {
             commands,
             dot,
             names: Arc::clone(&names),
+            file_completer: FilenameCompleter::new(),
         }));
         let history_path = history_path();
         if let Some(path) = &history_path {
@@ -125,6 +142,7 @@ struct SimvecHelper {
     commands: Vec<&'static str>,
     dot: Vec<&'static str>,
     names: Arc<Mutex<Vec<String>>>,
+    file_completer: FilenameCompleter,
 }
 
 impl Completer for SimvecHelper {
@@ -134,7 +152,7 @@ impl Completer for SimvecHelper {
         &self,
         line: &str,
         pos: usize,
-        _ctx: &Context<'_>,
+        ctx: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
         let before = &line[..pos];
         let start = before
@@ -142,6 +160,12 @@ impl Completer for SimvecHelper {
             .map_or(0, |index| index + 1);
         let word = &before[start..];
         let head = before[..start].trim();
+
+        // `.read`/`.output`/`.open` take a filesystem path, not a collection
+        // name. Delegate to rustyline's filename completer (E6).
+        if wants_path_completion(head) {
+            return self.file_completer.complete(line, pos, ctx);
+        }
 
         if head.is_empty() {
             // First token: shell commands and engine commands.
@@ -201,4 +225,54 @@ fn history_path() -> Option<PathBuf> {
         return Some(PathBuf::from(state).join("simvec").join("history"));
     }
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".simvec_history"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use rustyline::completion::Completer;
+    use rustyline::history::DefaultHistory;
+    use rustyline::Context;
+
+    use super::{wants_path_completion, SimvecHelper};
+
+    #[test]
+    fn routes_dot_command_path_arguments_to_the_file_completer() {
+        for command in [".read", ".output", ".open"] {
+            assert!(wants_path_completion(command), "{command}");
+            // head may already carry part of the path being completed.
+            assert!(wants_path_completion(&format!("{command} /tmp/")), "{command}");
+        }
+        // Non-path dot commands and engine commands keep the generic branch.
+        assert!(!wants_path_completion(".tables"));
+        assert!(!wants_path_completion("count"));
+        assert!(!wants_path_completion(""));
+    }
+
+    #[test]
+    fn completes_real_paths_for_dot_commands() {
+        let dir = std::env::temp_dir().join("simvec-repl-completion-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let unique = dir.join("simvec_completion_probe.simvec");
+        std::fs::write(&unique, "").unwrap();
+
+        let helper = SimvecHelper {
+            commands: vec!["count"],
+            dot: vec![".read", ".tables"],
+            names: Arc::new(Mutex::new(Vec::new())),
+            file_completer: rustyline::completion::FilenameCompleter::new(),
+        };
+        let line = format!(".read {}", unique.display());
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+        let (_, candidates) = helper.complete(&line, line.len(), &ctx).unwrap();
+        let hit = candidates
+            .iter()
+            .any(|pair| pair.display.contains("simvec_completion_probe.simvec"));
+        let shown: Vec<&str> = candidates.iter().map(|pair| pair.display.as_str()).collect();
+        assert!(hit, "expected a filename candidate for {line:?}: {shown:?}");
+
+        let _ = std::fs::remove_file(&unique);
+    }
 }

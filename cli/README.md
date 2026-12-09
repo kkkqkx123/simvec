@@ -51,10 +51,13 @@ target/release/simvec --storage '{"wal_checkpoint_bytes":1048576,"wal_segment_by
 
 退出码：`0` 成功 · `1` 内部错误 · `2` 用法错误 · `3` 未找到 · `4` 已存在 · `5` 值被拒绝 · `6` 数据损坏 · `7` 容量/配额 · `8` IO · `9` 只读会话拒绝写入。一次会话里保留**首个**错误的码。
 
-`--error-format` 默认 `auto`：命中 `SIMVEC_AGENT`、`CLAUDECODE`、`CURSOR_AGENT`、
-`CODEX_SANDBOX` 任一环境变量（非空且不是 `0`/`false`）时按 `json` 输出
-`{"error":{"kind","code","message"}}`，否则按 `text`。显式 `text`/`json` 永远优先，脚本
-行为可预测；两者只影响错误通道，结果格式与退出码不变。
+`--error-format` 与会话内 `.error-format` 默认都是 `auto`（接受 `auto|text|json`）：
+命中 `SIMVEC_AGENT`、`AI_AGENT`、`AGENT`、`CLAUDECODE`、`CODEX_CI`、`CODEX_SANDBOX`、
+`CODEX_THREAD_ID`、`CURSOR_AGENT`、`GEMINI_CLI`、`COPILOT_AGENT`、`COPILOT_CLI`、
+`COPILOT_AGENT_SESSION_ID` 任一环境变量（非空且不是 `0`/`false`）时按 `json` 输出
+`{"error":{"kind","code","message"}}`，否则按 `text`（与 ladybug shell 的 agent 探测对齐）。
+显式 `text`/`json` 永远优先，脚本行为可预测；`.error-format auto` 在报错时重新探测，
+可在会话内切回自动模式。两者只影响错误通道，结果格式与退出码不变。
 
 `--read-only` 是**会话护栏**，不是存储层只读打开：引擎仍以读写方式持有 `flock`，只读会话
 里的写命令（`commands::WRITE_COMMANDS`）直接退出 `9`，读命令不受影响。真正的只读打开需要
@@ -85,7 +88,7 @@ Tab 补全点命令、引擎命令、当前集合名与 `.read`/`.output`/`.open
 .schema <collection>      .info <collection>        .output <path>
 .stdout                   .read <path>              .echo on|off
 .bail on|off              .timer on|off             .stats on|off
-.read-only on|off         .error-format text|json
+.read-only on|off         .error-format auto|text|json
 .mode json|pretty|jsonl|csv|table|raw               .max-rows <n|off>
 .version
 ```
