@@ -64,6 +64,90 @@ function toFloat32(vector) {
   return Float32Array.from(vector, (v) => Number(v));
 }
 
+const PACKED_MAGIC = 0x4b505653;
+const PACKED_VERSION = 1;
+const PACKED_FLAG_VECTOR = 0x0001;
+const PACKED_HEADER_LEN = 40;
+
+const CRC32C_TABLE = (() => {
+  const poly = 0x82f63b78;
+  const table = new Uint32Array(256);
+  for (let index = 0; index < 256; index++) {
+    let value = index;
+    for (let bit = 0; bit < 8; bit++) {
+      value = value & 1 ? (value >>> 1) ^ poly : value >>> 1;
+    }
+    table[index] = value >>> 0;
+  }
+  return table;
+})();
+
+function crc32c(bytes, start, end) {
+  let crc = 0xffffffff;
+  for (let idx = start; idx < end; idx++) {
+    crc = CRC32C_TABLE[(crc ^ bytes[idx]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function parsePacked(buffer) {
+  if (buffer.length < PACKED_HEADER_LEN) {
+    throw new MisuseError("[simvec:20] packed buffer shorter than header", 20);
+  }
+  const magic = buffer.readUInt32LE(0);
+  const version = buffer.readUInt16LE(4);
+  const flags = buffer.readUInt16LE(6);
+  const total = Number(buffer.readBigUInt64LE(8));
+  const count = Number(buffer.readBigUInt64LE(16));
+  const dim = Number(buffer.readBigUInt64LE(24));
+  const crc = buffer.readUInt32LE(32);
+  if (magic !== PACKED_MAGIC) {
+    throw new MisuseError("[simvec:20] packed buffer has bad magic", 20);
+  }
+  if (version !== PACKED_VERSION) {
+    throw new MisuseError("[simvec:20] unsupported packed buffer version", 20);
+  }
+  if (total !== buffer.length) {
+    throw new MisuseError("[simvec:20] packed buffer length mismatch", 20);
+  }
+  if (crc32c(buffer, PACKED_HEADER_LEN, buffer.length) !== crc) {
+    throw new MisuseError("[simvec:20] packed buffer checksum mismatch", 20);
+  }
+  let off = PACKED_HEADER_LEN;
+  const scores = [];
+  for (let idx = 0; idx < count; idx++, off += 4) {
+    scores.push(buffer.readFloatLE(off));
+  }
+  let vectors = null;
+  if (flags & PACKED_FLAG_VECTOR) {
+    vectors = [];
+    for (let row = 0; row < count; row++) {
+      const one = [];
+      for (let col = 0; col < dim; col++, off += 4) {
+        one.push(buffer.readFloatLE(off));
+      }
+      vectors.push(one);
+    }
+  }
+  const ids = [];
+  for (let idx = 0; idx < count; idx++) {
+    const length = Number(buffer.readBigUInt64LE(off));
+    off += 8;
+    ids.push(buffer.subarray(off, off + length).toString("utf-8"));
+    off += length;
+  }
+  if (off !== buffer.length) {
+    throw new MisuseError("[simvec:20] packed buffer has trailing bytes", 20);
+  }
+  return { ids, scores, vectors, dim };
+}
+
+function assertSearchOptionsSize(buf) {
+  if (buf.length !== 48) {
+    throw new MisuseError("[simvec:20] search options layout mismatch", 20);
+  }
+}
+
 function outPointer() {
   return Buffer.alloc(8);
 }
@@ -187,6 +271,46 @@ export class Engine {
     const handle = this._requireOpen();
     check(
       functions.simvec_upsert_batch(handle, String(collection), encodeJson(points)),
+      handle,
+    );
+  }
+
+  upsertBatchRaw(collection, ids, vectors, dim) {
+    const handle = this._requireOpen();
+    const names = Array.from(ids, (id) => String(id));
+    let width = dim;
+    let flat = vectors;
+    if (width === undefined && Array.isArray(vectors) && vectors.length > 0 && Array.isArray(vectors[0])) {
+      width = vectors[0].length;
+      for (const row of vectors) {
+        if (!Array.isArray(row) || row.length !== width) {
+          throw new MisuseError("[simvec:20] vectors rows must share one non-zero dim", 20);
+        }
+      }
+      flat = vectors.flat();
+    }
+    const data = toFloat32(flat?.flat ? flat.flat() : flat);
+    width = width ?? (names.length <= 1 ? data.length : 0);
+    if (names.length > 0 && (!Number.isInteger(width) || width <= 0)) {
+      throw new MisuseError("[simvec:20] vectors must be a 2D float array with non-zero dim", 20);
+    }
+    check(
+      functions.simvec_upsert_batch_raw(
+        handle,
+        String(collection),
+        encodeJson(names),
+        data,
+        BigInt(data.length),
+        BigInt(names.length === 0 ? 0 : width),
+      ),
+      handle,
+    );
+  }
+
+  setBulkLoading(collection, enabled) {
+    const handle = this._requireOpen();
+    check(
+      functions.simvec_set_bulk_loading(handle, String(collection), enabled ? 1 : 0),
       handle,
     );
   }
@@ -395,6 +519,7 @@ export class Engine {
 
     // Layout of simvec_search_options_t (repr(C), 48 bytes, 8-byte aligned).
     const buf = Buffer.alloc(48);
+    assertSearchOptionsSize(buf);
     buf.writeUInt32LE(buf.length, 0); // struct_size
     buf.writeUInt32LE(1, 4); // abi_version
     buf.writeBigUInt64LE(BigInt(limit), 8);
@@ -419,6 +544,52 @@ export class Engine {
       handle,
     );
     return takeJson(readPointer(out));
+  }
+
+  searchVectorPacked(collection, vector, options = {}) {
+    const handle = this._requireOpen();
+    const data = toFloat32(vector);
+    const {
+      limit = 10,
+      scoreThreshold = -1,
+      withVector = false,
+      filter = null,
+    } = options;
+    const buf = Buffer.alloc(48);
+    assertSearchOptionsSize(buf);
+    buf.writeUInt32LE(buf.length, 0);
+    buf.writeUInt32LE(1, 4);
+    buf.writeBigUInt64LE(BigInt(limit), 8);
+    buf.writeBigUInt64LE(0n, 16);
+    buf.writeInt32LE(Number(scoreThreshold) >= 0 ? 1 : 0, 24);
+    buf.writeFloatLE(Number(scoreThreshold), 28);
+    buf.writeBigUInt64LE(0n, 32);
+    buf.writeInt32LE(0, 40);
+    buf.writeInt32LE(withVector ? 1 : 0, 44);
+    const out = outPointer();
+    const outLen = outPointer();
+    check(
+      functions.simvec_search_packed(
+        handle,
+        String(collection),
+        data,
+        BigInt(data.length),
+        buf,
+        encodeJson(filter),
+        out,
+        outLen,
+      ),
+      handle,
+    );
+    const addr = readPointer(out);
+    const length = Number(outLen.readBigUInt64LE(0));
+    let raw;
+    try {
+      raw = Buffer.from(ffi.toBuffer(addr, length));
+    } finally {
+      functions.simvec_free_buffer(addr, BigInt(length));
+    }
+    return parsePacked(raw);
   }
 
   get(collection, id) {

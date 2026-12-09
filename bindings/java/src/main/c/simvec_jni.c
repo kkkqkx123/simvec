@@ -271,6 +271,32 @@ JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nUpsertBatch(JNIEnv *env, jclass
     return rc;
 }
 
+JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nUpsertBatchRaw(JNIEnv *env, jclass cls,
+                                                                jlong handle, jbyteArray collection,
+                                                                jbyteArray ids, jfloatArray vector,
+                                                                jlong dim) {
+    (void)cls;
+    ACQUIRE(c_collection, collection);
+    ACQUIRE(c_ids, ids);
+    ACQUIRE_FLOATS(c_vector, vector);
+    int rc = simvec_upsert_batch_raw(to_engine(handle), c_collection, c_ids, c_vector,
+                                      (size_t)c_vector_len, (size_t)dim);
+    RELEASE(c_collection);
+    RELEASE(c_ids);
+    RELEASE_FLOATS(c_vector);
+    return rc;
+}
+
+JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nSetBulkLoading(JNIEnv *env, jclass cls,
+                                                                 jlong handle, jbyteArray collection,
+                                                                 jboolean enabled) {
+    (void)cls;
+    ACQUIRE(c_collection, collection);
+    int rc = simvec_set_bulk_loading(to_engine(handle), c_collection, enabled ? 1 : 0);
+    RELEASE(c_collection);
+    return rc;
+}
+
 JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nDelete(JNIEnv *env, jclass cls,
                                                         jlong handle, jbyteArray collection,
                                                         jbyteArray id) {
@@ -465,6 +491,45 @@ JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nSearchVectorEx(
     RELEASE(c_filter);
     RELEASE_FLOATS(c_vector);
     emit_bytes(env, out, s);
+    return rc;
+}
+
+JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nSearchPacked(
+        JNIEnv *env, jclass cls, jlong handle, jbyteArray collection, jfloatArray vector,
+        jlong limit, jbyteArray filter, jfloat score_threshold, jboolean with_vector,
+        jobjectArray out) {
+    (void)cls;
+    ACQUIRE(c_collection, collection);
+    ACQUIRE(c_filter, filter);
+    ACQUIRE_FLOATS(c_vector, vector);
+    simvec_search_options_t options = {
+        .struct_size = sizeof(simvec_search_options_t),
+        .abi_version = 1,
+        .limit = (uint64_t)limit,
+        .offset = 0,
+        .has_score_threshold = score_threshold >= 0.0f ? 1 : 0,
+        .score_threshold = (float)score_threshold,
+        .max_results = 0,
+        .with_payload = 0,
+        .with_vector = with_vector ? 1 : 0,
+    };
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    int rc = simvec_search_packed(to_engine(handle), c_collection, c_vector,
+                                  (size_t)c_vector_len, &options, c_filter, &buf, &len);
+    RELEASE(c_collection);
+    RELEASE(c_filter);
+    RELEASE_FLOATS(c_vector);
+    if (rc == 0 && out != NULL) {
+        jbyteArray bytes = (*env)->NewByteArray(env, (jsize)len);
+        if (bytes != NULL && len > 0 && buf != NULL) {
+            (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)len, (const jbyte *)buf);
+        }
+        (*env)->SetObjectArrayElement(env, out, 0, bytes);
+    }
+    if (buf != NULL) {
+        simvec_free_buffer(buf, len);
+    }
     return rc;
 }
 

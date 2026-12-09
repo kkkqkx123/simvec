@@ -52,7 +52,7 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 |---|---|---|---|---|---|---|
 | 单点写入 | `simvec_upsert` | `upsert`，支持任意浮点序列与 numpy 连续数组 | `upsert`，`Float32Array` 零拷贝，其余序列拷贝转换 | `Upsert`，`[]float32` 主形态另有 `Float32s` 辅助转换 | `upsert`，`float[]` 主形态另有 `double[]` 重载拷贝转换 | `simvec_upsert`，数值向量拷贝为连续单精度数组 |
 | 批量写入 | `simvec_upsert_batch` | `upsert_batch` | `upsertBatch` | `UpsertBatch` | `upsertBatch` | `simvec_upsert_batch` |
-| 原生批量写入（连续缓冲） | `simvec_upsert_batch_raw` | `upsert_batch_raw`，标识数组加二维连续数组 | 缺 | 缺 | 缺 | 缺 |
+| 原生批量写入（连续缓冲） | `simvec_upsert_batch_raw` | `upsert_batch_raw`，标识数组加二维连续数组 | `upsertBatchRaw`，标识数组加行主序连续区 | `UpsertBatchRaw`，标识数组加行主序连续区 | `upsertBatchRaw`，标识列表加扁平单精度数组 | `simvec_upsert_batch_raw`，标识列表加行主序扁平数组 |
 | 按标识删除 | `simvec_delete` | `delete` | `delete` | `Delete` | `delete` | `simvec_delete` |
 | 命名向量部分更新 | `simvec_update_named_vectors` | `update_named_vectors`，只覆盖声明的空间 | `updateNamedVectors`，只覆盖声明的空间 | `UpdateNamedVectors`，`map[string][]float32` | `updateNamedVectors`，只覆盖声明的空间 | `simvec_update_named_vectors`，只覆盖声明的空间 |
 | 批量删除 | `simvec_delete_batch` | `delete_batch` | `deleteBatch` | `DeleteBatch` | `deleteBatch` | `simvec_delete_batch` |
@@ -65,8 +65,9 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 | 删除载荷索引 | `simvec_delete_payload_index` | `delete_payload_index`，返回是否命中 | `deletePayloadIndex`，返回是否命中 | `DeletePayloadIndex`，返回是否命中 | `deletePayloadIndex`，返回是否命中 | `simvec_delete_payload_index`，返回是否命中 |
 | 列出载荷索引 | `simvec_list_payload_indexes` | `list_payload_indexes` | `listPayloadIndexes` | `ListPayloadIndexes`，具名 `PayloadIndex` 结构 | `listPayloadIndexes`，具名 `PayloadIndex` 记录列表 | `simvec_list_payload_indexes`，列表 |
 
-该分组五端完全对齐，无缺口。向量缓冲仅在调用期间持有，
-不再随引擎实例长期累积。
+该分组五端完全对齐。向量缓冲仅在调用期间持有，
+不再随引擎实例长期累积。连续缓冲批量写入的标识统一走字符串数组，
+向量统一为行主序单精度连续区，空数组视为空操作但仍校验集合存在。
 
 命名向量相关能力（`with_vectors` 的多空间写入、`update_named_vectors` 的部分更新）
 目前已覆盖 C API 与 Python / JS / Go / Java / R 五端；Java 与 R 的 `upsert` 仍走单空间签名，多空间写入仍经事务或批量载荷路径，
@@ -87,12 +88,15 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 | Range 检索（经 JSON 查询） | `simvec_search`，`search_mode.Range` | `search`，传入 `search_mode` | 同左 | 同左 | 同左 | 同左；五端均可传，无需新符号 |
 | 向量快捷查询 | `simvec_search_vector` | `search_vector`，含过滤器、分数阈值、载荷与向量开关 | `searchVector`，参数语义相同 | `SearchVector`，参数语义相同 | `searchVector`，参数语义相同 | `simvec_search_vector`，参数语义相同 |
 | 扩展向量查询 | `simvec_search_vector_ex` | `search_vector_ex`，显式 `has_score_threshold`、负阈值、`offset`、`max_results` | `searchVectorEx`，语义相同 | `SearchVectorEx`，语义相同 | `searchVectorEx`，语义相同 | `simvec_search_vector_ex`，语义相同 |
-| 二进制打包查询（可选） | `simvec_search_packed` ＋ `simvec_free_buffer`，同扩展查询语义，结果为二进制列式缓冲（id、分数、稠密向量），拒收载荷回包 | `search_vector_packed`，返回 `ids/scores/vectors/dim` 字典 | 暂不跟进 | 暂不跟进 | 暂不跟进 | 暂不跟进 |
+| 二进制打包查询（可选） | `simvec_search_packed` ＋ `simvec_free_buffer`，同扩展查询语义，结果为二进制列式缓冲（id、分数、稠密向量），拒收载荷回包 | `search_vector_packed`，返回 `ids/scores/vectors/dim` 字典 | `searchVectorPacked`，返回 `ids/scores/vectors/dim` 结构 | `SearchVectorPacked`，返回 `PackedResult` 结构 | `searchVectorPacked`，返回 `PackedResult` 记录 | `simvec_search_vector_packed`，返回 `ids/scores/vectors/dim` 列表 |
 | 单点读取 | `simvec_get` | `get` | `get` | `Get` | `get` | `simvec_get` |
 | 计数 | `simvec_count` | `count` | `count` | `Count` | `count` | `simvec_count`，以双精度返回 |
 | 过滤计数 | `simvec_count_by_filter` | `count_by_filter`，返回匹配数 | `countByFilter`，返回匹配数 | `CountByFilter`，返回匹配数 | `countByFilter`，返回匹配数 | `simvec_count_by_filter`，以双精度返回匹配数 |
 | 分页扫描 | `simvec_scroll` | `scroll`，偏移量可选 | `scroll`，偏移量可选 | `Scroll`，具名 `ScrollPage` 结构，偏移量可选 | `scroll`，具名 `ScrollPage` 记录，偏移量可选 | `simvec_scroll`，具名列表，偏移量可选 |
 | 过滤分页扫描 | `simvec_scroll_by_filter` | `scroll_by_filter`，`limit` 仅计匹配，短页须翻至空页，游标为最后匹配 | `scrollByFilter`，语义相同 | `ScrollByFilter`，具名 `ScrollPage` 结构，语义相同 | `scrollByFilter`，具名 `ScrollPage` 记录，语义相同 | `simvec_scroll_by_filter`，具名列表，语义相同 |
+
+该分组五端完全对齐。打包通道统一拒绝载荷回带，需要载荷时使用通用检索；
+解析时校验魔数版本总长度与包体校验和，失败时按非法配置类错误上报并指引回退。
 
 该分组五端完全对齐，无缺口。
 
@@ -108,12 +112,12 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 | 丢弃已发布索引 | `simvec_drop_published_index` | `drop_published_index` | `dropPublishedIndex` | `DropPublishedIndex` | `dropPublishedIndex` | `simvec_drop_published_index` |
 | 压缩回收 | `simvec_compact` | `compact`，返回回收后存活数 | `compact`，返回回收后存活数 | `Compact`，返回回收后存活数 | `compact`，返回回收后存活数 | `simvec_compact`，返回回收后存活数 |
 | 排空待处理队列 | `simvec_drain_pending` | `drain_pending` | `drainPending` | `DrainPending` | `drainPending` | `simvec_drain_pending` |
-| 批量装载窗口 | `simvec_set_bulk_loading` | `set_bulk_loading` | 缺 | 缺 | 缺 | 缺 |
+| 批量装载窗口 | `simvec_set_bulk_loading` | `set_bulk_loading` | `setBulkLoading` | `SetBulkLoading` | `setBulkLoading` | `simvec_set_bulk_loading` |
 | 集合指标快照 | `simvec_collection_metrics` | `collection_metrics` | `collectionMetrics` | `CollectionMetrics` | `collectionMetrics` | `simvec_collection_metrics` |
 | 维护状态（段级水位） | `simvec_maintenance_status` | `maintenance_status` | `maintenanceStatus` | `MaintenanceStatus` | `maintenanceStatus` | `simvec_maintenance_status` |
 | 全局维护扫描 | `simvec_run_maintenance_sweep` | `run_maintenance_sweep` | `runMaintenanceSweep` | `RunMaintenanceSweep` | `runMaintenanceSweep` | `simvec_run_maintenance_sweep` |
 
-该分组除批量装载窗口仅 C 与 Python 可用外其余对齐。存储调优仅经原生引擎入口可达，不经绑定暴露。
+该分组五端完全对齐。存储调优仅经原生引擎入口可达，不经绑定暴露。
 
 ## 文件快照
 

@@ -45,18 +45,45 @@ _PACKED_FLAG_VECTOR = 0x0001
 _PACKED_HEADER_LEN = 40
 
 
-def _parse_packed(raw):
-    """Decode a packed search buffer (no numpy required).
+def _crc32c_table():
+    poly = 0x82F63B78
+    table = [0] * 256
+    for index in range(256):
+        value = index
+        for _ in range(8):
+            value = ((value >> 1) ^ poly) if (value & 1) else (value >> 1)
+        table[index] = value
+    return table
 
-    Only the fixed header is verified here (magic, version, total length);
-    the body crc is covered by Rust-side tests, since a per-call CRC32C in
-    pure Python would cost more than it saves on a same-process FFI copy.
-    """
+
+_CRC32C_TABLE = _crc32c_table()
+
+
+def _crc32c(body):
+    crc = 0xFFFFFFFF
+    table = _CRC32C_TABLE
+    for byte in body:
+        crc = table[(crc ^ byte) & 0xFF] ^ (crc >> 8)
+    return crc ^ 0xFFFFFFFF
+
+
+def _require_fn(name):
+    fn = getattr(_lib, name, None)
+    if fn is None:
+        raise errors.SimvecError(
+            f"{name} not found; rebuild libsimvec with matching checkout "
+            "(cargo build --features c_api) and set SIMVEC_LIB"
+        )
+    return fn
+
+
+def _parse_packed(raw):
+    """Decode a packed search buffer (no numpy required)."""
     import struct
 
     if len(raw) < _PACKED_HEADER_LEN:
         raise errors.SimvecError("packed buffer shorter than header")
-    magic, version, flags, total, count, dim, _crc, _reserved = struct.unpack(
+    magic, version, flags, total, count, dim, crc, _reserved = struct.unpack(
         "<IHHQQQII", raw[:_PACKED_HEADER_LEN]
     )
     if magic != _PACKED_MAGIC:
@@ -65,6 +92,8 @@ def _parse_packed(raw):
         raise errors.SimvecError("unsupported packed buffer version")
     if total != len(raw):
         raise errors.SimvecError("packed buffer length mismatch")
+    if _crc32c(raw[_PACKED_HEADER_LEN:]) != crc:
+        raise errors.SimvecError("packed buffer checksum mismatch")
     off = _PACKED_HEADER_LEN
     scores = list(struct.unpack("<%df" % count, raw[off : off + 4 * count]))
     off += 4 * count
@@ -236,7 +265,7 @@ class Engine:
             raise ValueError("vectors must be a 2D float array with non-zero dim")
         data, size = _vector_array(flat)
         _check(
-            _lib.simvec_upsert_batch_raw(
+            _require_fn("simvec_upsert_batch_raw")(
                 self._handle,
                 _encode_str(collection),
                 _encode_json([str(i) for i in ids]),
@@ -249,7 +278,7 @@ class Engine:
 
     def update_named_vectors(self, collection, point_id, vectors):
         _check(
-            _lib.simvec_update_named_vectors(
+            _require_fn("simvec_update_named_vectors")(
                 self._handle,
                 _encode_str(collection),
                 _encode_str(str(point_id)),
@@ -472,7 +501,7 @@ class Engine:
         out = ctypes.c_void_p()
         out_len = ctypes.c_size_t()
         _check(
-            _lib.simvec_search_packed(
+            _require_fn("simvec_search_packed")(
                 self._handle,
                 _encode_str(collection),
                 data,
@@ -488,7 +517,7 @@ class Engine:
         try:
             raw = ctypes.string_at(addr, length)
         finally:
-            _lib.simvec_free_buffer(addr, length)
+            _require_fn("simvec_free_buffer")(addr, length)
         return _parse_packed(raw)
 
     def get(self, collection, point_id):
@@ -615,7 +644,7 @@ class Engine:
 
     def set_bulk_loading(self, collection, enabled):
         _check(
-            _lib.simvec_set_bulk_loading(
+            _require_fn("simvec_set_bulk_loading")(
                 self._handle, _encode_str(collection), int(bool(enabled))
             ),
             self._handle,

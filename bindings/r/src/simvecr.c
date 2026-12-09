@@ -21,6 +21,33 @@
 
 typedef struct simvec_engine_t engine_t;
 
+static uint32_t packed_crc_table[256];
+static int packed_crc_ready = 0;
+
+static void packed_crc_init(void) {
+    if (packed_crc_ready) {
+        return;
+    }
+    const uint32_t poly = 0x82F63B78u;
+    for (uint32_t index = 0; index < 256; index++) {
+        uint32_t value = index;
+        for (int bit = 0; bit < 8; bit++) {
+            value = (value & 1u) ? ((value >> 1) ^ poly) : (value >> 1);
+        }
+        packed_crc_table[index] = value;
+    }
+    packed_crc_ready = 1;
+}
+
+static uint32_t packed_crc32c(const uint8_t *body, size_t len) {
+    packed_crc_init();
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t idx = 0; idx < len; idx++) {
+        crc = packed_crc_table[(crc ^ body[idx]) & 0xFFu] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
 static engine_t *engine_ptr(SEXP ext) {
     if (TYPEOF(ext) != EXTPTRSXP) {
         return NULL;
@@ -1067,4 +1094,87 @@ SEXP C_simvec_get_default_quantization_config(SEXP r_handle) {
         FAIL_WITH_MESSAGE(handle, rc);
     }
     RETURN3(0, json_payload(text), NULL);
+}
+
+SEXP C_simvec_upsert_batch_raw(SEXP r_handle, SEXP r_collection, SEXP r_ids,
+                               SEXP r_vector, SEXP r_dim) {
+    engine_t *handle = engine_ptr(r_handle);
+    if (!handle) {
+        RETURN3(20, R_NilValue, "engine is closed");
+    }
+    NEED_STR(collection, r_collection);
+    NEED_STR(ids, r_ids);
+    NEED_VECTOR(vector, r_vector);
+    size_t dim = (size_t)asReal(r_dim);
+    int rc = simvec_upsert_batch_raw(handle, collection, ids, vector, vector_len, dim);
+    free(vector);
+    if (rc) {
+        FAIL_WITH_MESSAGE(handle, rc);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_simvec_set_bulk_loading(SEXP r_handle, SEXP r_collection, SEXP r_enabled) {
+    engine_t *handle = engine_ptr(r_handle);
+    if (!handle) {
+        RETURN3(20, R_NilValue, "engine is closed");
+    }
+    NEED_STR(collection, r_collection);
+    int enabled = asLogical(r_enabled) ? 1 : 0;
+    int rc = simvec_set_bulk_loading(handle, collection, enabled);
+    if (rc) {
+        FAIL_WITH_MESSAGE(handle, rc);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_simvec_search_packed(SEXP r_handle, SEXP r_collection, SEXP r_vector,
+                             SEXP r_limit, SEXP r_filter, SEXP r_threshold,
+                             SEXP r_with_vector) {
+    engine_t *handle = engine_ptr(r_handle);
+    if (!handle) {
+        RETURN3(20, R_NilValue, "engine is closed");
+    }
+    NEED_STR(collection, r_collection);
+    NEED_STR(filter, r_filter);
+    NEED_VECTOR(vector, r_vector);
+    simvec_search_options_t options = {
+        .struct_size = sizeof(simvec_search_options_t),
+        .abi_version = 1,
+        .limit = (uint64_t)asReal(r_limit),
+        .offset = 0,
+        .has_score_threshold = asReal(r_threshold) >= 0.0 ? 1 : 0,
+        .score_threshold = (float)asReal(r_threshold),
+        .max_results = 0,
+        .with_payload = 0,
+        .with_vector = asLogical(r_with_vector) ? 1 : 0,
+    };
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    int rc = simvec_search_packed(handle, collection, vector, vector_len, &options,
+                                  filter, &buf, &len);
+    free(vector);
+    if (rc) {
+        if (buf) {
+            simvec_free_buffer(buf, len);
+        }
+        FAIL_WITH_MESSAGE(handle, rc);
+    }
+    if (len < 40 || buf == NULL) {
+        if (buf) {
+            simvec_free_buffer(buf, len);
+        }
+        RETURN3(20, R_NilValue, "packed buffer shorter than header");
+    }
+    uint32_t want;
+    memcpy(&want, buf + 32, 4);
+    if (packed_crc32c(buf + 40, len - 40) != want) {
+        simvec_free_buffer(buf, len);
+        RETURN3(11, R_NilValue, "packed buffer checksum mismatch");
+    }
+    SEXP payload = PROTECT(allocVector(RAWSXP, (R_xlen_t)len));
+    memcpy(RAW(payload), buf, len);
+    simvec_free_buffer(buf, len);
+    UNPROTECT(1);
+    RETURN3(0, payload, NULL);
 }

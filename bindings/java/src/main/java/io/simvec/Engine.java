@@ -5,10 +5,13 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.lang.ref.Cleaner;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.zip.CRC32C;
 
 /**
  * Owner of one native engine handle rooted at a directory.
@@ -40,6 +43,10 @@ public final class Engine implements AutoCloseable {
 
     /** One payload index declaration on a collection. */
     public record PayloadIndex(String field, String schema) {
+    }
+
+    /** Decoded form of the packed binary search channel. */
+    public record PackedResult(List<String> ids, List<Float> scores, List<float[]> vectors, long dim) {
     }
 
     private final Cleaner.Cleanable cleanable;
@@ -218,6 +225,28 @@ public final class Engine implements AutoCloseable {
         check(NativeLib.nUpsertBatch(h, utf8(collection), json(points)), h);
     }
 
+    public synchronized void upsertBatchRaw(String collection, List<String> ids, float[] flatVectors, long dim) {
+        long h = requireOpen();
+        if (ids.isEmpty()) {
+            if (flatVectors.length != 0) {
+                throw new MisuseError(SimvecError.MISUSE, "vectors must be empty for an empty id array");
+            }
+        } else {
+            if (dim <= 0) {
+                throw new MisuseError(SimvecError.MISUSE, "dim must be non-zero");
+            }
+            if ((long) flatVectors.length != (long) ids.size() * dim) {
+                throw new MisuseError(SimvecError.MISUSE, "vectors length does not match ids times dim");
+            }
+        }
+        check(NativeLib.nUpsertBatchRaw(h, utf8(collection), json(ids), flatVectors, dim), h);
+    }
+
+    public synchronized void setBulkLoading(String collection, boolean enabled) {
+        long h = requireOpen();
+        check(NativeLib.nSetBulkLoading(h, utf8(collection), enabled), h);
+    }
+
     public synchronized void delete(String collection, String id) {
         long h = requireOpen();
         check(NativeLib.nDelete(h, utf8(collection), utf8(id)), h);
@@ -347,6 +376,76 @@ public final class Engine implements AutoCloseable {
             long maxResults, boolean withPayload, boolean withVector, Object filter) {
         return searchVectorEx(collection, toFloat32(vector), limit, offset, hasScoreThreshold,
                 scoreThreshold, maxResults, withPayload, withVector, filter);
+    }
+
+    public synchronized PackedResult searchVectorPacked(String collection, float[] vector,
+            long limit, Object filter, float scoreThreshold, boolean withVector) {
+        long h = requireOpen();
+        byte[][] out = new byte[1][];
+        check(NativeLib.nSearchPacked(h, utf8(collection), vector, limit, json(filter),
+                scoreThreshold, withVector, out), h);
+        return parsePacked(out[0]);
+    }
+
+    public synchronized PackedResult searchVectorPacked(String collection, double[] vector,
+            long limit, Object filter, float scoreThreshold, boolean withVector) {
+        return searchVectorPacked(collection, toFloat32(vector), limit, filter, scoreThreshold, withVector);
+    }
+
+    private static PackedResult parsePacked(byte[] raw) {
+        if (raw == null || raw.length < 40) {
+            throw new MisuseError(SimvecError.MISUSE, "packed buffer shorter than header");
+        }
+        ByteBuffer head = ByteBuffer.wrap(raw, 0, 40).order(ByteOrder.LITTLE_ENDIAN);
+        int magic = head.getInt(0);
+        int version = head.getShort(4) & 0xFFFF;
+        int flags = head.getShort(6) & 0xFFFF;
+        long total = head.getLong(8);
+        long count = head.getLong(16);
+        long dim = head.getLong(24);
+        long want = head.getInt(32) & 0xFFFFFFFFL;
+        if (magic != 0x4B505653) {
+            throw new MisuseError(SimvecError.MISUSE, "packed buffer has bad magic");
+        }
+        if (version != 1) {
+            throw new MisuseError(SimvecError.MISUSE, "unsupported packed buffer version");
+        }
+        if (total != (long) raw.length) {
+            throw new MisuseError(SimvecError.MISUSE, "packed buffer length mismatch");
+        }
+        CRC32C crc = new CRC32C();
+        crc.update(raw, 40, raw.length - 40);
+        if (crc.getValue() != want) {
+            throw new MisuseError(SimvecError.MISUSE, "packed buffer checksum mismatch");
+        }
+        ByteBuffer body = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        body.position(40);
+        List<Float> scores = new ArrayList<>((int) count);
+        for (long idx = 0; idx < count; idx++) {
+            scores.add(body.getFloat());
+        }
+        List<float[]> vectors = null;
+        if ((flags & 0x0001) != 0) {
+            vectors = new ArrayList<>((int) count);
+            for (long row = 0; row < count; row++) {
+                float[] one = new float[(int) dim];
+                for (int col = 0; col < dim; col++) {
+                    one[col] = body.getFloat();
+                }
+                vectors.add(one);
+            }
+        }
+        List<String> ids = new ArrayList<>((int) count);
+        for (long idx = 0; idx < count; idx++) {
+            long length = body.getLong();
+            byte[] text = new byte[(int) length];
+            body.get(text);
+            ids.add(new String(text, StandardCharsets.UTF_8));
+        }
+        if (body.position() != raw.length) {
+            throw new MisuseError(SimvecError.MISUSE, "packed buffer has trailing bytes");
+        }
+        return new PackedResult(List.copyOf(ids), List.copyOf(scores), vectors == null ? null : List.copyOf(vectors), dim);
     }
 
     public synchronized Map<String, Object> get(String collection, String id) {

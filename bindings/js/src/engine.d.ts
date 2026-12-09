@@ -32,6 +32,8 @@ export declare class Engine {
   collectionConfig(name: string): JsonObject;
   upsert(collection: string, id: string | number, vector: number[] | Float32Array, payload?: JsonObject | null): void;
   upsertBatch(collection: string, points: JsonObject[]): void;
+  upsertBatchRaw(collection: string, ids: Array<string | number>, vectors: number[] | Float32Array | number[][], dim?: number): void;
+  setBulkLoading(collection: string, enabled: boolean): void;
   updateNamedVectors(collection: string, id: string | number, vectors: JsonObject): void;
   searchNamed(collection: string, space: string, data: JsonValue, limit: number, options?: JsonObject): JsonObject[];
   searchSparse(collection: string, indices: number[], values: number[], limit: number, options?: JsonObject): JsonObject[];
@@ -70,6 +72,16 @@ export declare class Engine {
       filter?: JsonObject | null;
     },
   ): JsonObject[];
+  searchVectorPacked(
+    collection: string,
+    vector: number[] | Float32Array,
+    options?: {
+      limit?: number;
+      scoreThreshold?: number;
+      withVector?: boolean;
+      filter?: JsonObject | null;
+    },
+  ): { ids: string[]; scores: number[]; vectors: number[][] | null; dim: number };
   get(collection: string, id: string | number): JsonObject;
   count(collection: string): number;
   countByFilter(collection: string, filter: JsonObject): number;

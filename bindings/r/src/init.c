@@ -64,12 +64,23 @@ SEXP C_simvec_promote_temp_collection(SEXP r_handle, SEXP r_live, SEXP r_temp,
 SEXP C_simvec_restore_promote_backup(SEXP r_handle, SEXP r_live);
 SEXP C_simvec_list_temp_collections(SEXP r_handle);
 SEXP C_simvec_list_old_backups(SEXP r_handle, SEXP r_live);
+SEXP C_simvec_snapshot_collection(SEXP r_handle, SEXP r_collection, SEXP r_dest);
+SEXP C_simvec_snapshot_collection_incremental(SEXP r_handle, SEXP r_collection,
+                                               SEXP r_base, SEXP r_dest);
+SEXP C_simvec_verify_snapshot(SEXP r_handle, SEXP r_src);
+SEXP C_simvec_restore_snapshot(SEXP r_handle, SEXP r_src, SEXP r_dest);
 SEXP C_simvec_set_default_hnsw_config(SEXP r_handle, SEXP r_config);
 SEXP C_simvec_get_default_hnsw_config(SEXP r_handle);
 SEXP C_simvec_set_default_ivf_config(SEXP r_handle, SEXP r_config);
 SEXP C_simvec_get_default_ivf_config(SEXP r_handle);
 SEXP C_simvec_set_default_quantization_config(SEXP r_handle, SEXP r_config);
 SEXP C_simvec_get_default_quantization_config(SEXP r_handle);
+SEXP C_simvec_upsert_batch_raw(SEXP r_handle, SEXP r_collection, SEXP r_ids,
+                               SEXP r_vector, SEXP r_dim);
+SEXP C_simvec_set_bulk_loading(SEXP r_handle, SEXP r_collection, SEXP r_enabled);
+SEXP C_simvec_search_packed(SEXP r_handle, SEXP r_collection, SEXP r_vector,
+                             SEXP r_limit, SEXP r_filter, SEXP r_threshold,
+                             SEXP r_with_vector);
 
 static const R_CallMethodDef call_defs[] = {
     {"C_simvec_open", (DL_FUNC)&C_simvec_open, 1},
@@ -120,6 +131,10 @@ static const R_CallMethodDef call_defs[] = {
     {"C_simvec_restore_promote_backup", (DL_FUNC)&C_simvec_restore_promote_backup, 2},
     {"C_simvec_list_temp_collections", (DL_FUNC)&C_simvec_list_temp_collections, 1},
     {"C_simvec_list_old_backups", (DL_FUNC)&C_simvec_list_old_backups, 2},
+    {"C_simvec_snapshot_collection", (DL_FUNC)&C_simvec_snapshot_collection, 3},
+    {"C_simvec_snapshot_collection_incremental", (DL_FUNC)&C_simvec_snapshot_collection_incremental, 4},
+    {"C_simvec_verify_snapshot", (DL_FUNC)&C_simvec_verify_snapshot, 2},
+    {"C_simvec_restore_snapshot", (DL_FUNC)&C_simvec_restore_snapshot, 3},
     {"C_simvec_set_default_hnsw_config", (DL_FUNC)&C_simvec_set_default_hnsw_config, 2},
     {"C_simvec_get_default_hnsw_config", (DL_FUNC)&C_simvec_get_default_hnsw_config, 1},
     {"C_simvec_set_default_ivf_config", (DL_FUNC)&C_simvec_set_default_ivf_config, 2},
@@ -128,6 +143,9 @@ static const R_CallMethodDef call_defs[] = {
      (DL_FUNC)&C_simvec_set_default_quantization_config, 2},
     {"C_simvec_get_default_quantization_config",
      (DL_FUNC)&C_simvec_get_default_quantization_config, 1},
+    {"C_simvec_upsert_batch_raw", (DL_FUNC)&C_simvec_upsert_batch_raw, 5},
+    {"C_simvec_set_bulk_loading", (DL_FUNC)&C_simvec_set_bulk_loading, 3},
+    {"C_simvec_search_packed", (DL_FUNC)&C_simvec_search_packed, 7},
     {NULL, NULL, 0},
 };
 

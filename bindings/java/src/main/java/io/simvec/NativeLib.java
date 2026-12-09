@@ -117,6 +117,10 @@ final class NativeLib {
 
     static native int nUpsertBatch(long handle, byte[] collection, byte[] pointsJson);
 
+    static native int nUpsertBatchRaw(long handle, byte[] collection, byte[] idsJson, float[] vector, long dim);
+
+    static native int nSetBulkLoading(long handle, byte[] collection, boolean enabled);
+
     static native int nDelete(long handle, byte[] collection, byte[] id);
 
     static native int nDeleteBatch(long handle, byte[] collection, byte[] idsJson);
@@ -144,6 +148,9 @@ final class NativeLib {
     static native int nSearchVectorEx(long handle, byte[] collection, float[] vector, long limit,
             long offset, boolean hasScoreThreshold, float scoreThreshold, long maxResults,
             boolean withPayload, boolean withVector, byte[] filterJson, byte[][] out);
+
+    static native int nSearchPacked(long handle, byte[] collection, float[] vector, long limit,
+            byte[] filterJson, float scoreThreshold, boolean withVector, byte[][] out);
 
     static native int nGet(long handle, byte[] collection, byte[] id, byte[][] out);
 

@@ -37,6 +37,11 @@ const DEFINITIONS = {
     return: "int32",
   },
   simvec_upsert_batch: { arguments: ["pointer", "string", "string"], return: "int32" },
+  simvec_upsert_batch_raw: {
+    arguments: ["pointer", "string", "string", "pointer", "uint64", "uint64"],
+    return: "int32",
+  },
+  simvec_set_bulk_loading: { arguments: ["pointer", "string", "int32"], return: "int32" },
   simvec_delete: { arguments: ["pointer", "string", "string"], return: "int32" },
   simvec_delete_batch: { arguments: ["pointer", "string", "string"], return: "int32" },
   simvec_delete_by_filter: {
@@ -103,6 +108,20 @@ const DEFINITIONS = {
     ],
     return: "int32",
   },
+  simvec_search_packed: {
+    arguments: [
+      "pointer",
+      "string",
+      "pointer",
+      "uint64",
+      "pointer",
+      "string",
+      "pointer",
+      "pointer",
+    ],
+    return: "int32",
+  },
+  simvec_free_buffer: { arguments: ["pointer", "uint64"], return: "void" },
   simvec_get: { arguments: ["pointer", "string", "string", "pointer"], return: "int32" },
   simvec_count: { arguments: ["pointer", "string", "pointer"], return: "int32" },
   simvec_count_by_filter: {

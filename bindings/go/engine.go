@@ -9,7 +9,9 @@ package simvec
 import "C"
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"math"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -489,6 +491,50 @@ func (e *Engine) UpsertBatch(collection string, points any) error {
 	return e.fail(C.simvec_upsert_batch(e.handle, cCollection, cPoints))
 }
 
+// UpsertBatchRaw inserts dense vectors from a contiguous row-major buffer.
+// Ids are encoded as a JSON string array; vectors holds n*dim floats.
+func (e *Engine) UpsertBatchRaw(collection string, ids []string, vectors []float32, dim uint64) error {
+	if uint64(len(ids)) == 0 {
+		if len(vectors) != 0 {
+			return newError(CodeMisuse, "vectors must be empty for an empty id array")
+		}
+	} else {
+		if dim == 0 {
+			return newError(CodeMisuse, "dim must be non-zero")
+		}
+		if uint64(len(vectors)) != uint64(len(ids))*dim {
+			return newError(CodeMisuse, "vectors length does not match ids times dim")
+		}
+	}
+	raw, err := jsonBytes(ids)
+	if err != nil {
+		return err
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.handle == nil {
+		return newError(CodeMisuse, "engine is closed")
+	}
+	cCollection := cString(collection)
+	defer C.free(unsafe.Pointer(cCollection))
+	cIDs := cString(string(raw))
+	defer C.free(unsafe.Pointer(cIDs))
+	data, size := vectorParts(vectors)
+	return e.fail(C.simvec_upsert_batch_raw(e.handle, cCollection, cIDs, data, size, C.size_t(dim)))
+}
+
+// SetBulkLoading opens or closes the bulk-load window for a collection.
+func (e *Engine) SetBulkLoading(collection string, enabled bool) error {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.handle == nil {
+		return newError(CodeMisuse, "engine is closed")
+	}
+	cCollection := cString(collection)
+	defer C.free(unsafe.Pointer(cCollection))
+	return e.fail(C.simvec_set_bulk_loading(e.handle, cCollection, boolToInt(enabled)))
+}
+
 // UpdateNamedVectors replaces selected named spaces of one point.
 func (e *Engine) UpdateNamedVectors(collection, id string, vectors any) error {
 	raw, err := jsonBytes(vectors)
@@ -846,15 +892,15 @@ func (e *Engine) SearchVectorEx(collection string, vector []float32, opts *Searc
 	var cOpts *C.simvec_search_options_t
 	if opts != nil {
 		cOpts = &C.simvec_search_options_t{
-			struct_size:          C.uint32_t(unsafe.Sizeof(C.simvec_search_options_t{})),
-			abi_version:          C.uint32_t(1),
-			limit:                C.uint64_t(opts.Limit),
-			offset:               C.uint64_t(opts.Offset),
-			has_score_threshold:  boolToInt(opts.HasScoreThreshold),
-			score_threshold:      C.float(opts.ScoreThreshold),
-			max_results:          C.uint64_t(opts.MaxResults),
-			with_payload:         boolToInt(opts.WithPayload),
-			with_vector:          boolToInt(opts.WithVector),
+			struct_size:         C.uint32_t(unsafe.Sizeof(C.simvec_search_options_t{})),
+			abi_version:         C.uint32_t(1),
+			limit:               C.uint64_t(opts.Limit),
+			offset:              C.uint64_t(opts.Offset),
+			has_score_threshold: boolToInt(opts.HasScoreThreshold),
+			score_threshold:     C.float(opts.ScoreThreshold),
+			max_results:         C.uint64_t(opts.MaxResults),
+			with_payload:        boolToInt(opts.WithPayload),
+			with_vector:         boolToInt(opts.WithVector),
 		}
 	}
 	var out *C.char
@@ -870,6 +916,135 @@ func (e *Engine) SearchVectorEx(collection string, vector []float32, opts *Searc
 		hits = []map[string]any{}
 	}
 	return hits, nil
+}
+
+// PackedResult is the decoded form of the packed binary search channel.
+type PackedResult struct {
+	IDs     []string
+	Scores  []float32
+	Vectors [][]float32
+	Dim     uint64
+}
+
+var crc32cTable = func() [256]uint32 {
+	const poly uint32 = 0x82F63B78
+	var table [256]uint32
+	for index := range table {
+		value := uint32(index)
+		for range 8 {
+			if value&1 != 0 {
+				value = (value >> 1) ^ poly
+			} else {
+				value >>= 1
+			}
+		}
+		table[index] = value
+	}
+	return table
+}()
+
+func crc32cHash(body []byte) uint32 {
+	crc := ^uint32(0)
+	for _, b := range body {
+		crc = crc32cTable[byte(crc^uint32(b))] ^ (crc >> 8)
+	}
+	return ^crc
+}
+
+func parsePacked(raw []byte) (*PackedResult, error) {
+	if len(raw) < 40 {
+		return nil, newError(CodeMisuse, "packed buffer shorter than header")
+	}
+	magic := binary.LittleEndian.Uint32(raw[0:4])
+	version := binary.LittleEndian.Uint16(raw[4:6])
+	flags := binary.LittleEndian.Uint16(raw[6:8])
+	total := binary.LittleEndian.Uint64(raw[8:16])
+	count := binary.LittleEndian.Uint64(raw[16:24])
+	dim := binary.LittleEndian.Uint64(raw[24:32])
+	want := binary.LittleEndian.Uint32(raw[32:36])
+	if magic != 0x4B505653 {
+		return nil, newError(CodeMisuse, "packed buffer has bad magic")
+	}
+	if version != 1 {
+		return nil, newError(CodeMisuse, "unsupported packed buffer version")
+	}
+	if total != uint64(len(raw)) {
+		return nil, newError(CodeMisuse, "packed buffer length mismatch")
+	}
+	if crc32cHash(raw[40:]) != want {
+		return nil, newError(CodeMisuse, "packed buffer checksum mismatch")
+	}
+	off := 40
+	scores := make([]float32, count)
+	for idx := range scores {
+		scores[idx] = math.Float32frombits(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+	}
+	var vectors [][]float32
+	if flags&0x0001 != 0 {
+		vectors = make([][]float32, count)
+		for row := range vectors {
+			one := make([]float32, dim)
+			for col := range one {
+				one[col] = math.Float32frombits(binary.LittleEndian.Uint32(raw[off : off+4]))
+				off += 4
+			}
+			vectors[row] = one
+		}
+	}
+	ids := make([]string, count)
+	for idx := range ids {
+		length := binary.LittleEndian.Uint64(raw[off : off+8])
+		off += 8
+		ids[idx] = string(raw[off : off+int(length)])
+		off += int(length)
+	}
+	if off != len(raw) {
+		return nil, newError(CodeMisuse, "packed buffer has trailing bytes")
+	}
+	return &PackedResult{IDs: ids, Scores: scores, Vectors: vectors, Dim: dim}, nil
+}
+
+// SearchVectorPacked runs the packed binary search channel.
+func (e *Engine) SearchVectorPacked(collection string, vector []float32, limit uint64, filter any, scoreThreshold float32, withVector bool) (*PackedResult, error) {
+	var raw []byte
+	var present bool
+	if filter != nil {
+		body, err := jsonBytes(filter)
+		if err != nil {
+			return nil, err
+		}
+		raw, present = body, true
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.handle == nil {
+		return nil, newError(CodeMisuse, "engine is closed")
+	}
+	cCollection := cString(collection)
+	defer C.free(unsafe.Pointer(cCollection))
+	cFilter := cJSONOrNull(raw, present)
+	if cFilter != nil {
+		defer C.free(unsafe.Pointer(cFilter))
+	}
+	data, size := vectorParts(vector)
+	opts := C.simvec_search_options_t{
+		struct_size:         C.uint32_t(unsafe.Sizeof(C.simvec_search_options_t{})),
+		abi_version:         1,
+		limit:               C.uint64_t(limit),
+		has_score_threshold: boolToInt(scoreThreshold >= 0),
+		score_threshold:     C.float(scoreThreshold),
+		with_vector:         boolToInt(withVector),
+	}
+	var out *C.uint8_t
+	var outLen C.uintptr_t
+	code := C.simvec_search_packed(e.handle, cCollection, data, size, &opts, cFilter, &out, &outLen)
+	if err := e.fail(code); err != nil {
+		return nil, err
+	}
+	defer C.simvec_free_buffer(out, outLen)
+	buf := C.GoBytes(unsafe.Pointer(out), C.int(outLen))
+	return parsePacked(buf)
 }
 
 // Get fetches one point by id.

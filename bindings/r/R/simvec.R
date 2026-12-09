@@ -152,6 +152,24 @@ simvec_upsert_batch <- function(engine, collection, points) {
 }
 
 #' @export
+simvec_upsert_batch_raw <- function(engine, collection, ids, vectors, dim) {
+  check_engine(engine)
+  flat <- as.numeric(vectors)
+  res <- .Call(C_simvec_upsert_batch_raw, engine$ptr,
+    tostring(collection, "collection"), to_json_or_null(as.list(as.character(ids))),
+    flat, as.numeric(dim))
+  raise_if_failed(res)
+}
+
+#' @export
+simvec_set_bulk_loading <- function(engine, collection, enabled) {
+  check_engine(engine)
+  res <- .Call(C_simvec_set_bulk_loading, engine$ptr,
+    tostring(collection, "collection"), isTRUE(enabled))
+  raise_if_failed(res)
+}
+
+#' @export
 simvec_delete <- function(engine, collection, id) {
   check_engine(engine)
   res <- .Call(C_simvec_delete, engine$ptr,
@@ -300,6 +318,68 @@ simvec_search_vector_ex <- function(engine, collection, vector, limit = 10, offs
     return(list())
   }
   out
+}
+
+#' @export
+simvec_search_vector_packed <- function(engine, collection, vector, limit = 10,
+                                      filter = NULL, score_threshold = -1,
+                                      with_vector = FALSE) {
+  check_engine(engine)
+  res <- .Call(C_simvec_search_packed, engine$ptr,
+    tostring(collection, "collection"), as.numeric(vector),
+    as.numeric(limit), to_json_or_null(filter), as.numeric(score_threshold),
+    isTRUE(with_vector))
+  raw <- payload_or_raise(res)
+  parse_packed_buffer(raw)
+}
+
+parse_packed_buffer <- function(raw) {
+  if (length(raw) < 40L) {
+    stop_simvec(20L, "packed buffer shorter than header")
+  }
+  magic <- readBin(raw[1:4], "integer", size = 4, endian = "little")
+  version <- readBin(raw[5:6], "integer", size = 2, endian = "little")
+  flags <- readBin(raw[7:8], "integer", size = 2, endian = "little")
+  total <- readBin(raw[9:16], "numeric", size = 8, endian = "little")
+  count <- as.integer(readBin(raw[17:24], "numeric", size = 8, endian = "little"))
+  dim <- as.integer(readBin(raw[25:32], "numeric", size = 8, endian = "little"))
+  if (as.integer(magic) != 0x4B505653) {
+    stop_simvec(20L, "packed buffer has bad magic")
+  }
+  if (as.integer(version) != 1L) {
+    stop_simvec(20L, "unsupported packed buffer version")
+  }
+  if (as.numeric(total) != length(raw)) {
+    stop_simvec(20L, "packed buffer length mismatch")
+  }
+  off <- 41L
+  scores <- numeric(0)
+  if (count > 0L) {
+    scores <- readBin(raw[off:(off + 4 * count - 1)], "numeric", size = 4,
+      n = count, endian = "little")
+    off <- off + 4 * count
+  }
+  vectors <- NULL
+  if (bitwAnd(as.integer(flags), 1L) != 0L) {
+    if (count > 0L) {
+      flat <- readBin(raw[off:(off + 4 * count * dim - 1)], "numeric", size = 4,
+        n = count * dim, endian = "little")
+      off <- off + 4 * count * dim
+      vectors <- lapply(seq_len(count), function(row) {
+        flat[((row - 1) * dim + 1):(row * dim)]
+      })
+    } else {
+      vectors <- list()
+    }
+  }
+  ids <- character(count)
+  for (idx in seq_len(count)) {
+    size <- as.integer(readBin(raw[off:(off + 7)], "numeric", size = 8, endian = "little"))
+    off <- off + 8
+    ids[idx] <- rawToChar(raw[off:(off + size - 1)])
+    off <- off + size
+  }
+  list(ids = ids, scores = scores, vectors = vectors, dim = dim)
 }
 
 #' @export
