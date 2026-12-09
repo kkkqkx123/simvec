@@ -150,13 +150,15 @@ wait_for_version() {
 publish_crate() {
     local crate=$1
     shift
+    # A local cargo config may replace the crates-io source with a mirror;
+    # publishing still targets crates.io, so the registry is named explicitly.
     if $DRY_RUN; then
         # Nothing is uploaded, so a dirty tree is fine and expected.
-        cargo publish --dry-run --allow-dirty -p "$crate" "$@"
+        cargo publish --registry crates-io --dry-run --allow-dirty -p "$crate" "$@"
     elif $ALLOW_DIRTY; then
-        cargo publish -p "$crate" --allow-dirty "$@"
+        cargo publish --registry crates-io -p "$crate" --allow-dirty "$@"
     else
-        cargo publish -p "$crate" "$@"
+        cargo publish --registry crates-io -p "$crate" "$@"
     fi
 }
 
