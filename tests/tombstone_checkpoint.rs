@@ -143,3 +143,77 @@ fn reinserting_a_deleted_id_after_restart_becomes_visible() {
     let (points, _) = store.scroll(100, None, None, None).expect("scroll");
     assert_eq!(points.len(), 3);
 }
+
+/// A delete applied by WAL replay must be durable on its own.
+///
+/// Replay used to reconcile `meta.tombstone_count` against the in-memory table
+/// and `meta.save()` the result without writing `tombstones.bin`. A process
+/// that exited between that save and the next checkpoint therefore left a
+/// generation claiming one delete over a bitmap recording none, and the *next*
+/// open rejected the collection as corrupt. Two restarts of a plain
+/// "delete without checkpoint" sequence pin the contract.
+#[test]
+fn delete_without_checkpoint_survives_two_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let collection_dir = dir.path().join("probe");
+    {
+        let store = new_store(dir.path());
+        for id in 1..=3 {
+            upsert(&store, id);
+        }
+        delete(&store, 2);
+        assert_eq!(store.count(), 2);
+        // Crash: the WAL holds the delete, no checkpoint ever ran.
+    }
+    {
+        let store = CollectionStore::open(&collection_dir).expect("reopen #1");
+        assert_eq!(store.count(), 2, "replay must keep the point deleted");
+        assert!(store.get(&PointId::Num(2)).expect("get").is_none());
+    }
+    let store = CollectionStore::open(&collection_dir).expect("reopen #2");
+    assert_eq!(store.count(), 2, "second reopen must see the same state");
+    assert!(store.get(&PointId::Num(2)).expect("get").is_none());
+    assert_eq!(store.meta().tombstone_count, 1);
+}
+
+/// A replayed delete followed by a re-insert that reclaims the freed slot moves
+/// the bit to another point while leaving the tombstone *count* at one. Reopen
+/// must still hand back the right set of points: the state comes from the WAL,
+/// the bitmap only has to stay consistent with it.
+#[test]
+fn replayed_delete_then_slot_reuse_keeps_the_bitmap_in_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let collection_dir = dir.path().join("probe");
+    {
+        let store = new_store(dir.path());
+        upsert(&store, 1);
+        upsert(&store, 2);
+        delete(&store, 1);
+        // Crash: the WAL holds upsert(1), upsert(2), delete(1).
+    }
+    {
+        let store = CollectionStore::open(&collection_dir).expect("reopen #1");
+        assert_eq!(store.count(), 1);
+        // Point 3 takes the slot point 1 freed, and point 2 is deleted: one
+        // tombstone before, one after, a different slot.
+        upsert(&store, 3);
+        delete(&store, 2);
+        assert_eq!(store.count(), 1);
+    }
+    {
+        let store = CollectionStore::open(&collection_dir).expect("reopen #2");
+        assert!(
+            store.get(&PointId::Num(2)).expect("get").is_none(),
+            "the delete of point 2 was replayed but not published"
+        );
+        assert!(
+            store.get(&PointId::Num(3)).expect("get").is_some(),
+            "point 3 was resurrected as point 1's tombstone"
+        );
+        assert_eq!(store.count(), 1);
+    }
+    let store = CollectionStore::open(&collection_dir).expect("reopen #3");
+    assert!(store.get(&PointId::Num(2)).expect("get").is_none());
+    assert!(store.get(&PointId::Num(3)).expect("get").is_some());
+    assert_eq!(store.count(), 1);
+}

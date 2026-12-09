@@ -215,6 +215,42 @@ impl LocalVectorEngine {
         &self.root_dir
     }
 
+    /// Engine name, the same string [`VectorEngine::name`] reports.
+    ///
+    /// The async trait is not reachable from every caller (the CLI links the
+    /// synchronous surface only), so the identity of the engine is also
+    /// available here and the trait implementation delegates to it.
+    pub fn engine_name(&self) -> &'static str {
+        "simvec"
+    }
+
+    /// Version of the linked `simvec` crate.
+    pub fn engine_version(&self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
+    }
+
+    /// Vector kinds this engine serves.
+    pub fn supported_kinds(&self) -> Vec<crate::types::VectorKind> {
+        vec![
+            crate::types::VectorKind::Dense,
+            crate::types::VectorKind::Sparse,
+            crate::types::VectorKind::Multi,
+        ]
+    }
+
+    /// Whether a collection may declare more than one named vector space.
+    pub fn supports_named_spaces(&self) -> bool {
+        true
+    }
+
+    /// Health snapshot without going through the async trait.
+    ///
+    /// A local engine is healthy by construction as long as it is open; the
+    /// value carries the name/version so a caller can log one object.
+    pub fn health(&self) -> crate::types::HealthStatus {
+        crate::types::HealthStatus::healthy(self.engine_name(), self.engine_version())
+    }
+
     /// Names of all loaded live collections. Rebuild scratch
     /// (`*.rebuild-*`), publish backups (`*.old-*`), and quarantined
     /// (`.suspect-*`) handles are tracked separately and never appear here,

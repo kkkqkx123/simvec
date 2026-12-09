@@ -274,23 +274,21 @@ pub trait VectorEngine: Send + Sync + std::fmt::Debug {
 #[async_trait]
 impl VectorEngine for LocalVectorEngine {
     fn name(&self) -> &str {
-        "simvec"
+        LocalVectorEngine::engine_name(self)
     }
 
+    // Fully qualified on purpose: the inherent methods carry the same names and
+    // would otherwise be selected here, hiding an accidental signature drift.
     fn supported_kinds(&self) -> Vec<crate::types::VectorKind> {
-        vec![
-            crate::types::VectorKind::Dense,
-            crate::types::VectorKind::Sparse,
-            crate::types::VectorKind::Multi,
-        ]
+        LocalVectorEngine::supported_kinds(self)
     }
 
     fn supports_named_spaces(&self) -> bool {
-        true
+        LocalVectorEngine::supports_named_spaces(self)
     }
 
     fn version(&self) -> &str {
-        env!("CARGO_PKG_VERSION")
+        LocalVectorEngine::engine_version(self)
     }
 
     fn is_local(&self) -> bool {
@@ -302,7 +300,7 @@ impl VectorEngine for LocalVectorEngine {
     }
 
     async fn health_check(&self) -> EngineResult<HealthStatus> {
-        Ok(HealthStatus::healthy(self.name(), self.version()))
+        Ok(LocalVectorEngine::health(self))
     }
 
     async fn create_collection(&self, name: &str, config: &CollectionConfig) -> EngineResult<()> {

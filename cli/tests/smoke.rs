@@ -266,6 +266,7 @@ fn snapshot_commands_round_trip() {
 fn unknown_command_is_reported_with_nonzero_exit() {
     let dir = tempdir().unwrap();
     let output = invoke(dir.path(), &["unknown"]);
-    assert_eq!(output.status.code(), Some(1));
+    // An unknown command is a usage error, not a runtime failure.
+    assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown command"));
 }

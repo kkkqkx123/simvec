@@ -1,12 +1,50 @@
 [package]
 name = "simvec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Local vector search engine: HNSW-first ANN search, mmap storage, WAL"
+license.workspace = true
+repository.workspace = true
+autobenches = false
+# Keep the published engine crate to what a Rust consumer needs. `cli/` is a
+# workspace member and is excluded by cargo automatically; the native bindings,
+# the Python benchmark harness and the design notes stay in the repository.
+exclude = [
+    "bindings/",
+    "vec-bench/",
+    "docs/",
+    "AGENTS.md",
+]
+
+# The engine and the shell are one workspace. They used to be two, which meant
+# two lockfiles, two dependency resolutions and two target dirs; sharing one
+# `target/` across two workspaces made cargo compile `serde_json` twice under
+# different feature unification and then fail `cargo test -p simvec --tests`
+# with a bogus "multiple different versions" type error. One workspace keeps a
+# single graph, and the version is declared once in [workspace.package] so a
+# release bump cannot leave the shell pointing at an unpublished engine.
+[workspace]
+members = ["cli"]
+resolver = "2"
+
+[workspace.package]
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.97"
-description = "Local vector search engine: HNSW-first ANN search, mmap storage, WAL"
 license = "Apache-2.0"
 repository = "https://github.com/kkkqkx123/simvec"
-autobenches = false
+
+[workspace.dependencies]
+# The shell depends on the engine by path; `cargo publish` turns this into a
+# registry dependency and strips the path. Cargo refuses to package a path
+# dependency without a version, and it cannot read [workspace.package] from
+# here, so this version is the one duplicated value in the manifest set:
+# `scripts/publish.sh` aborts when it drifts from [workspace.package].
+simvec = { path = ".", version = "0.2.0" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.154"
+tempfile = "3.27.0"
 
 [lib]
 name = "simvec"
@@ -35,8 +73,8 @@ wasm = ["dep:wasm-bindgen"]
 
 [dependencies]
 utoipa = "5.5"
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.145"
+serde.workspace = true
+serde_json.workspace = true
 postcard = { version = "1.1", features = ["use-std"] }
 thiserror = "2.0.17"
 parking_lot = "0.12"
@@ -58,7 +96,7 @@ memmap2 = "0.9.5"
 libc = "0.2"
 
 [dev-dependencies]
-tempfile = "3.23.0"
+tempfile.workspace = true
 rand = "0.8.5"
 criterion = { version = "0.5", features = ["async_tokio"] }
 

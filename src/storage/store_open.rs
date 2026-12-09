@@ -470,6 +470,14 @@ impl CollectionStore {
         let (txns, last) = self.wal.read_all_from(floor)?;
         let mut inner = self.inner.write();
         inner.replaying = true;
+        // Every tombstone write during replay replaces the table copy-on-write,
+        // so pointer identity of the published table is an exact "untouched"
+        // test with the cost of two refcount bumps. Comparing `count_ones()`
+        // instead would also work today — replay re-applies every delete from
+        // the generation floor, so a moved bit is corrected by the next open —
+        // but it quietly depends on that invariant holding, while the identity
+        // check asks the question that actually matters.
+        let durable_tombstones = self.data_arc().tombstones.load_full();
         for txn in &txns {
             if let Err(err) = self.apply_records_locked(&mut inner, txn.txn_id, &txn.ops, None) {
                 inner.replaying = false;
@@ -522,9 +530,31 @@ impl CollectionStore {
             }
         }
         let live = inner.live_id_count();
-        let tomb = self.data_arc().tombstones.load().count_ones();
-        let changed =
-            water_changed || inner.meta.live_count != live || inner.meta.tombstone_count != tomb;
+        let tombstone_table = self.data_arc().tombstones.load_full();
+        let tomb = tombstone_table.count_ones();
+        // `meta.bin` is the count `open` checks `tombstones.bin` against, so
+        // the bitmap has to reach disk before the count does. Deferring that
+        // write to the next checkpoint is not an option: replay puts every
+        // segment at its persisted frontier, so `flush_segment` returns early
+        // for all of them and would never publish these bits. A process that
+        // exited in between used to leave "meta records N deletes, the bitmap
+        // records none" behind, and the *following* open rejected the
+        // collection as corrupt (data loss from the caller's point of view).
+        let tombstones_stale = !Arc::ptr_eq(&durable_tombstones, &tombstone_table);
+        let changed = water_changed || inner.meta.live_count != live || tombstones_stale;
+        if tombstones_stale {
+            // Only a segment holding allocated slots can own a bit; rewriting
+            // the full capacity would create empty segment directories that
+            // every later reader and compaction pass has to skip.
+            let segment_slots = inner.meta.segment_slots;
+            let slot_capacity = inner.meta.slot_capacity;
+            let dir = self.data_dir();
+            let mut start = 0u64;
+            while segment_slots > 0 && start < inner.meta.next_slot && start < slot_capacity {
+                tombstone_table.save_segment(&dir, start as u32, segment_slots, slot_capacity)?;
+                start += segment_slots as u64;
+            }
+        }
         inner.meta.live_count = live;
         inner.meta.tombstone_count = tomb;
         if changed {

@@ -12,8 +12,7 @@
 //! instead of inlining them. No ANN indexes, no quantization.
 
 #[cfg(test)]
-#[path = "named_store_tests/mod.rs"]
-mod tests;
+mod named_store_tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;

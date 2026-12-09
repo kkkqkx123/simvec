@@ -1,18 +1,21 @@
 # AGENTS.md
 
-simvec is a local vector search engine. Dense collections use HNSW/IVF with exact-scan fallback; WAL provides durability and data files are primarily mmap-backed. The C ABI is built with `--features c_api` and all native bindings wrap it; `cli/` is a separate Cargo package that calls only the public Rust API.
+simvec is a local vector search engine. Dense collections use HNSW/IVF with exact-scan fallback; WAL provides durability and data files are primarily mmap-backed. The C ABI is built with `--features c_api` and all native bindings wrap it; `cli/` is the `simvec-cli` workspace member and calls only the public Rust API.
 
 ## Commands
 
 - `cargo build` builds the rlib; `cargo build --features c_api` builds the C ABI and must run before any binding test.
-- `sh scripts/build-cli.sh` builds the CLI; `cargo test --manifest-path cli/Cargo.toml --target-dir target` runs CLI tests.
+- `sh scripts/build-cli.sh` (equivalently `cargo build --release -p simvec-cli`) builds the shell to `target/release/simvec`; `cargo test -p simvec-cli` runs its tests. Engine and shell are one workspace, so there is one lockfile, one dependency resolution and one `target/`. Never split `cli/` back into its own workspace: two workspaces sharing `target/` compile `serde_json` twice under different feature unification and then fail `cargo test -p simvec --tests` with a bogus "multiple different versions" type error.
 - `cargo test -p simvec` runs library and integration tests; `SIMVEC_FAULT=<point>[,<point>] cargo test` arms a crash window. Points are defined in `src/storage/fault.rs`; the matrix is in `tests/fault_injection_test.rs`.
 - `cargo bench -p simvec` runs benchmarks; `QUICK=1` is a seconds-long smoke run and its numbers must not be compared with full benchmarks or across machines.
-- No rustfmt/clippy config; defaults apply. `scripts/publish.sh [--dry-run]` publishes to crates.io.
+- No rustfmt/clippy config; defaults apply.
+- `scripts/publish.sh [--dry-run] [--allow-dirty] [--wait SECS]` publishes `simvec` then `simvec-cli` to crates.io. The shell packages as a registry dependency on the engine, so the engine version must be indexed before the shell is packaged; the script enforces that order and waits for the index. Version lives once in `[workspace.package]`; `[workspace.dependencies].simvec` cannot read it (cargo rejects a `path` dependency without a version at package time), so it is the single duplicated value and the script aborts on drift.
 
 ## Layout
 
-`src/engine` (LocalVectorEngine, maintenance worker) · `src/storage` (CollectionStore and sub-stores) · `src/index` (HNSW/IVF, persistence, vector access) · `src/distance` (distance kernels) · `src/kind_store`, `src/named_store` (multi-space) · `src/c_api` + `include/simvec.h` · `src/memory_engine` + `src/wasm_api` (wasm) · `cli/` · `bindings/{python,js,go,java,r,wasm}` · `docs/binding-matrix.md`.
+`src/engine` (LocalVectorEngine, maintenance worker) · `src/storage` (CollectionStore and sub-stores) · `src/index` (HNSW/IVF, persistence, vector access) · `src/distance` (distance kernels) · `src/kind_store`, `src/named_store` (multi-space) · `src/c_api` + `include/simvec.h` · `src/memory_engine` + `src/wasm_api` (wasm) · `cli/` (`simvec-cli` workspace member) · `bindings/{python,js,go,java,r,wasm}` · `docs/binding-matrix.md`.
+
+Modules follow the Rust 2018 layout: `foo.rs` plus a `foo/` directory for its children. Do not add `mod.rs` files, and prefer plain `mod name;` over `#[path = "..."]` (a `#[path]` entry changes where its child modules resolve, which breaks that layout).
 
 ## API rules
 
@@ -23,7 +26,7 @@ simvec is a local vector search engine. Dense collections use HNSW/IVF with exac
 - `naive` is the correctness baseline for distance kernels; new kernels must agree within 1e-4. `simd_portable` currently delegates to naive.
 - `include/simvec.h` is committed. `build.rs` regenerates it only when `c_api` is enabled and cbindgen is available. After changing `src/c_api`, regenerate the header and update `docs/binding-matrix.md` plus affected bindings.
 - Non-wasm bindings are FFI over the cdylib: build with `--features c_api` first, then point `SIMVEC_LIB` (or the fallback paths under `target/debug|release`) at it. JS needs Node 22+ `--experimental-ffi`; Java needs `build-native.sh` then `mvn test`; R uses `R CMD INSTALL`; wasm needs the `wasm32-unknown-unknown` target and `npm run build` in `bindings/wasm`.
-- The CLI uses only public `LocalVectorEngine`/`types` APIs: no C ABI, no `c_api` feature, and no private core modules. JSON DTOs live in the CLI package and convert to public types.
+- The CLI uses only public `LocalVectorEngine`/`types` APIs: no C ABI, no `c_api` feature, and no private core modules. JSON DTOs live in the CLI package and convert to public types. Adding or changing a command means updating the `COMMANDS` table in `cli/src/commands.rs`, `cli/README.md`, and the matching file under `cli/tests/`; if a needed API is not on the crate root, re-export it in `src/lib.rs` first instead of reaching into `simvec::storage` (the CLI links no internal module directly). New CLI dependencies go through `[workspace.dependencies]` so both packages resolve to one version.
 - `target_arch = "wasm32"` compiles out `engine`/`storage`/`index`/`kind_store`/`named_store`/`c_api`; native-only code must stay behind those cfgs.
 
 ## Storage layout

@@ -145,19 +145,27 @@ engine.close();
 
 ## 命令行工具
 
-`cli/` 是独立的 Rust shell，作为单独的 Cargo 包构建。它直接调用公开的
-`LocalVectorEngine` API，不需要 C 工具链，也不改变 C ABI 或任何绑定。
+`cli/` 是 workspace 成员 `simvec-cli`（`cargo install simvec-cli`）。它直接调用公开的
+`LocalVectorEngine` API，不需要 C 工具链，也不改变 C ABI 或任何绑定。引擎与 shell 共用
+同一个 workspace、一份 `Cargo.lock` 和一个版本号，因此 CLI 永远按当前检出的引擎源码构建。
 
 ```sh
 sh scripts/build-cli.sh             # target/release/simvec
 target/release/simvec ./data         # 交互模式
 target/release/simvec ./data "count docs"
 target/release/simvec --batch ./data < commands.txt
+target/release/simvec -f setup.simvec --stats ./data
 ```
 
-点命令控制 shell 自身（`.open`、`.tables`、`.schema`、`.mode`、`.bail`、
-`.read`、`.quit`），其余命令一一映射到引擎 API 并以 JSON 传参。完整命令表见
-`cli/README.md`。
+点命令控制 shell 自身（`.open`、`.path`、`.tables`、`.schema`、`.mode`、
+`.bail`、`.read`、`.stats`、`.max-rows`、`.quit`），其余命令一一映射到引擎 API
+并以 JSON 传参。结果支持 `json`（默认）、`pretty`、`jsonl`、`csv`、`raw` 五种渲染，
+`--max-rows` 截断数据行；`import`/`export` 通过 JSON/JSONL/CSV 双向搬运点数据；
+`bulk_loading`、`spaces`、`path` 分别暴露批量装载窗口、按空间状态与引擎根目录；
+`--storage`/`--storage-file` 可以传入引擎级 `StorageConfig`（WAL、checkpoint、
+payload 压缩、维护线程池）。脚本模式遇错即停并按分类退出（`2` 用法、`3` 未找到、
+`4` 已存在、`5` 值被拒、`6` 损坏、`7` 容量、`8` IO），`--error-format json` 输出
+机器可读错误。完整命令表见 `cli/README.md`。
 
 ## 测试与基准
 

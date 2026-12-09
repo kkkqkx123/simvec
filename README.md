@@ -145,20 +145,33 @@ engine.close();
 
 ## Command-line shell
 
-`cli/` is a standalone Rust shell built as its own Cargo package. It uses the
-public `LocalVectorEngine` API directly, so it needs no C toolchain and does
-not change the C ABI or any binding.
+`cli/` is the `simvec-cli` workspace member (`cargo install simvec-cli`). It
+uses the public `LocalVectorEngine` API directly, so it needs no C toolchain and
+does not change the C ABI or any binding. Engine and shell share one workspace,
+one lockfile and one version, so the shell is always built against the engine in
+this checkout.
 
 ```sh
 sh scripts/build-cli.sh             # target/release/simvec
 target/release/simvec ./data         # interactive
 target/release/simvec ./data "count docs"
 target/release/simvec --batch ./data < commands.txt
+target/release/simvec -f setup.simvec --stats ./data
+target/release/simvec --storage '{"wal_segment_bytes":1048576,"wal_checkpoint_bytes":1048576,
+  "compaction_threshold":0.3,"meta_save_interval":8,"payload_block_size":128,
+  "payload_page_size":131072}' ./data "list"
 ```
 
-Dot commands control the shell (`.open`, `.tables`, `.schema`, `.mode`,
-`.bail`, `.read`, `.quit`), while other commands map one-to-one to engine API
-calls and take JSON arguments. See `cli/README.md` for the full command list.
+Dot commands control the shell (`.open`, `.path`, `.tables`, `.schema`, `.mode`,
+`.bail`, `.read`, `.stats`, `.max-rows`, `.quit`), while other commands map
+one-to-one to engine API calls and take JSON arguments. Results render as
+`json` (default), `pretty`, `jsonl`, `csv` or `raw`; `--max-rows` truncates data
+rows; `import`/`export` move points through JSON, JSONL and CSV; `bulk_loading`,
+`spaces` and `path` expose bulk-ingest windows, per-space state and the engine
+root. A scripted run stops at the first error and exits with a classified code
+(`2` usage, `3` not found, `4` already exists, `5` invalid, `6` corrupt, `7`
+capacity, `8` io); `--error-format json` makes failures machine readable. See
+`cli/README.md` for the full command list.
 
 ## Testing and benchmarks
 

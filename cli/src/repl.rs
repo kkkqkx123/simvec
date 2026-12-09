@@ -1,0 +1,204 @@
+//! Line editing, history and completion for the interactive shell.
+//!
+//! Kept separate from [`crate::shell::Shell`] on purpose: batch runs, `--file`
+//! scripts and the test suite never construct a REPL, so they keep working
+//! without a terminal, and a REPL that cannot initialise only degrades the
+//! prompt (the shell falls back to plain `read_line`).
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use rustyline::completion::{Completer, Pair};
+use rustyline::error::ReadlineError;
+use rustyline::highlight::Highlighter;
+use rustyline::hint::Hinter;
+use rustyline::history::DefaultHistory;
+use rustyline::validate::Validator;
+use rustyline::{Config, Context, Editor, Helper};
+
+/// Default history size; older entries are dropped by rustyline.
+const HISTORY_LIMIT: usize = 1000;
+
+/// Commands whose first argument is not a collection name.
+const NO_COLLECTION_ARG: &[&str] = &[
+    "list",
+    "path",
+    "health",
+    "version",
+    "kinds",
+    "maintenance",
+    "temps",
+    "txn",
+    "get_default_hnsw",
+    "get_default_ivf",
+    "get_default_quant",
+    "set_default_hnsw",
+    "set_default_ivf",
+    "set_default_quant",
+    "verify_snapshot",
+    "restore_snapshot",
+];
+
+/// Outcome of one prompt.
+pub enum Event {
+    /// A submitted line, without its newline.
+    Line(String),
+    /// Ctrl-C: the caller drops any pending continuation and keeps going.
+    Interrupted,
+    /// Ctrl-D, a closed terminal, or an unusable terminal.
+    Eof,
+}
+
+/// Prompt with history, completion and Ctrl-C handling.
+pub struct Repl {
+    editor: Editor<SimvecHelper, DefaultHistory>,
+    history_path: Option<PathBuf>,
+    names: Arc<Mutex<Vec<String>>>,
+}
+
+impl Repl {
+    /// Build a REPL for `commands` (engine commands) and `dot` (shell
+    /// commands), or `None` when the environment cannot host one.
+    pub fn new(commands: Vec<&'static str>, dot: Vec<&'static str>) -> Option<Self> {
+        let config = Config::builder()
+            .max_history_size(HISTORY_LIMIT)
+            .ok()?
+            .history_ignore_dups(true)
+            .ok()?
+            .auto_add_history(false)
+            .build();
+        let mut editor: Editor<SimvecHelper, DefaultHistory> =
+            Editor::with_config(config).ok()?;
+        let names = Arc::new(Mutex::new(Vec::new()));
+        editor.set_helper(Some(SimvecHelper {
+            commands,
+            dot,
+            names: Arc::clone(&names),
+        }));
+        let history_path = history_path();
+        if let Some(path) = &history_path {
+            // A missing or unreadable history file is not an error: a fresh
+            // container simply starts with no history.
+            let _ = editor.load_history(path);
+        }
+        Some(Self {
+            editor,
+            history_path,
+            names,
+        })
+    }
+
+    /// Refresh the names offered after a command that takes a collection.
+    pub fn refresh_collections(&self, names: Vec<String>) {
+        if let Ok(mut guard) = self.names.lock() {
+            *guard = names;
+        }
+    }
+
+    /// Read one line, mapping terminal events to [`Event`].
+    pub fn read(&mut self, prompt: &str) -> Event {
+        match self.editor.readline(prompt) {
+            Ok(line) => {
+                if !line.trim().is_empty() {
+                    let _ = self.editor.add_history_entry(line.as_str());
+                }
+                Event::Line(line)
+            }
+            Err(ReadlineError::Interrupted) => Event::Interrupted,
+            Err(_) => Event::Eof,
+        }
+    }
+
+    /// Write the session history back. Called once, on the way out.
+    pub fn save(&mut self) {
+        let Some(path) = &self.history_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = self.editor.save_history(path);
+    }
+}
+
+struct SimvecHelper {
+    commands: Vec<&'static str>,
+    dot: Vec<&'static str>,
+    names: Arc<Mutex<Vec<String>>>,
+}
+
+impl Completer for SimvecHelper {
+    type Candidate = Pair;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let before = &line[..pos];
+        let start = before
+            .rfind(char::is_whitespace)
+            .map_or(0, |index| index + 1);
+        let word = &before[start..];
+        let head = before[..start].trim();
+
+        if head.is_empty() {
+            // First token: shell commands and engine commands.
+            let mut out = Vec::new();
+            for name in self.dot.iter().chain(self.commands.iter()) {
+                if name.starts_with(word) {
+                    out.push(Pair {
+                        display: (*name).to_string(),
+                        replacement: (*name).to_string(),
+                    });
+                }
+            }
+            return Ok((start, out));
+        }
+        // Options are free-form (`--format`, `--limit`); completing them badly
+        // is worse than not completing them.
+        if word.starts_with('-') {
+            return Ok((start, Vec::new()));
+        }
+        let command = head.split_whitespace().next().unwrap_or("");
+        let first_argument = head.split_whitespace().count() == 1;
+        if !first_argument || NO_COLLECTION_ARG.contains(&command) {
+            return Ok((start, Vec::new()));
+        }
+        let mut out = Vec::new();
+        if let Ok(names) = self.names.lock() {
+            for name in names.iter() {
+                if name.starts_with(word) {
+                    out.push(Pair {
+                        display: name.clone(),
+                        replacement: name.clone(),
+                    });
+                }
+            }
+        }
+        Ok((start, out))
+    }
+}
+
+impl Hinter for SimvecHelper {
+    type Hint = String;
+}
+
+impl Highlighter for SimvecHelper {}
+
+impl Validator for SimvecHelper {}
+
+impl Helper for SimvecHelper {}
+
+/// `$SIMVEC_HISTORY`, else `$XDG_STATE_HOME/simvec/history`, else
+/// `~/.simvec_history`.
+fn history_path() -> Option<PathBuf> {
+    if let Some(custom) = std::env::var_os("SIMVEC_HISTORY") {
+        return Some(PathBuf::from(custom));
+    }
+    if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
+        return Some(PathBuf::from(state).join("simvec").join("history"));
+    }
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".simvec_history"))
+}
