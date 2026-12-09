@@ -26,12 +26,13 @@ Method names follow JavaScript camelCase and map one-to-one onto the C API:
 | JavaScript | C API |
 |---|---|
 | `createCollection` / `deleteCollection` / `collectionExists` / `listCollections` / `collectionInfo` / `collectionConfig` | `simvec_create_collection` et al |
-| `upsert` / `upsertBatch` / `delete` / `deleteBatch` / `deleteByFilter` | `simvec_upsert` et al |
-| `setPayload` / `mergePayload` / `setPayloadField` / `applyTxn` / `deletePayloadKeys` | `simvec_set_payload` et al |
+| `upsert` / `upsertBatch` / `upsertBatchRaw` / `delete` / `deleteBatch` / `deleteByFilter` | `simvec_upsert` et al |
+| `setPayload` / `mergePayload` / `setPayloadField` / `updateNamedVectors` / `applyTxn` / `deletePayloadKeys` | `simvec_set_payload` et al |
 | `createPayloadIndex` / `deletePayloadIndex` / `listPayloadIndexes` | `simvec_create_payload_index` et al |
-| `search` / `searchVector` / `get` / `count` / `scroll` | `simvec_search` et al |
-| `buildIndex` / `buildQuantization` / `hasIndex` / `hasQuantization` / `dropIndex` / `dropPublishedIndex` / `compact` / `drainPending` / `collectionMetrics` / `runMaintenanceSweep` | `simvec_build_index` et al |
+| `search` / `searchVector` / `searchVectorEx` / `searchVectorPacked` / `get` / `count` / `countByFilter` / `scroll` / `scrollByFilter` | `simvec_search` et al |
+| `buildIndex` / `buildQuantization` / `hasIndex` / `hasQuantization` / `dropIndex` / `dropPublishedIndex` / `compact` / `drainPending` / `setBulkLoading` / `collectionMetrics` / `runMaintenanceSweep` | `simvec_build_index` et al |
 | `promoteTempCollection` / `restorePromoteBackup` / `listTempCollections` / `listOldBackups` | `simvec_promote_temp_collection` et al |
+| `snapshotCollection` / `snapshotCollectionIncremental` / `verifySnapshot` / `restoreSnapshot` | `simvec_snapshot_collection` et al |
 | `setDefaultHnswConfig` / `getDefaultHnswConfig` / `setDefaultIvfConfig` / `getDefaultIvfConfig` / `setDefaultQuantizationConfig` / `getDefaultQuantizationConfig` | `simvec_set_default_*` et al |
 
 Error mapping: seven status codes throw typed subclasses of `SimvecError`

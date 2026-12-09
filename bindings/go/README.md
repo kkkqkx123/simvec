@@ -30,12 +30,13 @@ Method names follow Go exported camel case and map one-to-one onto the C API:
 | Go | C API |
 |---|---|
 | `CreateCollection` / `DeleteCollection` / `CollectionExists` / `ListCollections` / `CollectionInfo` / `CollectionConfig` | `simvec_create_collection` et al |
-| `Upsert` / `UpsertBatch` / `Delete` / `DeleteBatch` / `DeleteByFilter` | `simvec_upsert` et al |
-| `SetPayload` / `MergePayload` / `SetPayloadField` / `ApplyTxn` / `DeletePayloadKeys` | `simvec_set_payload` et al |
+| `Upsert` / `UpsertBatch` / `UpsertBatchRaw` / `Delete` / `DeleteBatch` / `DeleteByFilter` | `simvec_upsert` et al |
+| `SetPayload` / `MergePayload` / `SetPayloadField` / `UpdateNamedVectors` / `ApplyTxn` / `DeletePayloadKeys` | `simvec_set_payload` et al |
 | `CreatePayloadIndex` / `DeletePayloadIndex` / `ListPayloadIndexes` | `simvec_create_payload_index` et al |
-| `Search` / `SearchVector` / `Get` / `Count` / `Scroll` | `simvec_search` et al |
-| `BuildIndex` / `BuildQuantization` / `HasIndex` / `HasQuantization` / `DropIndex` / `DropPublishedIndex` / `Compact` / `DrainPending` / `CollectionMetrics` / `RunMaintenanceSweep` | `simvec_build_*` et al |
+| `Search` / `SearchVector` / `SearchVectorEx` / `SearchVectorPacked` / `Get` / `Count` / `CountByFilter` / `Scroll` / `ScrollByFilter` | `simvec_search` et al |
+| `BuildIndex` / `BuildQuantization` / `HasIndex` / `HasQuantization` / `DropIndex` / `DropPublishedIndex` / `Compact` / `DrainPending` / `SetBulkLoading` / `CollectionMetrics` / `RunMaintenanceSweep` | `simvec_build_*` et al |
 | `PromoteTempCollection` / `RestorePromoteBackup` / `ListTempCollections` / `ListOldBackups` | `simvec_promote_temp_collection` et al |
+| `SnapshotCollection` / `SnapshotCollectionIncremental` / `VerifySnapshot` / `RestoreSnapshot` | `simvec_snapshot_collection` et al |
 | `SetDefaultHnswConfig` / `GetDefaultHnswConfig` / `SetDefaultIvfConfig` / `GetDefaultIvfConfig` / `SetDefaultQuantizationConfig` / `GetDefaultQuantizationConfig` | `simvec_set_default_*` et al |
 
 Error mapping: seven status codes return typed errors wrapping

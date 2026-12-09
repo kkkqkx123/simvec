@@ -23,12 +23,13 @@ Method names map one-to-one onto the C API:
 | Python | C API |
 |---|---|
 | `create_collection` / `delete_collection` / `collection_exists` / `list_collections` / `collection_info` / `collection_config` | `simvec_create_collection` et al |
-| `upsert` / `upsert_batch` / `delete` / `delete_batch` / `delete_by_filter` | `simvec_upsert` et al |
-| `set_payload` / `merge_payload` / `set_payload_field` / `apply_txn` / `delete_payload_keys` | `simvec_set_payload` et al |
+| `upsert` / `upsert_batch` / `upsert_batch_raw` / `delete` / `delete_batch` / `delete_by_filter` | `simvec_upsert` et al |
+| `set_payload` / `merge_payload` / `set_payload_field` / `update_named_vectors` / `apply_txn` / `delete_payload_keys` | `simvec_set_payload` et al |
 | `create_payload_index` / `delete_payload_index` / `list_payload_indexes` | `simvec_create_payload_index` et al |
-| `search` / `search_vector` / `get` / `count` / `scroll` | `simvec_search` et al |
-| `build_index` / `build_quantization` / `has_index` / `has_quantization` / `drop_index` / `drop_published_index` / `compact` / `drain_pending` / `collection_metrics` / `run_maintenance_sweep` | `simvec_build_index` et al |
+| `search` / `search_vector` / `search_vector_ex` / `search_vector_packed` / `get` / `count` / `count_by_filter` / `scroll` / `scroll_by_filter` | `simvec_search` et al |
+| `build_index` / `build_quantization` / `has_index` / `has_quantization` / `drop_index` / `drop_published_index` / `compact` / `drain_pending` / `set_bulk_loading` / `collection_metrics` / `run_maintenance_sweep` | `simvec_build_index` et al |
 | `promote_temp_collection` / `restore_promote_backup` / `list_temp_collections` / `list_old_backups` | `simvec_promote_temp_collection` et al |
+| `snapshot_collection` / `snapshot_collection_incremental` / `verify_snapshot` / `restore_snapshot` | `simvec_snapshot_collection` et al |
 | `set_default_hnsw_config` / `get_default_hnsw_config` / `set_default_ivf_config` / `get_default_ivf_config` / `set_default_quantization_config` / `get_default_quantization_config` | `simvec_set_default_*` et al |
 
 Error mapping: seven status codes raise typed subclasses of `SimvecError`
