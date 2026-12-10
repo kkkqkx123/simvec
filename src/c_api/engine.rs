@@ -1,0 +1,294 @@
+//! Engine lifecycle: open, close, memory release and error readout.
+
+use std::ffi::{c_char, c_int};
+
+use crate::types::{HnswConfig, IvfConfig, QuantizationConfig};
+use crate::LocalVectorEngine;
+
+use super::error::{
+    emit_json, error_code_from_error, guard, input_str, set_thread_error, simvec_error_code_t,
+    EngineHandle,
+};
+use super::types::simvec_engine_t;
+
+/// Open (or create) the engine rooted at `path`.
+///
+/// # Safety
+/// - `path` must be a valid null-terminated UTF-8 string.
+/// - `out` must be a valid out pointer; on success it receives the engine
+///   handle, on failure it is set to null. Open-time diagnostics are kept in
+///   thread-local storage readable with `simvec_last_error_text`.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_open(path: *const c_char, out: *mut *mut simvec_engine_t) -> c_int {
+    if out.is_null() {
+        return simvec_error_code_t::SIMVEC_MISUSE as c_int;
+    }
+    *out = std::ptr::null_mut();
+    let path = match input_str(path) {
+        Ok(path) => path,
+        Err(code) => {
+            set_thread_error("engine path must be a non-null UTF-8 string".to_string());
+            return code as c_int;
+        }
+    };
+    match LocalVectorEngine::open(path) {
+        Ok(engine) => {
+            let handle = Box::new(EngineHandle::new(engine));
+            *out = Box::into_raw(handle) as *mut simvec_engine_t;
+            simvec_error_code_t::SIMVEC_OK as c_int
+        }
+        Err(err) => {
+            let code = error_code_from_error(&err);
+            set_thread_error(err.to_string());
+            code as c_int
+        }
+    }
+}
+
+/// Close an engine and join its maintenance worker.
+///
+/// # Safety
+/// - `engine` must be a handle from `simvec_open` not previously closed.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_close(engine: *mut simvec_engine_t) -> c_int {
+    if engine.is_null() {
+        return simvec_error_code_t::SIMVEC_MISUSE as c_int;
+    }
+    drop(Box::from_raw(engine as *mut EngineHandle));
+    simvec_error_code_t::SIMVEC_OK as c_int
+}
+
+/// Release a string allocated by the C API.
+///
+/// # Safety
+/// - `s` must be null or a pointer previously returned by this API.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_free_string(s: *mut c_char) {
+    if !s.is_null() {
+        drop(std::ffi::CString::from_raw(s));
+    }
+}
+
+/// Release a packed buffer returned by `simvec_search_packed`.
+///
+/// The length must be the value written to `out_len` by that call; pairing
+/// a packed buffer with `simvec_free_string` (or any other free function)
+/// is undefined behaviour.
+///
+/// # Safety
+/// - `s` must be null or a pointer previously returned by this API.
+/// - `len` must be the matching buffer length.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_free_buffer(s: *mut u8, len: usize) {
+    if !s.is_null() && len > 0 {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(s, len)));
+    }
+}
+
+/// Most recent status code recorded on the handle.
+///
+/// Returns misuse for a null handle without touching any error state.
+///
+/// # Safety
+/// `engine` must be null or a valid handle created by this API that has not
+/// been freed.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_errcode(engine: *mut simvec_engine_t) -> c_int {
+    if engine.is_null() {
+        return simvec_error_code_t::SIMVEC_MISUSE as c_int;
+    }
+    (&*(engine as *mut EngineHandle)).last_code()
+}
+
+/// Most recent error message as a newly allocated string.
+///
+/// The caller releases the result with `simvec_free_string`. An empty
+/// string means the last call succeeded.
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `out` must be a valid out pointer.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_last_error(
+    engine: *mut simvec_engine_t,
+    out: *mut *mut c_char,
+) -> c_int {
+    guard(engine, |handle| {
+        let body = handle
+            .last_message()
+            .map(|owned| owned.into_string().unwrap_or_default())
+            .unwrap_or_default();
+        let code = handle.last_code();
+        let emit = emit_json(out, &body);
+        if emit != simvec_error_code_t::SIMVEC_OK as c_int {
+            return emit;
+        }
+        let _ = code;
+        simvec_error_code_t::SIMVEC_OK as c_int
+    })
+}
+
+/// Set the engine-wide default HNSW config from JSON.
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `config_json` must be a valid null-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_set_default_hnsw_config(
+    engine: *mut simvec_engine_t,
+    config_json: *const c_char,
+) -> c_int {
+    guard(engine, |handle| {
+        let raw = match input_str(config_json) {
+            Ok(raw) => raw,
+            Err(code) => return handle.fail_code(code, "invalid config string".to_string()),
+        };
+        let config: HnswConfig = match super::error::parse_input_json(raw) {
+            Ok(config) => config,
+            Err(code) => return handle.fail_code(code, "invalid config JSON".to_string()),
+        };
+        handle.engine.set_default_hnsw_config(config);
+        handle.ok()
+    })
+}
+
+/// Read the engine-wide default HNSW config as JSON, or JSON null when unset.
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `out` must be a valid out pointer freed with `simvec_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_get_default_hnsw_config(
+    engine: *mut simvec_engine_t,
+    out: *mut *mut c_char,
+) -> c_int {
+    guard(engine, |handle| {
+        match serde_json::to_string(&handle.engine.default_hnsw_config()) {
+            Ok(body) => {
+                let emit = emit_json(out, &body);
+                if emit == simvec_error_code_t::SIMVEC_OK as c_int {
+                    handle.ok()
+                } else {
+                    handle.fail_code(
+                        simvec_error_code_t::SIMVEC_ERROR,
+                        "failed to hand out default config".to_string(),
+                    )
+                }
+            }
+            Err(err) => handle.fail_code(
+                simvec_error_code_t::SIMVEC_INTERNAL,
+                format!("failed to serialize default config: {err}"),
+            ),
+        }
+    })
+}
+
+/// Set the engine-wide default IVF config from JSON.
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `config_json` must be a valid null-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_set_default_ivf_config(
+    engine: *mut simvec_engine_t,
+    config_json: *const c_char,
+) -> c_int {
+    guard(engine, |handle| {
+        let raw = match input_str(config_json) {
+            Ok(raw) => raw,
+            Err(code) => return handle.fail_code(code, "invalid config string".to_string()),
+        };
+        let config: IvfConfig = match super::error::parse_input_json(raw) {
+            Ok(config) => config,
+            Err(code) => return handle.fail_code(code, "invalid config JSON".to_string()),
+        };
+        handle.engine.set_default_ivf_config(config);
+        handle.ok()
+    })
+}
+
+/// Read the engine-wide default IVF config as JSON, or JSON null when unset.
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `out` must be a valid out pointer freed with `simvec_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_get_default_ivf_config(
+    engine: *mut simvec_engine_t,
+    out: *mut *mut c_char,
+) -> c_int {
+    guard(engine, |handle| {
+        match serde_json::to_string(&handle.engine.default_ivf_config()) {
+            Ok(body) => {
+                let emit = emit_json(out, &body);
+                if emit == simvec_error_code_t::SIMVEC_OK as c_int {
+                    handle.ok()
+                } else {
+                    handle.fail_code(
+                        simvec_error_code_t::SIMVEC_ERROR,
+                        "failed to hand out default config".to_string(),
+                    )
+                }
+            }
+            Err(err) => handle.fail_code(
+                simvec_error_code_t::SIMVEC_INTERNAL,
+                format!("failed to serialize default config: {err}"),
+            ),
+        }
+    })
+}
+
+/// Set the engine-wide default quantization config from JSON.
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `config_json` must be a valid null-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_set_default_quantization_config(
+    engine: *mut simvec_engine_t,
+    config_json: *const c_char,
+) -> c_int {
+    guard(engine, |handle| {
+        let raw = match input_str(config_json) {
+            Ok(raw) => raw,
+            Err(code) => return handle.fail_code(code, "invalid config string".to_string()),
+        };
+        let config: QuantizationConfig = match super::error::parse_input_json(raw) {
+            Ok(config) => config,
+            Err(code) => return handle.fail_code(code, "invalid config JSON".to_string()),
+        };
+        handle.engine.set_default_quantization_config(config);
+        handle.ok()
+    })
+}
+
+/// Read the engine-wide default quantization config as JSON, or JSON null when unset.
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `out` must be a valid out pointer freed with `simvec_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_get_default_quantization_config(
+    engine: *mut simvec_engine_t,
+    out: *mut *mut c_char,
+) -> c_int {
+    guard(engine, |handle| {
+        match serde_json::to_string(&handle.engine.default_quantization_config()) {
+            Ok(body) => {
+                let emit = emit_json(out, &body);
+                if emit == simvec_error_code_t::SIMVEC_OK as c_int {
+                    handle.ok()
+                } else {
+                    handle.fail_code(
+                        simvec_error_code_t::SIMVEC_ERROR,
+                        "failed to hand out default config".to_string(),
+                    )
+                }
+            }
+            Err(err) => handle.fail_code(
+                simvec_error_code_t::SIMVEC_INTERNAL,
+                format!("failed to serialize default config: {err}"),
+            ),
+        }
+    })
+}

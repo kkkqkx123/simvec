@@ -1,0 +1,390 @@
+use std::collections::HashSet;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+use super::*;
+
+mod scheduler;
+
+use super::{LocalVectorEngine, MaintenanceJob, StoreRegistry};
+use crate::error::Result;
+use crate::metrics::MetricsSnapshot;
+use crate::storage::CollectionStore;
+use crate::types::IndexConfig;
+use scheduler::maintenance_sweep;
+pub(in crate::engine) use scheduler::{
+    bulk_maintenance_loop, priority_maintenance_loop, shared_maintenance_loop, MaintenanceWorkerCtx,
+};
+
+impl LocalVectorEngine {
+    /// Build and publish the IVF index of a collection synchronously.
+    /// Returns whether a usable index is now published. This is also the
+    /// entry point used by the maintenance worker.
+    pub fn build_index(&self, collection: &str) -> Result<bool> {
+        let store = self.store(collection)?;
+        store.build_index()
+    }
+
+    /// Build or rebuild quantized storage for a collection.
+    ///
+    /// Scalar quantization refreshes the global min/max/scale; Binary is a
+    /// no-op (bits are already per-vector); Product retrains `M` codebooks
+    /// (256 centroids per subspace via k-means) and recodes every live vector.
+    /// Returns whether quantization is now ready for search.
+    pub fn build_quantization(&self, collection: &str) -> Result<bool> {
+        let store = self.store(collection)?;
+        store.build_quantization()
+    }
+
+    /// Whether quantization is active and ready for the collection.
+    pub fn has_quantization(&self, collection: &str) -> bool {
+        self.store(collection).is_ok_and(|s| s.has_quantization())
+    }
+
+    /// Drop the published IVF/HNSW index structures only; the collection data
+    /// remains and queries fall back to exact scan. This is not a data clear.
+    /// To delete points use collection-level deletion; to delete the whole
+    /// collection and its directory use [`Engine::delete_collection`].
+    pub fn drop_index(&self, collection: &str) -> Result<()> {
+        self.store(collection)?.drop_index()
+    }
+
+    /// Alias making the non-destructive semantics explicit.
+    pub fn drop_published_index(&self, collection: &str) -> Result<()> {
+        self.drop_index(collection)
+    }
+
+    /// Whether an IVF index is published for the collection.
+    pub fn has_index(&self, collection: &str) -> bool {
+        self.store(collection).is_ok_and(|s| s.has_index())
+    }
+
+    /// Manually compact a collection (remove tombstoned slots).
+    pub fn compact_collection(&self, collection: &str) -> Result<u64> {
+        if let Some(named) = self.named_store(collection)? {
+            return named.compact();
+        }
+        if let Some(kind) = self.kind_store(collection)? {
+            return kind.compact();
+        }
+        self.store(collection)?.compact()
+    }
+
+    /// Drain slots waiting in the HNSW pending queue into the published
+    /// graph immediately, instead of waiting for the next maintenance tick.
+    /// No-op when no HNSW index is published or nothing is pending.
+    pub fn drain_pending(&self, collection: &str) -> Result<()> {
+        self.store(collection)?.drain_pending_hnsw();
+        Ok(())
+    }
+
+    /// Open or close the bulk-load window for a dense collection.
+    pub fn set_bulk_loading(&self, collection: &str, enabled: bool) -> Result<()> {
+        self.store(collection)?.set_bulk_loading(enabled);
+        Ok(())
+    }
+
+    /// Durability state of a collection. Dense stores report per-segment water
+    /// marks in `segments`; named/kind stores instead report real per-space
+    /// state in `by_space` — no more hardcoded `healthy/lsn=0`.
+    pub fn maintenance_status(&self, collection: &str) -> Result<crate::types::MaintenanceStatus> {
+        if let Some(named) = self.named_store(collection)? {
+            let by_space = named.space_status();
+            let lsn = by_space
+                .values()
+                .map(|s| s.persisted_lsn)
+                .max()
+                .unwrap_or(0);
+            let used = named.quota_used_bytes();
+            let soft = named.soft_bytes();
+            return Ok(crate::types::MaintenanceStatus {
+                healthy: !named.is_poisoned(),
+                persisted_lsn: lsn,
+                wal_blob_bytes: named.wal_blob_bytes(),
+                gate_wait_ms: named.gate_wait_us() / 1000,
+                error: named.maintenance_error(),
+                segments: Vec::new(),
+                by_space,
+                quota_used_bytes: used,
+                quota_soft_bytes: soft,
+                quota_hard_bytes: named.max_bytes(),
+                quota_soft_exceeded: soft.is_some_and(|s| used > s),
+            });
+        }
+        if let Some(kind) = self.kind_store(collection)? {
+            let by_space = kind.space_status();
+            let lsn = by_space
+                .values()
+                .map(|s| s.persisted_lsn)
+                .max()
+                .unwrap_or(0);
+            let used = kind.quota_used_bytes();
+            let soft = kind.soft_bytes();
+            return Ok(crate::types::MaintenanceStatus {
+                healthy: !kind.is_poisoned(),
+                persisted_lsn: lsn,
+                wal_blob_bytes: kind.wal_blob_bytes(),
+                gate_wait_ms: kind.gate_wait_us() / 1000,
+                error: kind.maintenance_error(),
+                segments: Vec::new(),
+                by_space,
+                quota_used_bytes: used,
+                quota_soft_bytes: soft,
+                quota_hard_bytes: kind.max_bytes(),
+                quota_soft_exceeded: soft.is_some_and(|s| used > s),
+            });
+        }
+        Ok(self.store(collection)?.maintenance_status())
+    }
+
+    /// Operational metrics snapshot for a collection.
+    pub fn collection_metrics(&self, collection: &str) -> Result<MetricsSnapshot> {
+        if let Some(named) = self.named_store(collection)? {
+            return Ok(named.metrics().snapshot());
+        }
+        if let Some(kind) = self.kind_store(collection)? {
+            return Ok(kind.metrics().snapshot());
+        }
+        Ok(self.store(collection)?.metrics().snapshot())
+    }
+
+    /// Schedule a background compaction for `collection` once its tombstone
+    /// ratio crosses the threshold. Deduplicated through the in-flight set so
+    /// bursts of mutations do not flood the maintenance queue. Bulk jobs wait
+    /// on the bulk queue; a queued checkpoint for the same collection runs
+    /// first through the pool guard.
+    pub(super) fn maybe_schedule_compaction(&self, collection: &str, store: &CollectionStore) {
+        let Some(jobs) = self.jobs_bulk.as_ref() else {
+            return;
+        };
+        if !store.needs_compaction() {
+            return;
+        }
+        let key = format!("compact:{collection}");
+        let mut guard = self.in_flight.lock();
+        if guard.contains(&key) {
+            return;
+        }
+        guard.insert(key.clone());
+        if jobs
+            .send(MaintenanceJob::Compact(collection.to_string()))
+            .is_err()
+        {
+            guard.remove(&key);
+        }
+    }
+
+    /// Schedule a background WAL checkpoint once the log outgrows its byte
+    /// threshold. Insert-heavy workloads never cross the tombstone ratio, so
+    /// this is the only trigger that bounds log growth there.
+    pub(super) fn maybe_schedule_checkpoint(&self, collection: &str, store: &CollectionStore) {
+        let Some(jobs) = self.jobs_priority.as_ref() else {
+            return;
+        };
+        if !store.needs_checkpoint() {
+            return;
+        }
+        let key = format!("checkpoint:{collection}");
+        let mut guard = self.in_flight.lock();
+        if guard.contains(&key) {
+            return;
+        }
+        guard.insert(key.clone());
+        if jobs
+            .send(MaintenanceJob::Checkpoint(collection.to_string()))
+            .is_err()
+        {
+            guard.remove(&key);
+        }
+    }
+
+    /// Ask the maintenance worker to drain a large HNSW pending backlog. The
+    /// drain is incremental and off the caller's thread; the previous
+    /// synchronous guardrail stalled a single batch for seconds.
+    pub(super) fn maybe_schedule_drain(&self, collection: &str, store: &CollectionStore) {
+        let Some(jobs) = self.jobs_priority.as_ref() else {
+            return;
+        };
+        if store.pending_len() < PENDING_DRAIN_ENQUEUE {
+            return;
+        }
+        let key = format!("drain:{collection}");
+        let mut guard = self.in_flight.lock();
+        if guard.contains(&key) {
+            return;
+        }
+        guard.insert(key.clone());
+        if jobs
+            .send(MaintenanceJob::Drain(collection.to_string()))
+            .is_err()
+        {
+            guard.remove(&key);
+        }
+    }
+
+    /// Post-mutation hook, run after the store locks are released: keep the
+    /// pending backlog bounded by scheduling a background drain, schedule a
+    /// compaction or WAL checkpoint when either threshold is crossed, and
+    /// incrementally repair the HNSW graph if it has stale references to
+    /// tombstoned slots.
+    pub(super) fn after_mutation(&self, collection: &str, store: &Arc<CollectionStore>) {
+        // Bulk-load window keeps WAL checkpoints (full suppression lets the
+        // log grow, proven by the vec-bench retest) and only suppresses
+        // drain/build work: incremental graph inserts are already skipped by
+        // the store, so scheduling them here would only contend with the
+        // load. Compaction and repair are deferred to the explicit optimize
+        // after the window closes.
+        if store.is_bulk_loading() {
+            self.maybe_schedule_checkpoint(collection, store);
+            return;
+        }
+        self.maybe_schedule_drain(collection, store);
+        // Repair HNSW references to tombstoned slots in batches: the sweep
+        // takes `build_mutex` and walks every segment, while
+        // `apply_delete_slot_locked` already heals the graph that held the
+        // deleted slot.
+        if store.hnsw_repair_due() {
+            if let Err(e) = store.repair_hnsw() {
+                tracing::warn!(
+                    collection = %collection,
+                    error = %e,
+                    "HNSW graph repair failed; will rebuild on next compaction"
+                );
+            }
+        }
+        self.maybe_schedule_compaction(collection, store);
+        self.maybe_schedule_checkpoint(collection, store);
+    }
+
+    /// Run one maintenance sweep immediately: post-compaction rebuilds,
+    /// drift-triggered rebuilds and exact-scan-to-IVF promotion. Normally
+    /// driven by the worker's idle tick; also useful for administrative
+    /// tooling and tests.
+    pub fn run_maintenance_sweep(&self) {
+        let (Some(priority), Some(bulk)) = (self.jobs_priority.as_ref(), self.jobs_bulk.as_ref())
+        else {
+            return;
+        };
+        maintenance_sweep(&self.stores, priority, bulk, &self.in_flight);
+    }
+
+    /// Enqueue an index build unless one is already scheduled/running for the
+    /// collection.
+    pub(super) fn schedule_build(
+        name: &str,
+        jobs: &Sender<MaintenanceJob>,
+        in_flight: &Mutex<HashSet<String>>,
+    ) {
+        let mut guard = in_flight.lock();
+        if guard.contains(name) {
+            return;
+        }
+        guard.insert(name.to_string());
+        if jobs.send(MaintenanceJob::Build(name.to_string())).is_err() {
+            guard.remove(name);
+        }
+    }
+
+    /// Mutation-driven compaction signal for named/kind collections. Dense
+    /// stores go through `maybe_schedule_compaction` (segment garbage ratios);
+    /// named/kind use the dead-slot ratio exposed by `needs_compaction`. Both
+    /// share the `compact:{name}` dedup key, so bursts never flood the queue.
+    pub(super) fn after_named_kind_mutation(&self, collection: &str) {
+        let (Some(priority), Some(bulk)) = (self.jobs_priority.as_ref(), self.jobs_bulk.as_ref())
+        else {
+            return;
+        };
+        let needs = {
+            let handles = self.stores.read();
+            match handles.get(collection) {
+                Some(SpaceHandle::Named(store)) => store.needs_compaction(),
+                Some(SpaceHandle::Kind(store)) => store.needs_compaction(),
+                _ => false,
+            }
+        };
+        if needs {
+            Self::schedule_compaction(collection, bulk, &self.in_flight);
+        }
+        let needs_checkpoint = {
+            let handles = self.stores.read();
+            match handles.get(collection) {
+                Some(SpaceHandle::Named(store)) => store.needs_checkpoint(),
+                Some(SpaceHandle::Kind(store)) => store.needs_checkpoint(),
+                _ => false,
+            }
+        };
+        if needs_checkpoint {
+            Self::schedule_checkpoint(collection, priority, &self.in_flight);
+        }
+    }
+
+    /// Enqueue a named/kind checkpoint unless one is already scheduled.
+    pub(super) fn schedule_checkpoint(
+        name: &str,
+        jobs: &Sender<MaintenanceJob>,
+        in_flight: &Mutex<HashSet<String>>,
+    ) {
+        let key = format!("checkpoint:{name}");
+        let mut guard = in_flight.lock();
+        if guard.contains(&key) {
+            return;
+        }
+        guard.insert(key.clone());
+        if jobs
+            .send(MaintenanceJob::Checkpoint(name.to_string()))
+            .is_err()
+        {
+            guard.remove(&key);
+        }
+    }
+
+    pub(super) fn record_space_maintenance_error(
+        stores: &StoreRegistry,
+        name: &str,
+        message: &str,
+    ) {
+        match stores.read().get(name) {
+            Some(SpaceHandle::Named(store)) => store.record_maintenance_error(message),
+            Some(SpaceHandle::Kind(store)) => store.record_maintenance_error(message),
+            _ => {}
+        }
+    }
+
+    pub(super) fn clear_space_maintenance_error(stores: &StoreRegistry, name: &str) {
+        match stores.read().get(name) {
+            Some(SpaceHandle::Named(store)) => store.clear_maintenance_error(),
+            Some(SpaceHandle::Kind(store)) => store.clear_maintenance_error(),
+            _ => {}
+        }
+    }
+
+    /// Enqueue a compaction unless one is already scheduled/running. The
+    /// `compact:{name}` key deduplicates against the mutation-driven path.
+    pub(super) fn schedule_compaction(
+        name: &str,
+        jobs: &Sender<MaintenanceJob>,
+        in_flight: &Mutex<HashSet<String>>,
+    ) {
+        let key = format!("compact:{name}");
+        let mut guard = in_flight.lock();
+        if guard.contains(&key) {
+            return;
+        }
+        guard.insert(key.clone());
+        if jobs
+            .send(MaintenanceJob::Compact(name.to_string()))
+            .is_err()
+        {
+            guard.remove(&key);
+        }
+    }
+}
+
+/// Per-collection execution guard: at most one maintenance job runs for a
+/// collection at a time, no matter how many pool threads exist. Returns
+/// whether the caller now owns the slot; a loser re-queues its job instead
+/// of running it, so gates that assumed the old single worker stay safe.
+#[cfg(test)]
+mod worker_tests;

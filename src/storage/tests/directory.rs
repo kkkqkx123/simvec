@@ -1,0 +1,398 @@
+use super::*;
+
+#[test]
+fn test_upsert_overwrite_reuses_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_o");
+    let store = CollectionStore::create(&store_dir, "col_o", &config(4)).unwrap();
+    upsert_logged(&store, &point(1, 4));
+    upsert_logged(&store, &point(2, 4));
+
+    let overwritten = VectorPoint::new(1u64, vec![9.0; 4]);
+    upsert_logged(&store, &overwritten);
+
+    assert_eq!(store.count(), 2, "overwrite must not grow live count");
+    let got = store.get(&PointId::Num(1)).unwrap().unwrap();
+    assert_eq!(got.vector(), vec![9.0; 4]);
+    let got2 = store.get(&PointId::Num(2)).unwrap().unwrap();
+    assert_eq!(got2.vector(), point(2, 4).vector());
+}
+
+/// An upsert of an id that is already live appends a new slot and tombstones
+/// the old one instead of rewriting the published bytes in place.
+#[test]
+fn test_upsert_overwrite_appends_and_tombstones_the_old_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_append");
+    let store = CollectionStore::create(&store_dir, "col_append", &config(4)).unwrap();
+    upsert_logged(&store, &point(1, 4));
+    upsert_logged(&store, &point(2, 4));
+    let old_slot = store.slot_of(&PointId::Num(1)).unwrap();
+    let old_bytes = slot_bytes(&store, old_slot);
+    // Keep a live neighbour right after the overwritten slot so the reclaimed
+    // dead slot cannot simply be handed back to the same id.
+    upsert_logged(&store, &point(3, 4));
+
+    let overwritten = VectorPoint::new(1u64, vec![9.0; 4]);
+    upsert_logged(&store, &overwritten);
+
+    let new_slot = store.slot_of(&PointId::Num(1)).unwrap();
+    assert_ne!(new_slot, old_slot, "overwrite must not reuse the live slot");
+    assert_eq!(
+        store.get(&PointId::Num(1)).unwrap().unwrap().vector(),
+        vec![9.0; 4]
+    );
+    assert_eq!(store.count(), 3, "an overwrite keeps the live count");
+    assert!(
+        store.data_arc().tombstones.load().bit(old_slot as usize),
+        "the superseded slot must be tombstoned"
+    );
+    // The dead slot is reclaimed by a later insert of a *new* id, so its bytes
+    // only change then; right after the overwrite they are still the old ones.
+    assert_eq!(slot_bytes(&store, old_slot), old_bytes);
+    assert_eq!(store.meta().tombstone_count, 1);
+
+    // Reopen: the appended slot is the live one, the count and payload agree.
+    store.checkpoint().unwrap();
+    drop(store);
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(reopened.count(), 3);
+    assert_eq!(reopened.slot_of(&PointId::Num(1)), Some(new_slot));
+    assert_eq!(
+        reopened.get(&PointId::Num(1)).unwrap().unwrap().vector(),
+        vec![9.0; 4]
+    );
+}
+
+/// Repeated overwrites of one id reclaim the dead tail slot instead of growing
+/// the slot address space without bound.
+#[test]
+fn test_repeated_overwrites_reclaim_the_dead_tail_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_churn");
+    let store = CollectionStore::create(&store_dir, "col_churn", &config(4)).unwrap();
+    for round in 0..200u64 {
+        let vector = vec![(round % 97) as f32 / 100.0; 4];
+        upsert_logged(&store, &VectorPoint::new(7u64, vector));
+    }
+    let meta = store.meta();
+    assert_eq!(store.count(), 1, "churn on one id stays one live point");
+    assert!(
+        meta.next_slot <= 2,
+        "the dead slot of the tail must be reused, next_slot = {}",
+        meta.next_slot
+    );
+    assert!(meta.tombstone_count <= 1);
+    store.checkpoint().unwrap();
+    drop(store);
+
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(reopened.count(), 1);
+    assert_eq!(
+        reopened.get(&PointId::Num(7)).unwrap().unwrap().vector(),
+        vec![(199 % 97) as f32 / 100.0; 4]
+    );
+}
+
+/// Overwriting a point that lives in a complete segment leaves that segment's
+/// files byte-identical: the new version goes to the tail instead.
+#[test]
+fn test_overwrite_never_rewrites_a_complete_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_immutable");
+    let store =
+        CollectionStore::create_with_segment_slots(&store_dir, "col_immutable", &config(4), 4)
+            .unwrap();
+    for id in 1..=8u64 {
+        upsert_logged(&store, &point(id, 4));
+    }
+    store.checkpoint().unwrap();
+    let segment = store.data_dir().join("segments").join(format!("{:010}", 0));
+    let before: Vec<(String, Vec<u8>)> = ["vectors.bin", "keys.bin", "tombstones.bin"]
+        .iter()
+        .map(|name| (name.to_string(), std::fs::read(segment.join(name)).unwrap()))
+        .collect();
+
+    upsert_logged(&store, &VectorPoint::new(2u64, vec![5.0; 4]));
+
+    for (name, bytes) in &before {
+        assert_eq!(
+            &std::fs::read(segment.join(name)).unwrap(),
+            bytes,
+            "{name} of a complete segment must not change on overwrite"
+        );
+    }
+    assert_eq!(store.slot_of(&PointId::Num(2)), Some(8));
+    assert_eq!(store.count(), 8);
+    assert_eq!(
+        store.get(&PointId::Num(2)).unwrap().unwrap().vector(),
+        vec![5.0; 4]
+    );
+}
+
+/// A crash after a checkpoint replays the tail into a directory that still
+/// agrees with itself: every live slot holds exactly the id the map names, the
+/// vectors are the last written ones and the counts match.
+///
+/// Slot *numbers* may differ from the live run: a post-checkpoint overwrite is
+/// re-applied into the slot the published tracker names instead of appending a
+/// second one, which is what keeps replay idempotent (see `apply_upsert_locked`).
+#[test]
+fn test_replay_keeps_the_directory_consistent_after_an_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_replay_slots");
+    let store = CollectionStore::create(&store_dir, "col_replay_slots", &config(4)).unwrap();
+    for id in 1..=6u64 {
+        upsert_logged(&store, &point(id, 4));
+    }
+    store.checkpoint().unwrap();
+    // Overwrites, a delete and fresh inserts after the checkpoint: the mix
+    // exercises reclaim + append in one log.
+    upsert_logged(&store, &VectorPoint::new(2u64, vec![7.0; 4]));
+    delete_logged(&store, &PointId::from(4u64));
+    for id in 7..=9u64 {
+        upsert_logged(&store, &point(id, 4));
+    }
+    upsert_logged(&store, &VectorPoint::new(7u64, vec![3.0; 4]));
+
+    let expected: Vec<(PointId, Vec<f32>)> = (1..=9u64)
+        .filter_map(|id| {
+            let id = PointId::from(id);
+            store
+                .get(&id)
+                .unwrap()
+                .map(|point| (id, point.vector().to_vec()))
+        })
+        .collect();
+    let count = store.count();
+    drop(store);
+
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(reopened.count(), count);
+    let mut seen = std::collections::HashSet::new();
+    for (id, vector) in &expected {
+        let got = reopened.get(id).unwrap().expect("point must replay");
+        assert_eq!(got.vector(), vector.as_slice(), "id {id} vector drifted");
+        let slot = reopened.slot_of(id).expect("slot must exist");
+        assert!(seen.insert(slot), "slot {slot} is handed out twice");
+    }
+    // Every live slot must be named by the key stored for it: a directory that
+    // disagrees with `keys.bin` returns the wrong id from a scan. The
+    // snapshot covers both the hot map and the frozen cold views.
+    let inner = reopened.inner.read();
+    let keys = reopened.data_arc().keys.snapshot();
+    for (slot, id) in seen.iter().map(|slot| (*slot, ())) {
+        let _ = (slot, id);
+    }
+    for (id, slot, _, _, free) in inner.directory_snapshot() {
+        if free {
+            continue;
+        }
+        let key = super::Keys::read_key(&keys, slot as usize)
+            .unwrap()
+            .expect("live slot has a key");
+        assert_eq!(key, id);
+    }
+}
+
+#[test]
+fn test_delete_tombstone_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_d");
+    let store = CollectionStore::create(&store_dir, "col_d", &config(4)).unwrap();
+    upsert_logged(&store, &point(1, 4));
+    upsert_logged(&store, &point(2, 4));
+    upsert_logged(&store, &point(3, 4));
+
+    assert!(delete_logged(&store, &PointId::Num(2)));
+    assert!(
+        !delete_logged(&store, &PointId::Num(2)),
+        "double delete is a no-op"
+    );
+    assert!(store.get(&PointId::Num(2)).unwrap().is_none());
+    assert_eq!(store.count(), 2);
+    // The tombstone stays pending until compaction runs (the engine
+    // schedules it in the background); visibility never depends on it.
+    let meta = store.meta();
+    assert_eq!(meta.tombstone_count, 1);
+    store.compact().unwrap();
+    let meta = store.meta();
+    assert_eq!(meta.tombstone_count, 0);
+    assert_eq!(meta.next_slot, 2);
+
+    drop(store);
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(reopened.count(), 2);
+    assert!(reopened.get(&PointId::Num(2)).unwrap().is_none());
+    assert_eq!(
+        reopened.get(&PointId::Num(1)).unwrap().unwrap().vector(),
+        point(1, 4).vector()
+    );
+    assert_eq!(
+        reopened.get(&PointId::Num(3)).unwrap().unwrap().vector(),
+        point(3, 4).vector()
+    );
+}
+
+#[test]
+fn test_upsert_then_delete_then_reinsert() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_r");
+    let store = CollectionStore::create(&store_dir, "col_r", &config(4)).unwrap();
+    upsert_logged(&store, &point(1, 4));
+    assert!(delete_logged(&store, &PointId::Num(1)));
+
+    // The re-insert reclaims the dead slot of the appendable tail instead of
+    // growing the address space, so no garbage is left to compact and
+    // visibility is correct immediately.
+    upsert_logged(&store, &point(1, 4));
+    assert_eq!(store.count(), 1);
+    let meta = store.meta();
+    assert_eq!(meta.next_slot, 1, "the dead tail slot is reused");
+    assert_eq!(meta.tombstone_count, 0);
+    assert!(!store.needs_compaction());
+    assert!(store.get(&PointId::Num(1)).unwrap().is_some());
+    store.compact().unwrap();
+    assert!(store.get(&PointId::Num(1)).unwrap().is_some());
+}
+
+/// The appendable tail is graphed at build time, so no per-query exact
+/// scan remains for it: slots written after the build stay in `pending`
+/// until the next drain, and every point stays searchable either way.
+#[test]
+fn test_appendable_segment_graphed_at_build() {
+    use crate::types::{IndexType, SearchQuery};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_seg");
+    let cfg = config(2).with_index_type(IndexType::HNSW);
+    let store = CollectionStore::create_with_segment_slots(&store_dir, "col_seg", &cfg, 4).unwrap();
+    for id in 0..6u64 {
+        upsert_logged(&store, &VectorPoint::new(id, vec![id as f32 * 0.01, 1.0]));
+    }
+    assert!(
+        store.build_index().unwrap(),
+        "frozen segment must be indexed"
+    );
+    assert_eq!(store.pending_len(), 0, "built tail leaves no residue");
+
+    upsert_logged(&store, &VectorPoint::new(6, vec![0.06, 1.0]));
+    assert_eq!(store.pending_len(), 1);
+    store.drain_pending_hnsw();
+    assert_eq!(
+        store.pending_len(),
+        1,
+        "drain must retain the post-build tail"
+    );
+
+    let hits = store.search(&SearchQuery::new(vec![0.0, 1.0], 7)).unwrap();
+    assert_eq!(hits.len(), 7, "graphed tail must stay searchable");
+}
+
+/// Complete segments share one graph per group of consecutive segments, so
+/// a multi-segment collection fans out to groups instead of segments. Group
+/// files live at the generation root; legacy per-segment files for covered
+/// ranges are removed by the publish.
+#[test]
+fn test_grouped_graphs_cover_multiple_segments() {
+    use crate::types::{IndexType, SearchQuery};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_grp");
+    let cfg = config(2).with_index_type(IndexType::HNSW);
+    let store = CollectionStore::create_with_segment_slots(&store_dir, "col_grp", &cfg, 4).unwrap();
+    // 40 points with 4-slot segments: 10 complete segments form two groups.
+    for id in 0..40u64 {
+        upsert_logged(&store, &VectorPoint::new(id, vec![id as f32 * 0.01, 1.0]));
+    }
+    assert!(store.build_index().unwrap());
+    let graphs = store.data_arc().hnsw_segments.load();
+    assert_eq!(graphs.len(), 2, "ten segments must serve as two groups");
+    assert_eq!((graphs[0].start, graphs[0].end), (0, 32));
+    assert_eq!((graphs[1].start, graphs[1].end), (32, 40));
+    assert!(store.data_dir().join("hnsw_grp_0000000000.bin").exists());
+    assert!(store.data_dir().join("hnsw_grp_0000000032.bin").exists());
+    let mut legacy = 0;
+    for seg in std::fs::read_dir(store.data_dir().join("segments"))
+        .unwrap()
+        .flatten()
+    {
+        for entry in std::fs::read_dir(seg.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("hnsw_seg_") {
+                legacy += 1;
+            }
+        }
+    }
+    assert_eq!(legacy, 0, "covered per-segment graphs must be removed");
+    let hits = store.search(&SearchQuery::new(vec![0.0, 1.0], 40)).unwrap();
+    assert_eq!(hits.len(), 40, "grouped graphs must stay searchable");
+    // Reopening serves the same graphs from the group files.
+    drop(store);
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(reopened.data_arc().hnsw_segments.load().len(), 2);
+    let hits = reopened
+        .search(&SearchQuery::new(vec![0.0, 1.0], 40))
+        .unwrap();
+    assert_eq!(hits.len(), 40, "reopened groups must stay searchable");
+}
+
+/// Draining into a partially filled group rebuilds that group (not one
+/// segment); slots written after the drain stay exact-scanned.
+#[test]
+fn test_drain_rebuilds_the_group_not_one_segment() {
+    use crate::types::{IndexType, SearchQuery};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_grp_drain");
+    let cfg = config(2).with_index_type(IndexType::HNSW);
+    let store =
+        CollectionStore::create_with_segment_slots(&store_dir, "col_grp_drain", &cfg, 4).unwrap();
+    for id in 0..40u64 {
+        upsert_logged(&store, &VectorPoint::new(id, vec![id as f32 * 0.01, 1.0]));
+    }
+    assert!(store.build_index().unwrap());
+    for id in 40..44u64 {
+        upsert_logged(&store, &VectorPoint::new(id, vec![id as f32 * 0.01, 1.0]));
+    }
+    store.drain_pending_hnsw();
+    let graphs = store.data_arc().hnsw_segments.load();
+    assert_eq!(graphs.len(), 2, "drain must rebuild the group in place");
+    assert_eq!((graphs[0].start, graphs[0].end), (0, 32));
+    assert_eq!((graphs[1].start, graphs[1].end), (32, 44));
+    assert_eq!(store.pending_len(), 0, "drained slots leave no residue");
+    let hits = store.search(&SearchQuery::new(vec![0.0, 1.0], 44)).unwrap();
+    assert_eq!(hits.len(), 44, "drained group must stay searchable");
+}
+
+/// Per-segment accounting tracks garbage and the appendable tail
+/// never compacts on its own.
+#[test]
+fn test_segment_entries_and_selective_compaction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("col_segments");
+    let store =
+        CollectionStore::create_with_segment_slots(&store_dir, "col_segments", &config(4), 4)
+            .unwrap();
+    for id in 1..=8u64 {
+        upsert_logged(&store, &point(id, 4));
+    }
+    // Two tombstones in the first frozen segment: 50% garbage.
+    delete_logged(&store, &PointId::from(1u64));
+    delete_logged(&store, &PointId::from(2u64));
+    store.checkpoint().unwrap();
+    let entries = store.segment_entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!((entries[0].start, entries[0].end), (0, 4));
+    assert_eq!(entries[0].tombstone_count, 2);
+    assert_eq!(entries[0].live_count, 2);
+    assert_eq!((entries[1].start, entries[1].end), (4, 8));
+    let picked = store.segments_needing_compaction(0.20);
+    assert_eq!(picked, vec![0], "only the frozen garbage segment compacts");
+    drop(store);
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(reopened.count(), 6);
+    let entries = reopened.segment_entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].tombstone_count, 2);
+}

@@ -1,0 +1,30 @@
+[package]
+name = "simvec-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Interactive command-line shell for simvec"
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "simvec"
+path = "src/main.rs"
+
+[lib]
+name = "simvec_cli"
+path = "src/lib.rs"
+
+[dependencies]
+# Workspace member: a path dependency inside the same workspace, so the
+# resolver guarantees the shell is built against the engine in this checkout
+# and `cargo publish` fills in the registry version from [workspace.package].
+simvec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Line editing, history and Tab completion for the interactive shell. The
+# non-interactive paths never touch it (see cli/src/repl.rs).
+rustyline = "19"
+
+[dev-dependencies]
+tempfile.workspace = true
