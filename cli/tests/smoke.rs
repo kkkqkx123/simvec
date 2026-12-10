@@ -4,7 +4,28 @@ use std::process::{Command, Stdio};
 use tempfile::tempdir;
 
 fn invoke(root: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_simvec"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_simvec"));
+    // The suite may run under an agent (CI exports these); clear them so
+    // one-shot JSON assertions stay hermetic. Agent behaviour is covered in
+    // `agent.rs` with explicit env setup.
+    for marker in [
+        "SIMVEC_AGENT",
+        "AI_AGENT",
+        "AGENT",
+        "CLAUDECODE",
+        "CODEX_CI",
+        "CODEX_SANDBOX",
+        "CODEX_THREAD_ID",
+        "CURSOR_AGENT",
+        "GEMINI_CLI",
+        "COPILOT_AGENT",
+        "COPILOT_CLI",
+        "COPILOT_AGENT_SESSION_ID",
+        "SIMVEC_AGENT_MODE",
+    ] {
+        command.env_remove(marker);
+    }
+    command
         .arg(root)
         .arg(args.join(" "))
         .output()
@@ -146,7 +167,25 @@ fn batch_mode_reads_commands_from_stdin() {
         ".quit\n",
     );
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_simvec"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_simvec"));
+    for marker in [
+        "SIMVEC_AGENT",
+        "AI_AGENT",
+        "AGENT",
+        "CLAUDECODE",
+        "CODEX_CI",
+        "CODEX_SANDBOX",
+        "CODEX_THREAD_ID",
+        "CURSOR_AGENT",
+        "GEMINI_CLI",
+        "COPILOT_AGENT",
+        "COPILOT_CLI",
+        "COPILOT_AGENT_SESSION_ID",
+        "SIMVEC_AGENT_MODE",
+    ] {
+        child.env_remove(marker);
+    }
+    let mut child = child
         .arg("--batch")
         .arg(dir.path())
         .stdin(Stdio::piped())

@@ -39,6 +39,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("indexes <collection>", "list payload field indexes"),
     ("search <collection> <query_json>", "run a vector query"),
     (
+        "explain <collection> <query_json>",
+        "describe how a search would run without executing it",
+    ),
+    (
         "search_vector <collection> <query> [--space S] [--limit N] [--offset N] [--radius R] [--max-results N] [--threshold T] [--no-threshold] [--filter JSON] [--nprobe N] [--with-payload[=B]] [--with-vector[=B]] [--no-payload] [--no-vector]",
         "one-shot query: <query> is [1,0] or any vector object (Dense/Sparse/Multi); --radius maps to Range, --threshold to a score bound (mutually exclusive); negative-score spaces (Dot/Manhattan) MUST use --threshold and MUST NOT combine it with --no-threshold",
     ),
@@ -388,6 +392,11 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
             require(args, 2, 2, "search <collection> <query_json>")?;
             let query = dto::query(command, &args[1])?;
             output.print_json(&engine.search(&args[0], &query)?)
+        }
+        "explain" => {
+            require(args, 2, 2, "explain <collection> <query_json>")?;
+            let query = dto::query(command, &args[1])?;
+            output.print_json(&explain_query(engine, &args[0], &query)?)
         }
         "search_vector" => {
             let (query, collection) = parse_search_vector(command, args)?;
@@ -812,6 +821,81 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
             "unknown command: {command}; run .help for a command list"
         ))),
     }
+}
+
+/// Describe how a search would run without executing it.
+///
+/// Purely client-side: the query is parsed with the same DTO as `search`,
+/// the collection config supplies the index picture, and nothing is read
+/// from the hot path. Named collections report per-space detail through
+/// `spaces`, so the plan keeps one summary row plus the target list.
+fn explain_query(
+    engine: &LocalVectorEngine,
+    collection: &str,
+    query: &SearchQuery,
+) -> Result<Value> {
+    let config = engine
+        .collection_config(collection)?
+        .ok_or_else(|| CliError::not_found(format!("collection not found: {collection}")))?;
+    let mode = match &query.search_mode {
+        Some(SearchMode::Range { .. }) => "range",
+        Some(SearchMode::TopK(_)) => "topk",
+        Some(SearchMode::KNN { .. }) => "knn",
+        None if query.score_threshold.is_some() => "filtered-knn",
+        None => "knn",
+    };
+    let mut plan = serde_json::Map::new();
+    plan.insert("collection".to_string(), json!(collection));
+    plan.insert("mode".to_string(), json!(mode));
+    plan.insert("effective_limit".to_string(), json!(query.effective_limit()));
+    plan.insert("limit".to_string(), json!(query.limit));
+    plan.insert("score_threshold".to_string(), match query.score_threshold() {
+        Some(bound) => json!(bound),
+        None => Value::Null,
+    });
+    plan.insert("offset".to_string(), match query.offset {
+        Some(offset) => json!(offset),
+        None => Value::Null,
+    });
+    plan.insert("filter_present".to_string(), json!(query.filter.is_some()));
+    plan.insert("nprobe".to_string(), match query.nprobe {
+        Some(nprobe) => json!(nprobe),
+        None => Value::Null,
+    });
+    plan.insert("with_payload".to_string(), match query.with_payload {
+        Some(flag) => json!(flag),
+        None => Value::Null,
+    });
+    plan.insert("with_vector".to_string(), match query.with_vector {
+        Some(flag) => json!(flag),
+        None => Value::Null,
+    });
+    let targets: Vec<Value> = query
+        .vectors
+        .iter()
+        .map(|target| {
+            let label = if target.space.is_empty() {
+                "default".to_string()
+            } else {
+                target.space.clone()
+            };
+            json!(label)
+        })
+        .collect();
+    plan.insert("targets".to_string(), Value::Array(targets));
+    plan.insert("spaces".to_string(), json!(config.vectors.len()));
+    if config.vectors.len() == 1 {
+        if let Some((_, params)) = config.vectors.iter().next() {
+            plan.insert("kind".to_string(), json!(params.kind().as_name()));
+            plan.insert("distance".to_string(), json!(params.distance()));
+            plan.insert("vector_size".to_string(), json!(params.vector_size()));
+            plan.insert("index".to_string(), match params.index() {
+                Some(index) => json!(index),
+                None => Value::Null,
+            });
+        }
+    }
+    Ok(Value::Object(plan))
 }
 
 /// Parse `<collection> <query> [flags]` into a query.

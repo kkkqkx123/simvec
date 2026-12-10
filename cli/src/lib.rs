@@ -24,10 +24,14 @@ Options:
   --batch              read commands from stdin without prompts
   --interactive        force the interactive prompt (after a command or script)
   -f, --file <script>  execute commands from a file before anything else
+  --init <script>      execute a startup file before --file (default ~/.simvecrc)
+  --no-init            skip the default startup file
+  --history <path>     override the interactive history file
   --storage <json>     engine-level StorageConfig (WAL, payload, maintenance pool)
   --storage-file <p>   read the StorageConfig from a JSON file
   --mode <name>        result rendering: json|pretty|jsonl|csv|table|raw|agent
   --max-rows <n>       truncate array results to n data rows (off/0/-1 = unlimited)
+  --max-width <n>      cap total table width in display columns (off/0/-1 = unlimited)
   --max-bytes <n>      agent cap on printed bytes (off/0/-1 = unlimited)
   --max-cell-width <n> agent cap on cell characters (off/0/-1 = unlimited)
   --agent              force agent mode on (compact Markdown, capped results, JSON errors)
@@ -71,10 +75,15 @@ struct Options {
     batch: bool,
     interactive: bool,
     file: Option<String>,
+    init: Option<String>,
+    no_init: bool,
+    history: Option<String>,
     storage: Option<StorageConfig>,
     mode: Option<OutputMode>,
     max_rows: Option<usize>,
     max_rows_set: bool,
+    max_width: Option<usize>,
+    max_width_set: bool,
     max_bytes: Option<u64>,
     max_bytes_set: bool,
     max_cell_width: Option<usize>,
@@ -141,6 +150,12 @@ fn run_shell(options: Options) -> i32 {
     shell.set_error_format(error_format);
     shell.set_read_only(options.read_only);
     shell.set_stats(options.stats);
+    if let Some(path) = options.history.as_deref() {
+        shell.set_history_override(Some(std::path::PathBuf::from(path)));
+    }
+    if options.max_width_set {
+        shell.set_max_width(options.max_width);
+    }
     let mode_explicit = options.mode.is_some();
     if let Some(mode) = options.mode {
         shell.set_mode(mode);
@@ -190,6 +205,9 @@ fn run_shell(options: Options) -> i32 {
         if let Some(max_rows) = options.max_rows {
             shell.set_max_rows(Some(max_rows));
         }
+        if options.max_width_set {
+            shell.set_max_width(options.max_width);
+        }
         if let Some(max_bytes) = options.max_bytes {
             shell.set_max_bytes(Some(max_bytes));
         }
@@ -210,6 +228,32 @@ fn run_shell(options: Options) -> i32 {
     // A scripted or piped run stops at the first error unless `.bail off`
     // turns that off again inside the session.
     shell.set_bail(scripted || !stdin_is_tty);
+
+    // Startup file first, then the explicit script. The default file is
+    // silent when absent; an explicit path is an error when unreadable.
+    // Startup failures never end the session on their own.
+    if !options.no_init {
+        let default_init = default_init_path();
+        match options.init.as_deref() {
+            Some(path) => {
+                if let Err(err) = shell.run_file(path) {
+                    report(&err, error_format.resolve());
+                    return err.exit_code();
+                }
+            }
+            None => {
+                if let Some(path) = default_init.as_deref() {
+                    if std::path::Path::new(path).exists() {
+                        let saved_bail = shell.bail();
+                        shell.set_bail(false);
+                        let _ = shell.run_file(path);
+                        shell.set_bail(saved_bail);
+                        shell.clear_quit();
+                    }
+                }
+            }
+        }
+    }
 
     if let Some(file) = options.file.as_deref() {
         if let Err(err) = shell.run_file(file) {
@@ -252,11 +296,16 @@ fn parse_args(args: Vec<String>) -> std::result::Result<Invocation, CliError> {
     let mut batch = false;
     let mut interactive = false;
     let mut file = None;
+    let mut init = None;
+    let mut no_init = false;
+    let mut history = None;
     let mut storage_json: Option<String> = None;
     let mut storage_file: Option<String> = None;
     let mut mode = None;
     let mut max_rows: Option<usize> = None;
     let mut max_rows_set = false;
+    let mut max_width: Option<usize> = None;
+    let mut max_width_set = false;
     let mut max_bytes: Option<u64> = None;
     let mut max_bytes_set = false;
     let mut max_cell_width: Option<usize> = None;
@@ -289,6 +338,13 @@ fn parse_args(args: Vec<String>) -> std::result::Result<Invocation, CliError> {
             "--file" | "-f" => {
                 file = Some(require_value(&mut iter, "--file")?);
             }
+            "--init" => {
+                init = Some(require_value(&mut iter, "--init")?);
+            }
+            "--no-init" => no_init = true,
+            "--history" => {
+                history = Some(require_value(&mut iter, "--history")?);
+            }
             "--storage" => storage_json = Some(require_value(&mut iter, "--storage")?),
             "--storage-file" => storage_file = Some(require_value(&mut iter, "--storage-file")?),
             "--mode" => {
@@ -303,6 +359,11 @@ fn parse_args(args: Vec<String>) -> std::result::Result<Invocation, CliError> {
                 let raw = require_value(&mut iter, "--max-rows")?;
                 max_rows = agent::parse_cap(&raw, "--max-rows").map_err(CliError::usage)?;
                 max_rows_set = true;
+            }
+            "--max-width" => {
+                let raw = require_value(&mut iter, "--max-width")?;
+                max_width = agent::parse_cap(&raw, "--max-width").map_err(CliError::usage)?;
+                max_width_set = true;
             }
             "--max-bytes" => {
                 let raw = require_value(&mut iter, "--max-bytes")?;
@@ -370,10 +431,15 @@ fn parse_args(args: Vec<String>) -> std::result::Result<Invocation, CliError> {
         batch,
         interactive,
         file,
+        init,
+        no_init,
+        history,
         storage,
         mode,
         max_rows,
         max_rows_set,
+        max_width,
+        max_width_set,
         max_bytes,
         max_bytes_set,
         max_cell_width,
@@ -383,6 +449,13 @@ fn parse_args(args: Vec<String>) -> std::result::Result<Invocation, CliError> {
         error_format,
         read_only,
     }))
+}
+
+/// Default startup file, or `None` when no home directory is known.
+fn default_init_path() -> Option<String> {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .map(|home| home.join(".simvecrc").display().to_string())
 }
 
 fn require_value(

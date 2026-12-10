@@ -24,7 +24,52 @@ const HISTORY_LIMIT: usize = 1000;
 /// completion for these; the generic branch below would try to complete a
 /// collection name instead, so they are routed to rustyline's filename
 /// completer.
-const PATH_ARG_COMMANDS: &[&str] = &[".read", ".output", ".open"];
+const PATH_ARG_COMMANDS: &[&str] = &[".read", ".output", ".open", ":read", ":output", ":open"];
+
+/// Long options offered after commands that take flags. Kept next to the
+/// parser in `commands.rs`; a new flag needs an entry here to be completed.
+fn flags_for(command: &str) -> &'static [&'static str] {
+    match command {
+        "search_vector" => &[
+            "--space",
+            "--limit",
+            "--offset",
+            "--radius",
+            "--max-results",
+            "--threshold",
+            "--no-threshold",
+            "--filter",
+            "--nprobe",
+            "--with-payload",
+            "--with-vector",
+            "--no-payload",
+            "--no-vector",
+            "--without-payload",
+            "--without-vector",
+        ],
+        "scroll" | "scroll_filter" => &[],
+        "import" => &[
+            "--format",
+            "--batch-size",
+            "--id-field",
+            "--vector-field",
+            "--vector-sep",
+            "--space",
+            "--infer-types",
+        ],
+        "export" => &[
+            "--format",
+            "--batch-size",
+            "--limit",
+            "--filter",
+            "--with-payload",
+            "--with-vector",
+            "--no-payload",
+            "--no-vector",
+        ],
+        _ => &[],
+    }
+}
 
 const NO_COLLECTION_ARG: &[&str] = &[
     "list",
@@ -68,15 +113,36 @@ pub struct Repl {
 /// (e.g. `.read sub/`); rustyline's filename completer resolves the current
 /// word from `line`/`pos`, so only the leading command matters here. Kept as a
 /// pure function so the routing can be unit-tested without a terminal.
+/// Leading command token with a `:` prefix treated as its `.` alias.
+/// Used for path routing and completion so `:read` behaves like `.read`.
+fn canonical_command(token: &str) -> String {
+    if let Some(rest) = token.strip_prefix(':') {
+        format!(".{rest}")
+    } else {
+        token.to_string()
+    }
+}
+
 fn wants_path_completion(head: &str) -> bool {
     let command = head.split_whitespace().next().unwrap_or("");
     PATH_ARG_COMMANDS.contains(&command)
+        || PATH_ARG_COMMANDS.contains(&canonical_command(command).as_str())
 }
 
 impl Repl {
     /// Build a REPL for `commands` (engine commands) and `dot` (shell
     /// commands), or `None` when the environment cannot host one.
     pub fn new(commands: Vec<&'static str>, dot: Vec<&'static str>) -> Option<Self> {
+        Self::new_with_history(commands, dot, None)
+    }
+
+    /// Same as [`Repl::new`] with an explicit history file. The shell passes
+    /// `--history` through here; tests keep using `new` for the default.
+    pub fn new_with_history(
+        commands: Vec<&'static str>,
+        dot: Vec<&'static str>,
+        history_override: Option<PathBuf>,
+    ) -> Option<Self> {
         let config = Config::builder()
             .max_history_size(HISTORY_LIMIT)
             .ok()?
@@ -94,7 +160,7 @@ impl Repl {
             spaces: Arc::clone(&spaces),
             file_completer: FilenameCompleter::new(),
         }));
-        let history_path = history_path();
+        let history_path = history_override.or_else(history_path);
         if let Some(path) = &history_path {
             // A missing or unreadable history file is not an error: a fresh
             // container simply starts with no history.
@@ -179,7 +245,21 @@ impl Completer for SimvecHelper {
         }
 
         if head.is_empty() {
-            // First token: shell commands and engine commands.
+            // First token: shell commands and engine commands. A leading
+            // `:` completes the dot alias while keeping the colon shape.
+            if let Some(rest) = word.strip_prefix(':') {
+                let mut out = Vec::new();
+                for name in self.dot.iter() {
+                    let short = name.strip_prefix('.').unwrap_or(name);
+                    if short.starts_with(rest) {
+                        out.push(Pair {
+                            display: format!(":{short}"),
+                            replacement: format!(":{short}"),
+                        });
+                    }
+                }
+                return Ok((start, out));
+            }
             let mut out = Vec::new();
             for name in self.dot.iter().chain(self.commands.iter()) {
                 if name.starts_with(word) {
@@ -191,10 +271,20 @@ impl Completer for SimvecHelper {
             }
             return Ok((start, out));
         }
-        // Options are free-form (`--format`, `--limit`); completing them badly
-        // is worse than not completing them.
+        // Long options for commands that take flags; prefix-filtered so a
+        // stray `--` never floods the candidate list.
         if word.starts_with('-') {
-            return Ok((start, Vec::new()));
+            let command = head.split_whitespace().next().unwrap_or("");
+            let mut out = Vec::new();
+            for flag in flags_for(command) {
+                if flag.starts_with(word) {
+                    out.push(Pair {
+                        display: (*flag).to_string(),
+                        replacement: (*flag).to_string(),
+                    });
+                }
+            }
+            return Ok((start, out));
         }
         // `--space <name>` takes a vector space, not a collection. Complete
         // from the union of spaces seen across collections.
@@ -262,7 +352,7 @@ mod tests {
     use rustyline::history::DefaultHistory;
     use rustyline::Context;
 
-    use super::{wants_path_completion, SimvecHelper};
+    use super::{canonical_command, flags_for, wants_path_completion, SimvecHelper};
 
     #[test]
     fn routes_dot_command_path_arguments_to_the_file_completer() {
@@ -294,6 +384,37 @@ mod tests {
         let ctx = Context::new(&history);
         let (_, candidates) = helper.complete(line, line.len(), &ctx).unwrap();
         assert_eq!(candidates.len(), 2);
+    }
+
+    #[test]
+    fn colon_prefix_completes_dot_commands() {
+        let helper = SimvecHelper {
+            commands: vec!["count"],
+            dot: terminal_dot(),
+            names: Arc::new(Mutex::new(Vec::new())),
+            spaces: Arc::new(Mutex::new(Vec::new())),
+            file_completer: rustyline::completion::FilenameCompleter::new(),
+        };
+        let line = ":ta";
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+        let (_, candidates) = helper.complete(line, line.len(), &ctx).unwrap();
+        assert!(
+            candidates.iter().any(|pair| pair.display == ":tables"),
+            "colon completion missing :tables"
+        );
+    }
+
+    fn terminal_dot() -> Vec<&'static str> {
+        vec![".tables", ".help"]
+    }
+
+    #[test]
+    fn flag_names_complete_after_known_commands() {
+        assert!(flags_for("search_vector").contains(&"--space"));
+        assert!(flags_for("count").is_empty());
+        assert_eq!(canonical_command(":read"), ".read");
+        assert_eq!(canonical_command(".TABLES"), ".TABLES");
     }
 
     #[test]

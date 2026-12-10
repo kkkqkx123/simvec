@@ -65,6 +65,7 @@ pub struct Output {
     max_rows: Option<usize>,
     max_bytes: Option<u64>,
     max_cell_width: Option<usize>,
+    max_width: Option<usize>,
     destination: Destination,
     rows: usize,
     bytes: usize,
@@ -77,6 +78,7 @@ impl Output {
             max_rows: None,
             max_bytes: None,
             max_cell_width: None,
+            max_width: None,
             destination: Destination::Stdout,
             rows: 0,
             bytes: 0,
@@ -113,6 +115,14 @@ impl Output {
 
     pub fn max_cell_width(&self) -> Option<usize> {
         self.max_cell_width
+    }
+
+    pub fn set_max_width(&mut self, max_width: Option<usize>) {
+        self.max_width = max_width;
+    }
+
+    pub fn max_width(&self) -> Option<usize> {
+        self.max_width
     }
 
     pub fn agent_caps(&self) -> AgentCaps {
@@ -204,7 +214,7 @@ impl Output {
                 other => lines.push(compact(other)?),
             },
             OutputMode::Csv => lines = render_csv(value)?,
-            OutputMode::Table => lines = render_table(value)?,
+            OutputMode::Table => lines = render_table(value, self.max_width)?,
             OutputMode::Raw => match value {
                 Value::Array(items) => {
                     for item in items {
@@ -397,7 +407,11 @@ impl Cell {
 
 /// Aligned table for humans: arrays of objects become columns, arrays of
 /// scalars a single `value` column, anything else stays compact JSON.
-fn render_table(value: &Value) -> Result<Vec<String>> {
+///
+/// When `max_width` is set the total line width (columns plus separators)
+/// is shrunk from the widest column down until it fits. The default of no
+/// limit preserves the historical layout byte for byte.
+fn render_table(value: &Value, max_width: Option<usize>) -> Result<Vec<String>> {
     let items: Vec<&Value> = match value {
         Value::Array(items) => items.iter().collect(),
         other => return Ok(vec![compact(other)?]),
@@ -442,6 +456,9 @@ fn render_table(value: &Value) -> Result<Vec<String>> {
             }
         }
     }
+    if let Some(limit) = max_width {
+        shrink_to_fit(&mut widths, limit);
+    }
 
     let mut lines = Vec::with_capacity(rows.len() + 2);
     lines.push(format_row(
@@ -463,6 +480,42 @@ fn render_table(value: &Value) -> Result<Vec<String>> {
         ));
     }
     Ok(lines)
+}
+
+/// Smallest width a table column shrinks to under a total-width cap.
+const MIN_COLUMN_WIDTH: usize = 8;
+
+/// Shrink column widths in place until the full line fits `limit`.
+/// Only the widest columns above the minimum give way, one display
+/// column at a time, so narrow columns keep their shape.
+fn shrink_to_fit(widths: &mut [usize], limit: usize) {
+    if widths.is_empty() {
+        return;
+    }
+    let separator = 3 * widths.len().saturating_sub(1);
+    let Some(mut available) = limit.checked_sub(separator) else {
+        return;
+    };
+    if available < widths.len() * MIN_COLUMN_WIDTH {
+        available = widths.len() * MIN_COLUMN_WIDTH;
+    }
+    let mut total: usize = widths.iter().sum();
+    while total > available {
+        let mut widest = None;
+        for (index, width) in widths.iter().enumerate() {
+            if *width <= MIN_COLUMN_WIDTH {
+                continue;
+            }
+            if widest.is_none_or(|(_, best)| *width > best) {
+                widest = Some((index, *width));
+            }
+        }
+        let Some((index, _)) = widest else {
+            break;
+        };
+        widths[index] -= 1;
+        total -= 1;
+    }
 }
 
 fn format_row<'a>(cells: impl Iterator<Item = (&'a str, bool)>, widths: &[usize]) -> String {

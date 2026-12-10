@@ -278,3 +278,60 @@ fn json_error(stderr: &str) -> serde_json::Value {
         })
         .unwrap_or_else(|| panic!("stderr must contain a JSON error line: {stderr:?}"))
 }
+
+#[test]
+fn colon_alias_and_case_insensitive_dot_commands() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    seed_dense(root, "docs", 2);
+
+    script(root, ":tables\n")
+        .ok()
+        .out_has("[\"docs\"]");
+    script(root, ".TABLES\n")
+        .ok()
+        .out_has("[\"docs\"]");
+    script(root, ":HELP :tables\n").ok().out_has(".tables");
+    script(root, ".CLEAR\ncount docs\n").ok().out_has("4");
+}
+
+#[test]
+fn tables_verbose_reports_live_counts() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    seed_dense(root, "docs", 2);
+
+    script(root, ".tables verbose\n")
+        .ok()
+        .out_has("\"collection\":\"docs\"")
+        .out_has("\"live\":4");
+    script(root, ".tables -v\n")
+        .ok()
+        .out_has("\"live\":4");
+    script(root, ".tables bogus\n").fails(2);
+}
+
+#[test]
+fn init_file_and_history_override_are_honored() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    seed_dense(root, "docs", 2);
+
+    let init = dir.path().join("startup.simvec");
+    std::fs::write(&init, ".mode csv\n").unwrap();
+    let probed = dir.path().join("probe.simvec");
+    std::fs::write(&probed, "count docs\n").unwrap();
+    let run = common::script_with(
+        root,
+        &[
+            "--init",
+            init.to_str().unwrap(),
+            "--history",
+            dir.path().join("hist2").to_str().unwrap(),
+        ],
+        &format!(".read {}\n", probed.display()),
+    );
+    run.ok().out_has("4");
+
+    common::simvec_options(root, &["--no-init"]).ok();
+}

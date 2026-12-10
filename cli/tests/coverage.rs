@@ -418,3 +418,21 @@ fn engine_introspection_reports_health_version_and_kinds() {
     assert!(parsed.iter().any(|kind| kind == "sparse"), "{parsed:?}");
     assert!(parsed.iter().any(|kind| kind == "multi"), "{parsed:?}");
 }
+
+#[test]
+fn explain_describes_the_plan_without_searching() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    seed_dense(root, "docs", 2);
+
+    let run = simvec(root, "explain docs '{\"vector\":[1,0],\"limit\":2}'");
+    run.ok()
+        .out_has("\"collection\":\"docs\"")
+        .out_has("\"mode\":\"knn\"")
+        .out_has("\"effective_limit\":2")
+        .out_has("\"targets\":[\"default\"]")
+        .out_has("\"spaces\":1");
+
+    simvec(root, "explain nope '{\"vector\":[1,0],\"limit\":1}'").fails(3);
+    simvec(root, "explain docs '{bad'").fails(2);
+}

@@ -17,9 +17,10 @@ const DOT_COMMANDS: &[(&str, &str)] = &[
     (".open <path>", "open an engine root directory"),
     (".close", "close the current engine"),
     (".quit", "exit the shell"),
+    (".clear", "clear the screen"),
     (".help [command]", "print command help"),
     (".path", "print the engine root directory"),
-    (".tables", "list loaded collections"),
+    (".tables [verbose|-v]", "list loaded collections; verbose adds live counts"),
     (".schema <collection>", "print collection configuration"),
     (".info <collection>", "print collection information"),
     (".output <path>", "redirect results to a file"),
@@ -45,6 +46,7 @@ const DOT_COMMANDS: &[(&str, &str)] = &[
         "refuse write commands for the rest of the session",
     ),
     (".max-rows <n|off>", "truncate data rows in array results"),
+    (".max-width <n|off>", "cap total table width in display columns"),
     (
         ".max-bytes <n|off>",
         "cap printed bytes in agent results (0/-1 = unlimited)",
@@ -56,6 +58,23 @@ const DOT_COMMANDS: &[(&str, &str)] = &[
     (".show", "print agent and session status"),
     (".version", "print the shell version"),
 ];
+
+/// First token with a `:` prefix treated as its `.` alias, lowercased.
+/// Engine commands stay case-sensitive; only dot commands normalize.
+fn normalize_argv0(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(':') {
+        format!(".{}", rest.to_ascii_lowercase())
+    } else if raw.starts_with('.') {
+        raw.to_ascii_lowercase()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Help target with the same alias applied, so `:tables` finds `.tables`.
+fn normalize_help_target(raw: &str) -> String {
+    normalize_argv0(raw)
+}
 
 /// Interactive and batch command processor.
 pub struct Shell {
@@ -76,6 +95,7 @@ pub struct Shell {
     agent_auto_detected: bool,
     agent_flag_given: bool,
     mode_explicit: bool,
+    history_override: Option<std::path::PathBuf>,
 }
 
 impl Shell {
@@ -102,11 +122,28 @@ impl Shell {
             agent_auto_detected: false,
             agent_flag_given: false,
             mode_explicit: false,
+            history_override: None,
         })
+    }
+
+    /// Override the history file location (`--history`). `None` keeps the
+    /// default resolution in `repl.rs`.
+    pub fn set_history_override(&mut self, path: Option<std::path::PathBuf>) {
+        self.history_override = path;
     }
 
     pub fn set_bail(&mut self, bail: bool) {
         self.bail = bail;
+    }
+
+    pub(crate) fn bail(&self) -> bool {
+        self.bail
+    }
+
+    /// Clear a quit request without touching the exit code. Startup files
+    /// must not be able to end the session on their own.
+    pub(crate) fn clear_quit(&mut self) {
+        self.quit = false;
     }
 
     pub fn set_stats(&mut self, stats: bool) {
@@ -174,6 +211,10 @@ impl Shell {
         self.output.set_max_cell_width(max_cell_width);
     }
 
+    pub fn set_max_width(&mut self, max_width: Option<usize>) {
+        self.output.set_max_width(max_width);
+    }
+
     pub fn exit_code(&self) -> i32 {
         self.exit_code
     }
@@ -203,7 +244,11 @@ impl Shell {
     /// Falls back to plain line reading when no REPL can be built (no tty, no
     /// history path), so `--interactive` on a pipe still consumes stdin.
     pub fn run_interactive(&mut self) {
-        let mut repl = crate::repl::Repl::new(command_names().collect(), dot_names().collect());
+        let mut repl = crate::repl::Repl::new_with_history(
+            command_names().collect(),
+            dot_names().collect(),
+            self.history_override.clone(),
+        );
         let Some(repl) = repl.as_mut() else {
             self.run_plain_interactive();
             return;
@@ -305,14 +350,18 @@ impl Shell {
     }
 
     fn execute_argv(&mut self, argv: &[String]) {
-        if self.echo && !argv[0].starts_with('.') {
+        let normalized = normalize_argv0(&argv[0]);
+        let dot = normalized.starts_with('.');
+        if self.echo && !dot {
             eprintln!("+ {}", argv.join(" "));
         }
         // `.timer` and `.stats` both need a stopwatch, but they report
         // different things (duration vs rows/bytes/ms).
         let started = (self.timer || self.stats).then(Instant::now);
-        let result = if argv[0].starts_with('.') {
-            self.execute_dot(argv)
+        let result = if dot {
+            let mut normalized_argv = argv.to_vec();
+            normalized_argv[0] = normalized.clone();
+            self.execute_dot(&normalized_argv)
         } else if !is_engine_command(&argv[0]) {
             Err(unknown_command(&argv[0], command_names()))
         } else if self.read_only && commands::is_write(&argv[0]) {
@@ -376,19 +425,28 @@ impl Shell {
                 self.quit = true;
                 Ok(())
             }
+            ".clear" => {
+                self.exact(argv, 1, ".clear")?;
+                print!("\x1b[H\x1b[2J");
+                io::stdout().flush()?;
+                Ok(())
+            }
             ".help" => {
                 if argv.len() > 2 {
                     return Err(CliError::usage("usage: .help [command]"));
                 }
-                let target = argv.get(1).map(String::as_str);
-                if target == Some("agent") {
+                let raw = argv.get(1).map(String::as_str);
+                let normalized = raw.map(normalize_help_target);
+                let target = normalized.as_deref();
+                if target == Some("agent") || target == Some(".agent") {
                     print!("{}", agent_help_text());
                     io::stdout().flush()?;
                     return Ok(());
                 }
                 let text = match target {
                     Some(name) if name.starts_with('.') => dot_help_text(Some(name))?,
-                    other => commands::help_text(other)?,
+                    Some(name) => commands::help_text(Some(name))?,
+                    None => commands::help_text(None)?,
                 };
                 // Explicit help is a result, not a diagnostic: stdout.
                 print!("{text}");
@@ -401,9 +459,70 @@ impl Shell {
                 self.output.print_json(&serde_json::json!({ "root": root }))
             }
             ".tables" => {
-                self.exact(argv, 1, ".tables")?;
-                let names = self.engine()?.collection_names();
-                self.output.print_json(&names)
+                if argv.len() > 2 {
+                    return Err(CliError::usage("usage: .tables [verbose|-v]"));
+                }
+                let verbose = match argv.get(1).map(String::as_str) {
+                    None => false,
+                    Some("verbose") | Some("-v") | Some("--verbose") => true,
+                    Some(other) => {
+                        return Err(CliError::usage(format!(
+                            "usage: .tables [verbose|-v]; unexpected argument: {other}"
+                        )))
+                    }
+                };
+                let engine = self.engine()?;
+                let names = engine.collection_names();
+                if !verbose {
+                    self.output.print_json(&names)
+                } else {
+                    let mut rows = Vec::with_capacity(names.len());
+                    for name in &names {
+                        let mut row = serde_json::Map::new();
+                        row.insert(
+                            "collection".to_string(),
+                            serde_json::Value::String(name.clone()),
+                        );
+                        let live = engine.count(name).unwrap_or(0);
+                        row.insert("live".to_string(), serde_json::json!(live));
+                        match engine.collection_config(name)? {
+                            Some(config) => {
+                                row.insert(
+                                    "spaces".to_string(),
+                                    serde_json::json!(config.vectors.len()),
+                                );
+                                if let Some((space, params)) = config.vectors.iter().next() {
+                                    let label = if space.is_empty() {
+                                        "default".to_string()
+                                    } else {
+                                        space.clone()
+                                    };
+                                    row.insert(
+                                        "example".to_string(),
+                                        serde_json::json!(format!(
+                                            "{label}:{:?}/dim={}",
+                                            params.kind(),
+                                            params.vector_size()
+                                        )),
+                                    );
+                                    row.insert(
+                                        "distance".to_string(),
+                                        serde_json::json!(params.distance()),
+                                    );
+                                    row.insert(
+                                        "index".to_string(),
+                                        serde_json::json!(params.index()),
+                                    );
+                                }
+                            }
+                            None => {
+                                row.insert("spaces".to_string(), serde_json::json!(0));
+                            }
+                        }
+                        rows.push(serde_json::Value::Object(row));
+                    }
+                    self.output.print_json(&rows)
+                }
             }
             ".schema" => {
                 self.exact(argv, 2, ".schema <collection>")?;
@@ -496,6 +615,13 @@ impl Shell {
                 self.output.set_max_cell_width(parsed);
                 Ok(())
             }
+            ".max-width" => {
+                self.exact(argv, 2, ".max-width <n|off>")?;
+                let parsed = agent::parse_cap(&argv[1], ".max-width")
+                    .map_err(CliError::usage)?;
+                self.output.set_max_width(parsed);
+                Ok(())
+            }
             ".show" => {
                 self.exact(argv, 1, ".show")?;
                 self.print_show();
@@ -562,10 +688,11 @@ fn command_names() -> impl Iterator<Item = &'static str> {
 }
 
 fn is_dot_command(name: &str) -> bool {
+    let normalized = normalize_argv0(name);
     DOT_COMMANDS
         .iter()
-        .any(|(usage, _)| usage.split_whitespace().next() == Some(name))
-        || name == ".exit"
+        .any(|(usage, _)| usage.split_whitespace().next() == Some(normalized.as_str()))
+        || normalized == ".exit"
 }
 
 fn dot_names() -> impl Iterator<Item = &'static str> {
@@ -646,6 +773,8 @@ impl Shell {
             .max_cell_width
             .map_or("unlimited".to_string(), |v| v.to_string());
         println!("max-rows: {rows}, max-bytes: {bytes}, max-cell-width: {cell} (0/-1 = unlimited)");
+        let width = self.output.max_width().map_or("unlimited".to_string(), |v| v.to_string());
+        println!("max-width: {width} (0/-1 = unlimited, table only)");
         println!("stats: {}", if self.stats { "on" } else { "off" });
         match self.engine.as_ref() {
             None => println!("(no engine is open; use .open <path>)"),
@@ -704,7 +833,9 @@ fn agent_help_text() -> String {
     text.push_str("  - errors go to stderr as JSON {kind, code, message}\n");
     text.push_str("\nUseful settings (explicit settings win over agent defaults):\n");
     text.push_str("  .mode agent|json|..., .max-rows N, .max-bytes N, .max-cell-width N (0/-1 = unlimited)\n");
-    text.push_str("  .show (agent status), .tables (collection names)\n");
+    text.push_str("  .max-width N caps table lines; .show (agent status), .tables [-v] (names or details)\n");
+    text.push_str("  dot commands accept a `:` prefix and any case: `:tables`, `.TABLES` work\n");
     text.push_str("  search modes: KNN/Range/TopK via search_vector --radius/--threshold/--limit\n");
+    text.push_str("  explain <c> <query_json> shows the plan without running it\n");
     text
 }

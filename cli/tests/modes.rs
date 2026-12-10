@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{script_with, seed_dense, simvec_with};
+use common::{script, script_with, seed_dense, simvec_with};
 use tempfile::tempdir;
 
 #[test]
@@ -178,4 +178,65 @@ fn table_renders_aligned_columns() {
         "search docs '{\"vector\":[1,0],\"limit\":5,\"filter\":{\"must\":[{\"field\":\"tag\",\"condition\":{\"Match\":{\"value\":\"nope\"}}}]}}'",
     );
     empty.ok().out_has("[]");
+}
+
+#[test]
+fn max_width_caps_the_total_table_line() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    seed_dense(root, "docs", 2);
+
+    let wide = simvec_with(
+        root,
+        &["--mode", "table"],
+        "search docs '{\"vector\":[1,0],\"limit\":2}'",
+    );
+    wide.ok();
+    let wide_len = wide
+        .stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+
+    let narrow = simvec_with(
+        root,
+        &["--mode", "table", "--max-width", "80"],
+        "search docs '{\"vector\":[1,0],\"limit\":2}'",
+    );
+    narrow.ok();
+    for line in narrow.stdout.lines().filter(|line| !line.is_empty()) {
+        assert!(
+            line.chars().count() <= 80,
+            "line exceeds the cap: {line:?} in {}",
+            narrow.stdout
+        );
+    }
+    assert!(
+        narrow
+            .stdout
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0)
+            <= wide_len,
+        "capped table must not be wider: {}",
+        narrow.stdout
+    );
+
+    // The dot command accepts the same spelling; `off` restores no cap.
+    let run = script(
+        root,
+        ".mode table\n.max-width 80\nsearch docs '{\"vector\":[1,0],\"limit\":2}'\n.max-width off\n",
+    );
+    run.ok();
+    for line in run.stdout.lines().filter(|line| !line.is_empty()) {
+        assert!(
+            line.chars().count() <= 80,
+            "dot max-width must apply: {line:?} in {}",
+            run.stdout
+        );
+    }
 }

@@ -29,10 +29,14 @@ simvec [OPTIONS] <engine-dir> [command]
 --batch              从 stdin 读取命令，无提示
 --interactive        强制交互提示符（可与 command/--file 组合，脚本跑完再进 REPL）
 -f, --file <script>  先执行脚本文件
+--init <script>      先执行启动文件（默认 ~/.simvecrc，存在才跑）
+--no-init            跳过默认启动文件
+--history <path>     覆盖交互历史文件
 --storage <json>     引擎级 StorageConfig（WAL/checkpoint/payload 压缩/维护线程池）
 --storage-file <p>   从 JSON 文件读取 StorageConfig
 --mode <name>        结果渲染：json|pretty|jsonl|csv|table|raw|agent
 --max-rows <n>       数组结果截断到 n 条数据行（off/0/-1 = 无限）
+--max-width <n>      表格总宽上限，显示列计（off/0/-1 = 无限，仅 table）
 --max-bytes <n>      agent 打印字节上限（off/0/-1 = 无限）
 --max-cell-width <n> agent 单元格字符上限（off/0/-1 = 无限）
 --agent              强制 agent 模式开（紧凑 Markdown、截断 hash、JSON 错误）
@@ -78,25 +82,30 @@ target/release/simvec -f setup.simvec ./data       # 先跑脚本
 
 第一个位置参数是引擎根目录；集合位于该目录下。给出命令参数时执行一条命令后退出；stdin 不是终端时自动进入批处理；`--interactive` 和 `--batch` 不能同时给。批处理与单命令模式默认 `bail`（首个错误即停），交互态可用 `.bail on|off` 调整。
 
-交互态启用行编辑（rustyline）：历史写入 `$SIMVEC_HISTORY`，否则
+交互态启用行编辑（rustyline）：历史写入 `--history`，否则 `$SIMVEC_HISTORY`，否则
 `$XDG_STATE_HOME/simvec/history`，否则 `~/.simvec_history`（上限 1000 条、去重）；
-Tab 补全点命令、引擎命令、当前集合名、`--space` 空间名与 `.read`/`.output`/`.open` 的路径；Ctrl-C 丢弃
+Tab 补全点命令、引擎命令、当前集合名、`--space` 空间名、常用长选项与 `.read`/`.output`/`.open` 的路径；Ctrl-C 丢弃
 当前行并留在会话，Ctrl-D 退出。stdin 不是 TTY 时**不**启用行编辑，避免把转义序列写进
 管道；rustyline 初始化失败也会回落到逐行读取，不会让进程失败。
+
+启动文件按 `--init`、默认 `~/.simvecrc`、显式 `--no-init` 跳过的顺序处理：默认文件只在存在时执行，
+不存在静默跳过；执行期间暂时关闭遇错即停，且其中的退出请求不会结束整个会话。
 
 ## Shell 命令（以 `.` 开头，由 shell 自己处理）
 
 ```text
 .open <path>              .close                    .quit（别名 .exit）
-.help [command]           .path                     .tables
-.schema <collection>      .info <collection>        .output <path>
-.stdout                   .read <path>              .echo on|off
-.bail on|off              .timer on|off             .stats on|off
-.read-only on|off         .error-format auto|text|json
+.clear                    .help [command]           .path
+.tables [verbose|-v]     .schema <collection>      .info <collection>
+.output <path>           .stdout                   .read <path>
+.echo on|off             .bail on|off              .timer on|off
+.stats on|off           .read-only on|off         .error-format auto|text|json
 .mode json|pretty|jsonl|csv|table|raw|agent               .max-rows <n|off>
-.max-bytes <n|off>   .max-cell-width <n|off>   .show
-.version
+.max-width <n|off>       .max-bytes <n|off>        .max-cell-width <n|off>
+.show                     .version
 ```
+
+点命令同时接受 `:` 前缀且大小写不敏感，`:help`、`:TABLES`、`.CLEAR` 均可用；`Tab` 对 `:` 开头同样补全。
 
 `.help` 与 `.help <command>` 写 **stdout**（可管道），错误附带的 usage 写 stderr。未知命令会给出最近邻建议（编辑距离 ≤2）。
 
@@ -117,7 +126,7 @@ simvec> search docs '{"vector":[1,0,0],"limit":5,"with_payload":true}'
 | 写入 | `upsert <c> <points_json>` · `delete <c> <ids_json>` · `delete_filter <c> <filter_json>` · `update_vectors <c> <id> <vectors_json>` |
 | Payload | `set_payload <c> <id> <payload_json>` · `merge_payload <c> <id> <fields_json>` · `set_field <c> <id> <key> <value_json>` · `delete_keys <c> <id> <keys_json>` |
 | 索引 | `index_create <c> <field> <schema>` · `index_drop <c> <field>` · `indexes <c>` |
-| 检索 | `search <c> <query_json>` · `search_vector <c> <query> [flags]` · `get <c> <id>` · `count <c>` · `count_filter <c> <filter_json>` · `scroll <c> <limit> [after <id>] [with_payload] [with_vector]` · `scroll_filter <c> <filter_json> <limit> [after <id>] …` |
+| 检索 | `search <c> <query_json>` · `explain <c> <query_json>` · `search_vector <c> <query> [flags]` · `get <c> <id>` · `count <c>` · `count_filter <c> <filter_json>` · `scroll <c> <limit> [after <id>] [with_payload] [with_vector]` · `scroll_filter <c> <filter_json> <limit> [after <id>] …` |
 | 导入导出 | `import <c> <path\|-> [--format auto\|json\|jsonl\|csv] …` · `export <c> <path\|-> [--format json\|jsonl\|csv] …` |
 | 事务 | `txn <ops_json>` |
 | 索引/量化 | `build_index` · `build_quant` · `has_index` · `has_quant` · `drop_index` · `drop_published` |
@@ -193,7 +202,11 @@ export <c> <path|-> [--format json|jsonl|csv] [--batch-size N] [--limit N]
   只截断数据行，并在 stderr 报告 `-- truncated K of N rows`。
 - `table` 每列宽度取表头与单元格显示宽度的最大值（上限 48，超出用 `~` 截断；ASCII 记 1、
   非 ASCII 记 2），数字右对齐、其余左对齐，分隔行只用 `-` 与 `+` 以便 `grep`/`awk`；非对象
-  数组退化成单列 `value`，标量结果退化成紧凑 JSON。
+  数组退化成单列 `value`，标量结果退化成紧凑 JSON。`.max-width`/`--max-width` 进一步约束整行总宽
+ （含分隔符），超限时从最宽列开始收缩，下限 8 列；默认不限，保持历史布局不变。
+- `.tables` 默认仍是集合名数组，`.tables -v` 输出每集合一行详情（存活数、空间数、示例空间与索引信息），
+  走统一输出器渲染，可重定向与切换模式。`explain <c> <query_json>` 只解析不执行，输出检索模式、
+  有效行数、分数界、过滤与探测参数，命名集合提示用 `spaces` 看分空间详情。
 - 错误、帮助（除显式 `.help`）、计时与统计走 stderr，不跟随 `.output` 重定向。
 
 ## Agent 模式
@@ -217,7 +230,7 @@ export <c> <path|-> [--format json|jsonl|csv] [--batch-size N] [--limit N]
 cargo test -p simvec-cli
 ```
 
-七组集成测试：`coverage`（每命令最小路径）、`errors`（退出码矩阵，含 `9` 只读）、
-`modes`（输出模式与截断）、`layouts`（dense/sparse/multi/named）、`import_export`
-（三格式回环与 `--infer-types`）、`session`（点命令、agent 探测与退出码保留）、
+七组集成测试：`coverage`（每命令最小路径，含 `explain`）、`errors`（退出码矩阵，含 `9` 只读）、
+`modes`（输出模式、截断与总宽）、`layouts`（dense/sparse/multi/named）、`import_export`
+（三格式回环与 `--infer-types`）、`session`（点命令、冒号别名、启动文件、历史覆盖、agent 探测与退出码保留）、
 `agent`（自动探测、强制开关、三维截断、hash、`.show`）。
