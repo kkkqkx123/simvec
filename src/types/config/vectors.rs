@@ -73,6 +73,7 @@ pub enum SparseIndexType {
     #[default]
     MutableRam,
     Mmap,
+    ImmutableRam,
 }
 
 impl SparseIndexType {
@@ -80,7 +81,15 @@ impl SparseIndexType {
         match self {
             Self::MutableRam => "mutable_ram",
             Self::Mmap => "mmap",
+            Self::ImmutableRam => "immutable_ram",
         }
+    }
+
+    /// Whether the term dictionary is published via `dict.bin`.
+    /// Both persisted tiers share the same file shape and query path;
+    /// the name only records the intended placement.
+    pub fn uses_mmap_dict(self) -> bool {
+        matches!(self, Self::Mmap | Self::ImmutableRam)
     }
 }
 

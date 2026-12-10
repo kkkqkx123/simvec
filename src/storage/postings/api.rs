@@ -318,7 +318,7 @@ impl Postings {
                 .saturating_sub(removed * PENDING_POSTING_BYTES);
             // Re-publish the mmap dictionary after the rewrite (offsets changed)
             // and drop the materialised heap table so serving stays cold.
-            if state.index_type == SparseIndexType::Mmap {
+            if state.index_type.uses_mmap_dict() {
                 write_dict_bin(&dir, &state)?;
                 state.dict_len = state.dict.values().map(|terms| terms.len()).sum::<usize>() as u32;
                 state.dict_map = if state.dict_len == 0 {
@@ -404,7 +404,7 @@ impl Postings {
                 {
                     chains.extend_from_slice(heap);
                 }
-                if state.index_type == SparseIndexType::Mmap {
+                if state.index_type.uses_mmap_dict() {
                     if let Some(chain) = state.dict_map.as_ref().and_then(|m| m.find(term)) {
                         chains.push(chain);
                     }
@@ -473,7 +473,7 @@ impl Postings {
             {
                 chains.extend_from_slice(heap);
             }
-            if state.index_type == SparseIndexType::Mmap {
+            if state.index_type.uses_mmap_dict() {
                 if let Some(chain) = state.dict_map.as_ref().and_then(|m| m.find(term)) {
                     chains.push(chain);
                 }
@@ -556,7 +556,7 @@ impl Postings {
                 Some(is_live) => refresh_doc_freq_live(&mut state, is_live)?,
                 None => refresh_doc_freq(&mut state)?,
             }
-            if state.index_type == SparseIndexType::Mmap {
+            if state.index_type.uses_mmap_dict() {
                 write_dict_bin(&dir, &state)?;
                 state.dict_len = state.dict.values().map(|terms| terms.len()).sum::<usize>() as u32;
                 // Reload the mapping so it reflects the just-written file.

@@ -95,6 +95,7 @@ pub enum PayloadSchemaType {
     Bool,
     Geo,
     Datetime,
+    Uuid,
 }
 
 impl PayloadSchemaType {
@@ -107,6 +108,7 @@ impl PayloadSchemaType {
             Self::Bool => "bool",
             Self::Geo => "geo",
             Self::Datetime => "datetime",
+            Self::Uuid => "uuid",
         }
     }
 }

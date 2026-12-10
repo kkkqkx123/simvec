@@ -438,8 +438,9 @@ pub fn schema(command: &str, text: &str) -> Result<PayloadSchemaType> {
         "bool" => Ok(PayloadSchemaType::Bool),
         "geo" => Ok(PayloadSchemaType::Geo),
         "datetime" => Ok(PayloadSchemaType::Datetime),
+        "uuid" => Ok(PayloadSchemaType::Uuid),
         _ => Err(CliError::usage(format!(
-            "{command}: unknown schema: {text}; expected keyword|integer|float|text|bool|geo|datetime"
+            "{command}: unknown schema: {text}; expected keyword|integer|float|text|bool|geo|datetime|uuid"
         ))),
     }
 }

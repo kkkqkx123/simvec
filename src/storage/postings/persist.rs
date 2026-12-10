@@ -56,7 +56,7 @@ impl State {
     /// Load the mmap'd dictionary back into the heap table. Called only at a
     /// checkpoint (merge/df/write); serving reads use `dict_map` directly.
     pub(super) fn materialize_dict(&mut self) -> Result<()> {
-        if self.index_type != SparseIndexType::Mmap {
+        if !self.index_type.uses_mmap_dict() {
             return Ok(());
         }
         if let Some(map) = self.dict_map.as_ref() {
@@ -235,7 +235,7 @@ pub(super) fn state_to_meta(state: &State) -> SegmentMeta {
     // `dict` holds only pending deltas, so the manifest's JSON term table is
     // intentionally empty and `dict_len` records the mmap entry count.
     let (terms, dict_len) = match state.index_type {
-        SparseIndexType::Mmap => (Vec::new(), state.dict_len),
+        SparseIndexType::Mmap | SparseIndexType::ImmutableRam => (Vec::new(), state.dict_len),
         SparseIndexType::MutableRam => (
             state
                 .dict
@@ -256,6 +256,7 @@ pub(super) fn state_to_meta(state: &State) -> SegmentMeta {
     let index_type = match state.index_type {
         SparseIndexType::MutableRam => 0,
         SparseIndexType::Mmap => 1,
+        SparseIndexType::ImmutableRam => 2,
     };
     SegmentMeta {
         buckets: state
@@ -357,6 +358,7 @@ pub(super) fn load_segment_state(
     let written = match meta.index_type {
         0 => SparseIndexType::MutableRam,
         1 => SparseIndexType::Mmap,
+        2 => SparseIndexType::ImmutableRam,
         _ => {
             return Err(VectorSearchError::CorruptData(
                 "unknown sparse index tier in postings manifest".to_string(),
@@ -403,7 +405,7 @@ pub(super) fn load_segment_state(
                 state.dict.insert(bucket_id, entries);
             }
         }
-        SparseIndexType::Mmap => {
+        SparseIndexType::Mmap | SparseIndexType::ImmutableRam => {
             // Cold open: map the fixed-width dictionary, keep no per-term heap
             // entry. The bucket bodies are mapped lazily by `Bucket::open` above
             // only via their length — `map_file` maps them, but the dictionary

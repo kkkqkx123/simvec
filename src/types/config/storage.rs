@@ -91,6 +91,13 @@ pub struct StorageConfig {
     /// repair sweep waits for at least this many accumulated tombstones.
     #[serde(default)]
     pub hnsw_repair_tombstone_batch: Option<u64>,
+    /// Optional HNSW healing threshold as a missing-point ratio within
+    /// `[0.0, 1.0]`. Qdrant-compat reserved bit; the local engine keeps
+    /// deletion-local healing and count-batched repair, so this field is
+    /// persisted and validated but does not change the repair schedule.
+    /// None (the default) preserves the historical behavior exactly.
+    #[serde(default)]
+    pub hnsw_healing_threshold: Option<f64>,
 }
 
 impl Default for StorageConfig {
@@ -109,6 +116,7 @@ impl Default for StorageConfig {
             build_memory_budget_bytes: None,
             vacuum_min_vectors: None,
             hnsw_repair_tombstone_batch: None,
+            hnsw_healing_threshold: None,
         }
     }
 }
@@ -182,6 +190,13 @@ impl StorageConfig {
             return Err(VectorSearchError::InvalidConfig(
                 "hnsw_repair_tombstone_batch must be >= 1 when set".to_string(),
             ));
+        }
+        if let Some(ratio) = self.hnsw_healing_threshold {
+            if !ratio.is_finite() || ratio < 0.0 || ratio > 1.0 {
+                return Err(VectorSearchError::InvalidConfig(format!(
+                    "hnsw_healing_threshold {ratio} must be within [0.0, 1.0]"
+                )));
+            }
         }
         Ok(())
     }

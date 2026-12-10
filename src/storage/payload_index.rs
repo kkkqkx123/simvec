@@ -62,7 +62,7 @@ impl FieldIndex {
             }
             PayloadSchemaType::Geo => Self::Geo(GeoIndex::new(capacity)),
             PayloadSchemaType::Text => Self::Text(TextIndex::new(capacity)),
-            PayloadSchemaType::Keyword | PayloadSchemaType::Bool | PayloadSchemaType::Datetime => {
+            PayloadSchemaType::Keyword | PayloadSchemaType::Bool | PayloadSchemaType::Datetime | PayloadSchemaType::Uuid => {
                 Self::Map(MapIndex::new(field, capacity))
             }
         }

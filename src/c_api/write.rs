@@ -52,6 +52,7 @@ fn parse_schema_type(raw: &str) -> Option<PayloadSchemaType> {
         "bool" => Some(PayloadSchemaType::Bool),
         "geo" => Some(PayloadSchemaType::Geo),
         "datetime" => Some(PayloadSchemaType::Datetime),
+        "uuid" => Some(PayloadSchemaType::Uuid),
         _ => None,
     }
 }
