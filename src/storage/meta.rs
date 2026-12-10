@@ -105,10 +105,19 @@ pub struct Meta {
     /// `CollectionConfig::vectors_on_disk`). Remote-backend metadata only.
     #[serde(default)]
     pub vectors_on_disk: Option<bool>,
+    /// Vector column memory placement; `None` opens demand-paged.
+    /// Persisted so a requested cached placement survives reopen and the
+    /// opener can prime the page cache with the vector columns.
+    #[serde(default)]
+    pub vector_memory: Option<Memory>,
     /// Payload memory placement; `None` follows the engine default.
+    /// Persisted as a request: payload pages currently fault on first use
+    /// regardless of placement, eviction stays with the OS.
     #[serde(default)]
     pub payload_memory: Option<Memory>,
     /// Id-tracker memory placement; `None` uses the deployment default.
+    /// Persisted as a request: frozen segments serve id lookups from
+    /// sorted cold views regardless of placement.
     #[serde(default)]
     pub id_tracker_memory: Option<Memory>,
     /// Query governance; persisted for collection info round-trips.
@@ -153,6 +162,7 @@ impl Meta {
             soft_bytes: None,
             max_bytes: None,
             vectors_on_disk: None,
+            vector_memory: None,
             payload_memory: None,
             id_tracker_memory: None,
             strict_mode_config: None,

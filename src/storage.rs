@@ -78,6 +78,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwap;
+use memmap2::Mmap;
 use parking_lot::{Mutex, RwLock};
 
 pub(crate) use generation::{CollectionLock, Generation};
@@ -105,6 +106,21 @@ use crate::types::{IvfConfig, Payload, PointId, StorageConfig};
 // Storage tuning (WAL checkpoint size, compaction threshold, meta save
 // interval, payload page geometry) lives in `types::StorageConfig` and is
 // supplied by the engine when a collection is opened or created.
+
+/// Touch every page of a memory mapping so a cached placement primes the
+/// page cache on open. Strided reads fault pages in without pulling the
+/// whole file through the CPU; the accumulation keeps the reads from being
+/// optimized away. Portable across targets, unlike an OS-specific prefetch
+/// flag.
+pub(crate) fn warm_mmap(mapping: &Mmap) {
+    let mut probe = 0u64;
+    let mut offset = 0;
+    while offset < mapping.len() {
+        probe = probe.wrapping_add(mapping[offset] as u64);
+        offset += 4096;
+    }
+    std::hint::black_box(probe);
+}
 
 /// In-memory mutable state, guarded by the store's `RwLock`.
 struct StoreInner {
@@ -717,8 +733,57 @@ impl CollectionStore {
     }
 
     /// Starts of frozen segments whose garbage ratio meets `threshold`.
+    /// When the engine tuning carries a vacuum minimum, segments holding
+    /// fewer vectors (live plus tombstoned) than that bound stay out even
+    /// when their ratio is high; `None` keeps the historical ratio-only
+    /// selection.
     pub(crate) fn segments_needing_compaction(&self, threshold: f64) -> Vec<u32> {
-        segments::select_for_compaction(&self.segment_entries(), threshold)
+        segments::select_for_compaction(
+            &self.segment_entries(),
+            threshold,
+            self.storage.vacuum_min_vectors,
+        )
+    }
+
+    /// Prime the page cache with the vector columns and quantization codes
+    /// when their placement requests it. Runs once at the end of open;
+    /// fresh files are already hot from writing, and cold placements keep
+    /// faulting on first use so large rarely queried collections never pay
+    /// an open-time stall. Graph files stay heap-resident by construction
+    /// and need no warming here.
+    pub(crate) fn prefetch_if_cached(&self) {
+        let (vector_cached, quant_cached) = {
+            let inner = self.inner.read();
+            let vector_cached = inner
+                .meta
+                .vector_memory
+                .is_some_and(|placement| placement.populate_on_open());
+            let quant_cached = inner
+                .meta
+                .quantization_config
+                .as_ref()
+                .and_then(|config| config.memory_placement())
+                .map_or(vector_cached, |placement| {
+                    placement.populate_on_open()
+                });
+            (vector_cached, quant_cached)
+        };
+        if !vector_cached && !quant_cached {
+            return;
+        }
+        let files = self.data_arc();
+        if vector_cached {
+            for mapping in files.vectors.snapshot() {
+                warm_mmap(&mapping);
+            }
+        }
+        if quant_cached {
+            if let Some(quant) = files.quant.read().as_ref() {
+                for mapping in quant.snapshot().iter() {
+                    warm_mmap(mapping);
+                }
+            }
+        }
     }
 }
 

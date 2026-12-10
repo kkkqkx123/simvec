@@ -230,6 +230,25 @@ impl NamedStore {
                 .map_or(0, |slot| u64::from(slot) + 1)
         });
         let ann = build_ann_map_open(&data_dir, &meta.spaces, slot_capacity)?;
+        // Prime the page cache with the vector columns whose placement
+        // requests it. Fresh files are already hot from writing; cold
+        // spaces keep faulting on first use. Postings dictionaries and
+        // payload pages stay demand-paged regardless of placement.
+        for (name, space) in &meta.spaces {
+            if !space.memory.is_some_and(|placement| placement.populate_on_open()) {
+                continue;
+            }
+            if let Some(column) = blobs.get(name) {
+                for mapping in column.mappings() {
+                    crate::storage::warm_mmap(&mapping);
+                }
+            }
+            if let Some(arena) = multi.get(name) {
+                if let Some(mapping) = arena.map() {
+                    crate::storage::warm_mmap(&mapping);
+                }
+            }
+        }
         let store = Arc::new(Self {
             dir: dir.to_path_buf(),
             _dir_lock: dir_lock,

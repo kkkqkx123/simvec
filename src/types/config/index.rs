@@ -26,7 +26,9 @@ pub struct HnswConfig {
     /// index build time.
     pub ef_construct: usize,
     /// Live-point threshold above which an exact-scan collection is promoted
-    /// to a published graph. `None` = engine default.
+    /// to a published graph. `None` = engine default. Counted in live points;
+    /// the reference service counts the same knob in kilobytes, so values
+    /// copied across backends need unit conversion.
     pub full_scan_threshold: Option<usize>,
     /// Build parallelism for local graph builds. `None`/0 = sequential
     /// insertion on the global rayon pool; 1 = sequential on a dedicated
@@ -47,6 +49,11 @@ pub struct HnswConfig {
     /// connection caps are derived from `m` (ground layer `2 * m`).
     #[serde(default)]
     pub payload_m: Option<usize>,
+    /// Qdrant-compat field, reserved and not wired locally: graph files
+    /// store topology only and distances always resolve through the
+    /// authoritative vector columns. Persisted so configurations round-trip.
+    #[serde(default)]
+    pub inline_storage: Option<bool>,
     /// Default `ef` for layer-0 graph search when a query leaves
     /// `SearchMode::KNN.ef_search` unset. Local engine only; remote backends
     /// apply their server-side default.
@@ -85,6 +92,7 @@ impl Default for HnswConfig {
             on_disk: None,
             memory: None,
             payload_m: None,
+            inline_storage: None,
             ef_search: 40,
             stale_rebuild_ratio: None,
             iterative_max_rounds: None,
@@ -154,6 +162,11 @@ impl HnswConfig {
 
     pub fn with_payload_m(mut self, payload_m: usize) -> Self {
         self.payload_m = Some(payload_m);
+        self
+    }
+
+    pub fn with_inline_storage(mut self, inline_storage: bool) -> Self {
+        self.inline_storage = Some(inline_storage);
         self
     }
 

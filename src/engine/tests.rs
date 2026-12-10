@@ -1,8 +1,8 @@
 use super::*;
 use crate::error::VectorSearchError;
 use crate::types::{
-    CollectionConfig, CollectionStatus, DistanceMetric, FilterCondition, Payload, SearchQuery,
-    VectorFilter,
+    CollectionConfig, CollectionStatus, DistanceMetric, FilterCondition, Memory, Payload, SearchQuery,
+    VectorFilter, DEFAULT_VECTOR_NAME,
 };
 
 pub(super) fn config(dim: usize) -> CollectionConfig {
@@ -436,4 +436,39 @@ pub(super) fn test_wal_recovery_after_mutation() {
     assert_eq!(reopened.count("col").unwrap(), 1);
     assert!(reopened.get("col", &PointId::from("1")).unwrap().is_some());
     assert!(reopened.get("col", &PointId::from("2")).unwrap().is_none());
+}
+
+#[test]
+pub(super) fn test_vector_memory_roundtrip_and_prefetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vec");
+    let mut cfg = config(4);
+    let space = cfg.vectors.get_mut(DEFAULT_VECTOR_NAME).unwrap();
+    *space = std::mem::replace(
+        space,
+        crate::types::VectorSpaceConfig::dense(4, DistanceMetric::Cosine),
+    )
+    .with_memory(Memory::Cached);
+    {
+        let engine = LocalVectorEngine::open(&root).unwrap();
+        engine.create_collection("col", &cfg).unwrap();
+        engine.upsert("col", point(1, 4)).unwrap();
+        let echoed = engine.collection_config("col").unwrap().unwrap();
+        assert_eq!(
+            echoed
+                .default_space()
+                .and_then(|space| space.memory()),
+            Some(Memory::Cached)
+        );
+    }
+    // Reopen replays the persisted placement and warms the columns: data
+    // stays readable and the request is still echoed.
+    let reopened = LocalVectorEngine::open(&root).unwrap();
+    let echoed = reopened.collection_config("col").unwrap().unwrap();
+    assert_eq!(
+        echoed.default_space().and_then(|space| space.memory()),
+        Some(Memory::Cached)
+    );
+    assert!(reopened.get("col", &PointId::from("1")).unwrap().is_some());
+    assert_eq!(reopened.count("col").unwrap(), 1);
 }

@@ -626,9 +626,14 @@ impl CollectionStore {
     }
 
     /// Whether enough deletes accumulated to justify a whole-store graph
-    /// repair. Cheap: one relaxed load, no locks.
+    /// repair. Cheap: one relaxed load, no locks. The batch comes from the
+    /// engine tuning and defaults to the historical constant when unset.
     pub(crate) fn hnsw_repair_due(&self) -> bool {
-        self.hnsw_tombstones_pending.load(AtomicOrdering::Relaxed) >= HNSW_REPAIR_TOMBSTONE_BATCH
+        let batch = self
+            .storage
+            .hnsw_repair_tombstone_batch
+            .unwrap_or(HNSW_REPAIR_TOMBSTONE_BATCH);
+        self.hnsw_tombstones_pending.load(AtomicOrdering::Relaxed) >= batch
     }
 
     /// Grow storage to accommodate `needed_slots` slots (0-indexed high water).

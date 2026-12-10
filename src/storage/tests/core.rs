@@ -19,3 +19,19 @@ fn test_create_open_roundtrip() {
     assert_eq!(p2.vector(), point(2, 4).vector());
     assert!(reopened.get(&PointId::Num(99)).unwrap().is_none());
 }
+
+#[test]
+fn test_warm_mmap_touches_pages_without_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("warm.bin");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(8192).unwrap();
+    let mapping = unsafe { memmap2::Mmap::map(&file).unwrap() };
+    crate::storage::warm_mmap(&mapping);
+    assert_eq!(mapping.len(), 8192);
+}

@@ -304,6 +304,9 @@ impl CollectionConfig {
         if let Some(strict) = &self.strict_mode_config {
             strict.validate()?;
         }
+        if let Some(hints) = &self.storage_hints {
+            hints.validate()?;
+        }
         Ok(())
     }
 

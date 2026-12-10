@@ -265,7 +265,11 @@ pub(crate) fn derive_entries(
 /// (never filled one segment) is the exception — excluding it would mean a
 /// small collection could never reclaim garbage at all, so the tail is
 /// eligible when it is the sole entry.
-pub(crate) fn select_for_compaction(entries: &[SegmentEntry], threshold: f64) -> Vec<u32> {
+pub(crate) fn select_for_compaction(
+    entries: &[SegmentEntry],
+    threshold: f64,
+    min_vectors: Option<u64>,
+) -> Vec<u32> {
     if entries.is_empty() {
         return Vec::new();
     }
@@ -274,6 +278,7 @@ pub(crate) fn select_for_compaction(entries: &[SegmentEntry], threshold: f64) ->
         .iter()
         .filter(|e| e.start != appendable || entries.len() == 1)
         .filter(|e| e.garbage_ratio() >= threshold && e.tombstone_count > 0)
+        .filter(|e| min_vectors.is_none_or(|m| e.live_count + e.tombstone_count >= m))
         .map(|e| e.start)
         .collect()
 }

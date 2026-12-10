@@ -150,6 +150,11 @@ impl CollectionStore {
         // Remote-only layout flags round-trip through meta.bin so collection
         // info and re-created requests stay byte-identical with the original.
         meta.vectors_on_disk = effective.vectors_on_disk;
+        // The single dense space carries no separate manifest; its memory
+        // request rides here so reopen can prime the vector columns.
+        meta.vector_memory = effective
+            .default_space()
+            .and_then(|space| space.memory());
         meta.payload_memory = effective.payload_memory;
         meta.id_tracker_memory = effective.id_tracker_memory;
         meta.strict_mode_config = effective.strict_mode_config.clone();
@@ -458,6 +463,7 @@ impl CollectionStore {
         }
         store.replay_wal()?;
         store.load_index()?;
+        store.prefetch_if_cached();
         Ok(store)
     }
 

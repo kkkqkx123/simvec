@@ -533,6 +533,15 @@ impl LocalVectorEngine {
         config.soft_bytes = meta.soft_bytes;
         config.max_bytes = meta.max_bytes;
         config.vectors_on_disk = meta.vectors_on_disk;
+        if let Some(memory) = meta.vector_memory {
+            if let Some(space) = config.vectors.get_mut(crate::types::DEFAULT_VECTOR_NAME) {
+                let old = std::mem::replace(
+                    space,
+                    crate::types::VectorSpaceConfig::dense(meta.vector_size, meta.distance),
+                );
+                *space = old.with_memory(memory);
+            }
+        }
         config.payload_memory = meta.payload_memory;
         config.id_tracker_memory = meta.id_tracker_memory;
         config.strict_mode_config = meta.strict_mode_config.clone();
@@ -638,6 +647,15 @@ impl LocalVectorEngine {
         config.soft_bytes = meta.soft_bytes;
         config.max_bytes = meta.max_bytes;
         config.vectors_on_disk = meta.vectors_on_disk;
+        if let Some(memory) = meta.vector_memory {
+            if let Some(space) = config.vectors.get_mut(crate::types::DEFAULT_VECTOR_NAME) {
+                let old = std::mem::replace(
+                    space,
+                    crate::types::VectorSpaceConfig::dense(meta.vector_size, meta.distance),
+                );
+                *space = old.with_memory(memory);
+            }
+        }
         config.payload_memory = meta.payload_memory;
         config.id_tracker_memory = meta.id_tracker_memory;
         config.strict_mode_config = meta.strict_mode_config.clone();

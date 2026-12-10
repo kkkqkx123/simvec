@@ -41,8 +41,24 @@ fn entries_split_slots_and_report_garbage() {
     assert_eq!((entries[1].start, entries[1].end), (4, 8));
     assert_eq!(entries[1].live_count, 2);
     assert_eq!(entries[1].tombstone_count, 2);
-    let picked = select_for_compaction(&entries, 0.20);
+    let picked = select_for_compaction(&entries, 0.20, None);
     assert_eq!(picked, vec![0]);
+}
+
+#[test]
+fn vacuum_minimum_filters_small_segments() {
+    let tomb = [false, true, false, false, true, true, false, false];
+    let entries = derive_entries(
+        8,
+        4,
+        |s| tomb[s],
+        |index| (9 + index as u64, 8 + index as u64),
+    );
+    // Eight vectors total per segment picture: a bound above that filters
+    // everything, a bound below keeps the historical selection.
+    assert!(select_for_compaction(&entries, 0.20, Some(9)).is_empty());
+    assert_eq!(select_for_compaction(&entries, 0.20, Some(4)), vec![0]);
+    assert_eq!(select_for_compaction(&entries, 0.20, None), vec![0]);
 }
 
 #[test]
@@ -51,12 +67,12 @@ fn the_appendable_tail_is_selected_only_as_the_sole_segment() {
     // a small collection could never reclaim garbage.
     let tomb = [true, true, false, false];
     let single = derive_entries(4, 4, |s| tomb[s], |_| (5, 5));
-    assert_eq!(select_for_compaction(&single, 0.10), vec![0]);
+    assert_eq!(select_for_compaction(&single, 0.10, None), vec![0]);
     // With a frozen segment in front, only that one is eligible; the tail
     // keeps receiving writes.
     let tomb = [true, true, false, false, true, true, false, false];
     let two = derive_entries(8, 4, |s| tomb[s], |_| (9, 9));
-    assert_eq!(select_for_compaction(&two, 0.10), vec![0]);
+    assert_eq!(select_for_compaction(&two, 0.10, None), vec![0]);
 }
 
 #[test]

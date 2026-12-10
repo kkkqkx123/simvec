@@ -222,6 +222,19 @@ impl KindStore {
         // snapshot; otherwise every live point has to be re-inverted from its
         // blob (a crash between the two files, or a first-ever open).
         let rebuild_postings = !postings.was_restored();
+        // Prime the page cache with the vector column whose placement
+        // requests it. The multi arena rides along; postings and payloads
+        // stay demand-paged regardless of placement.
+        if space.memory.is_some_and(|placement| placement.populate_on_open()) {
+            for mapping in blobs.mappings() {
+                crate::storage::warm_mmap(&mapping);
+            }
+            if let Some(arena) = multi.as_ref() {
+                if let Some(mapping) = arena.map() {
+                    crate::storage::warm_mmap(&mapping);
+                }
+            }
+        }
         let store = Arc::new(Self {
             dir: dir.to_path_buf(),
             _dir_lock: dir_lock,

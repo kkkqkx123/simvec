@@ -308,6 +308,17 @@ impl SegmentedBlobs {
     pub(crate) fn mapped_bytes(&self) -> u64 {
         self.state.read().len
     }
+
+    /// Current segment mappings for page-cache priming. Empty when the
+    /// column holds no mapped segment.
+    pub(crate) fn mappings(&self) -> Vec<Arc<Mmap>> {
+        self.state
+            .read()
+            .segments
+            .iter()
+            .filter_map(|segment| segment.map.clone())
+            .collect()
+    }
 }
 
 /// Read handle over all segments of a [`SegmentedBlobs`].

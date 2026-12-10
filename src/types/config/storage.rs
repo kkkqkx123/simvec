@@ -79,6 +79,18 @@ pub struct StorageConfig {
     /// path is introduced.
     #[serde(default)]
     pub build_memory_budget_bytes: Option<u64>,
+    /// Optional minimum vector count for a segment to become a compaction
+    /// candidate. None (the default) keeps the historical behavior where
+    /// only the tombstone ratio decides. When set, segments holding fewer
+    /// vectors (live plus tombstoned) than this bound stay out of the
+    /// advisory selection even when their garbage ratio is high.
+    #[serde(default)]
+    pub vacuum_min_vectors: Option<u64>,
+    /// Optional tombstone batch that justifies a whole-graph HNSW repair.
+    /// None (the default) keeps the historical constant. When set, the
+    /// repair sweep waits for at least this many accumulated tombstones.
+    #[serde(default)]
+    pub hnsw_repair_tombstone_batch: Option<u64>,
 }
 
 impl Default for StorageConfig {
@@ -95,6 +107,8 @@ impl Default for StorageConfig {
             maintenance_checkpoint_workers: default_checkpoint_workers(),
             maintenance_build_workers: default_build_workers(),
             build_memory_budget_bytes: None,
+            vacuum_min_vectors: None,
+            hnsw_repair_tombstone_batch: None,
         }
     }
 }
@@ -158,6 +172,16 @@ impl StorageConfig {
                     "build_memory_budget_bytes must be >= 1 when set".to_string(),
                 ));
             }
+        }
+        if self.vacuum_min_vectors.is_some_and(|v| v == 0) {
+            return Err(VectorSearchError::InvalidConfig(
+                "vacuum_min_vectors must be >= 1 when set".to_string(),
+            ));
+        }
+        if self.hnsw_repair_tombstone_batch.is_some_and(|v| v == 0) {
+            return Err(VectorSearchError::InvalidConfig(
+                "hnsw_repair_tombstone_batch must be >= 1 when set".to_string(),
+            ));
         }
         Ok(())
     }

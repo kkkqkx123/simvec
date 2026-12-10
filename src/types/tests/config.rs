@@ -323,6 +323,13 @@ fn test_binary_encoding_roundtrip() {
 }
 
 #[test]
+fn test_memory_populate_on_open() {
+    assert!(!Memory::Cold.populate_on_open());
+    assert!(Memory::Cached.populate_on_open());
+    assert!(Memory::Pinned.populate_on_open());
+}
+
+#[test]
 fn test_strict_mode_validation() {
     let mut strict = StrictModeConfig::default();
     assert!(strict.validate().is_ok());
@@ -331,4 +338,103 @@ fn test_strict_mode_validation() {
     strict.max_query_limit = Some(100);
     strict.search_max_oversampling = Some(f64::NAN);
     assert!(strict.validate().is_err());
+}
+
+#[test]
+fn test_hnsw_inline_storage_roundtrip() {
+    assert_eq!(HnswConfig::default().inline_storage, None);
+    let cfg = HnswConfig::new(16, 100).with_inline_storage(true);
+    assert_eq!(cfg.inline_storage, Some(true));
+    let json = serde_json::to_string(&cfg).unwrap();
+    let back: HnswConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, cfg);
+    let legacy: HnswConfig =
+        serde_json::from_str(r#"{"m": 16, "ef_construct": 100}"#).unwrap();
+    assert_eq!(legacy.inline_storage, None);
+}
+
+#[test]
+fn test_storage_hints_validation() {
+    assert!(StorageHints::default().validate().is_ok());
+    let mut hints = StorageHints {
+        optimizers: Some(OptimizersHints {
+            deleted_threshold: Some(0.2),
+            vacuum_min_vector_number: Some(1000),
+            ..OptimizersHints::default()
+        }),
+        wal: Some(WalHints {
+            wal_capacity_mb: Some(32),
+            ..WalHints::default()
+        }),
+        strict_mode_enabled: None,
+    };
+    assert!(hints.validate().is_ok());
+    // Server-decides zeros stay accepted.
+    hints.optimizers.as_mut().unwrap().default_segment_number = Some(0);
+    hints
+        .optimizers
+        .as_mut()
+        .unwrap()
+        .max_optimization_threads = Some(0);
+    hints.wal.as_mut().unwrap().wal_segments_ahead = Some(0);
+    assert!(hints.validate().is_ok());
+    // Out-of-range ratio and zero count thresholds are rejected.
+    hints.optimizers.as_mut().unwrap().deleted_threshold = Some(1.5);
+    assert!(hints.validate().is_err());
+    hints.optimizers.as_mut().unwrap().deleted_threshold = Some(0.2);
+    hints
+        .optimizers
+        .as_mut()
+        .unwrap()
+        .vacuum_min_vector_number = Some(0);
+    assert!(hints.validate().is_err());
+    hints
+        .optimizers
+        .as_mut()
+        .unwrap()
+        .vacuum_min_vector_number = Some(1000);
+    hints.wal.as_mut().unwrap().wal_capacity_mb = Some(0);
+    assert!(hints.validate().is_err());
+    hints.wal.as_mut().unwrap().wal_capacity_mb = Some(32);
+    hints.wal.as_mut().unwrap().wal_retain_closed = Some(0);
+    assert!(hints.validate().is_err());
+}
+
+#[test]
+fn test_storage_hints_hook_into_collection() {
+    let mut cfg = CollectionConfig::new(8, DistanceMetric::Cosine);
+    assert!(cfg.validate_kind().is_ok());
+    cfg.storage_hints = Some(StorageHints {
+        optimizers: Some(OptimizersHints {
+            indexing_threshold: Some(0),
+            ..OptimizersHints::default()
+        }),
+        wal: None,
+        strict_mode_enabled: None,
+    });
+    assert!(cfg.validate_kind().is_err());
+}
+
+#[test]
+fn test_storage_config_new_knobs() {
+    let config = StorageConfig::default();
+    assert_eq!(config.vacuum_min_vectors, None);
+    assert_eq!(config.hnsw_repair_tombstone_batch, None);
+    assert!(config.validate().is_ok());
+    let gated = StorageConfig {
+        vacuum_min_vectors: Some(1000),
+        hnsw_repair_tombstone_batch: Some(512),
+        ..StorageConfig::default()
+    };
+    assert!(gated.validate().is_ok());
+    let bad = StorageConfig {
+        vacuum_min_vectors: Some(0),
+        ..StorageConfig::default()
+    };
+    assert!(bad.validate().is_err());
+    let bad = StorageConfig {
+        hnsw_repair_tombstone_batch: Some(0),
+        ..StorageConfig::default()
+    };
+    assert!(bad.validate().is_err());
 }

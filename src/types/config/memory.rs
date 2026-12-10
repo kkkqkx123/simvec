@@ -56,6 +56,16 @@ impl Memory {
     pub fn is_cold(self) -> bool {
         matches!(self, Self::Cold)
     }
+
+    /// Whether opening should prime the page cache with this component's
+    /// files. Cold data faults on first use; cached and pinned data is
+    /// touched once at open so the first query is fast.
+    pub fn populate_on_open(self) -> bool {
+        match self {
+            Self::Cold => false,
+            Self::Cached | Self::Pinned => true,
+        }
+    }
 }
 
 /// Reject pinned placement for dense vector storage. Pinned dense vectors
