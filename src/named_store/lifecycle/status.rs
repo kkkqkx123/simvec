@@ -115,6 +115,8 @@ impl NamedStore {
                         sparse_datatype: space.sparse_datatype,
                         sparse_index_type: space.sparse_index_type,
                         sparse_dtype_params: space.sparse_dtype_params,
+                        sparse_full_scan_threshold: space.sparse_full_scan_threshold,
+                        memory: space.memory,
                         segment_slots: DEFAULT_SEGMENT_SLOTS,
                     },
                 )

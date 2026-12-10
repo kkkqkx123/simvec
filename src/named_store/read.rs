@@ -18,8 +18,21 @@ impl NamedStore {
         self.spaces
             .iter()
             .map(|(name, meta)| {
-                let space = match meta.kind {
-                    crate::types::VectorKind::Sparse => VectorSpaceConfig::sparse(meta.distance),
+                let mut space = match meta.kind {
+                    crate::types::VectorKind::Sparse => {
+                        let mut sparse =
+                            VectorSpaceConfig::sparse_typed(
+                                meta.distance,
+                                meta.modifier,
+                                meta.sparse_datatype,
+                            )
+                            .with_sparse_index_type(meta.sparse_index_type)
+                            .with_sparse_dtype_params(meta.sparse_dtype_params);
+                        if let Some(threshold) = meta.sparse_full_scan_threshold {
+                            sparse = sparse.with_sparse_full_scan_threshold(threshold);
+                        }
+                        sparse
+                    }
                     crate::types::VectorKind::Multi => VectorSpaceConfig::multi(
                         meta.vector_size,
                         meta.distance,
@@ -27,9 +40,28 @@ impl NamedStore {
                             .unwrap_or_else(|| crate::types::MultiConfig::new(1)),
                     ),
                     crate::types::VectorKind::Dense => {
-                        VectorSpaceConfig::dense(meta.vector_size, meta.distance)
+                        let dtype = self
+                            .dtype_map
+                            .get(name)
+                            .map_or(crate::types::VectorDataType::F32, |(dtype, _)| *dtype);
+                        VectorSpaceConfig::dense_typed(meta.vector_size, meta.distance, dtype)
                     }
                 };
+                if let Some(index) = Some(meta.index.clone()) {
+                    space = match space {
+                        VectorSpaceConfig::Dense { .. } => space.with_index(index),
+                        VectorSpaceConfig::Sparse { .. } => space,
+                    };
+                }
+                if let Some(quant) = meta.quantization.clone() {
+                    space = match space {
+                        VectorSpaceConfig::Dense { .. } => space.with_quantization(quant),
+                        VectorSpaceConfig::Sparse { .. } => space,
+                    };
+                }
+                if let Some(memory) = meta.memory {
+                    space = space.with_memory(memory);
+                }
                 (name.clone(), space)
             })
             .collect()
@@ -384,6 +416,7 @@ impl NamedStore {
                     indices,
                     inner.live_count,
                     filter_cardinality_max,
+                    space.sparse_full_scan_threshold,
                 );
                 if !full_scan {
                     let top_k = offset.saturating_add(limit);

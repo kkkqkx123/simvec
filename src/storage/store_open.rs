@@ -104,12 +104,21 @@ impl CollectionStore {
         if let Some(qc) = &config.quantization_config {
             qc.validate(config.vector_size)?;
         }
+        // Single-space convenience fields win over the map, matching the
+        // engine path: callers may tune dimension or distance without
+        // restating the default space.
+        let mut effective = config.clone();
+        effective.normalize();
         // Reject an element dtype the storage layer cannot serve (`Turbo` has
         // no distance mapping) at creation time instead of on the first write,
         // where the collection would already exist on disk.
-        config.validate_element_types()?;
-        config.validate_quota()?;
-        if config.max_points == Some(0) {
+        effective.validate_element_types()?;
+        effective.validate_kind()?;
+        effective.validate_quota()?;
+        if let Some(strict) = &effective.strict_mode_config {
+            strict.validate()?;
+        }
+        if effective.max_points == Some(0) {
             return Err(VectorSearchError::InvalidConfig(
                 "max_points must be >= 1 when set".to_string(),
             ));
@@ -126,22 +135,25 @@ impl CollectionStore {
 
         let mut meta = Meta::new_with_segment_slots(
             collection,
-            config.vector_size,
-            config.distance,
+            effective.vector_size,
+            effective.distance,
             segment_slots,
         );
         // The tier enum makes cross-tier residue unrepresentable.
-        meta.index = config.index.clone();
+        meta.index = effective.index.clone();
         // Persist quantization config alongside other tier settings.
-        meta.quantization_config = config.quantization_config.clone();
+        meta.quantization_config = effective.quantization_config.clone();
         // Persist the admission cap so it survives reopen.
-        meta.max_points = config.max_points;
-        meta.soft_bytes = config.soft_bytes;
-        meta.max_bytes = config.max_bytes;
+        meta.max_points = effective.max_points;
+        meta.soft_bytes = effective.soft_bytes;
+        meta.max_bytes = effective.max_bytes;
         // Remote-only layout flags round-trip through meta.bin so collection
         // info and re-created requests stay byte-identical with the original.
-        meta.vectors_on_disk = config.vectors_on_disk;
-        meta.storage_hints = config.storage_hints.clone();
+        meta.vectors_on_disk = effective.vectors_on_disk;
+        meta.payload_memory = effective.payload_memory;
+        meta.id_tracker_memory = effective.id_tracker_memory;
+        meta.strict_mode_config = effective.strict_mode_config.clone();
+        meta.storage_hints = effective.storage_hints.clone();
         // The generation manifest is published last, so an interrupted create
         // leaves no partially described serving generation behind.
         let generation = Generation::create(dir)?;
@@ -149,7 +161,7 @@ impl CollectionStore {
         meta.save(&data_dir)?;
         super::segments::write(&data_dir, generation.id(), meta.segment_slots, 0)?;
 
-        let dtype = config
+        let dtype = effective
             .default_space()
             .map_or(crate::types::VectorDataType::F32, |space| space.dtype());
         let dtype_meta = super::vectors::VectorDtypeMeta {
@@ -159,18 +171,18 @@ impl CollectionStore {
         };
         let vectors = Vectors::create_with_dtype(
             &data_dir,
-            config.vector_size,
+            effective.vector_size,
             meta.segment_slots,
             dtype_meta,
         )?;
         let keys = Keys::create(&data_dir, meta.slot_capacity, meta.segment_slots)?;
         // Create quantized storage if requested. Scalar/Binary are ready immediately;
         // Product needs a codebook build before it becomes usable.
-        let quant = if let Some(qc) = &config.quantization_config {
+        let quant = if let Some(qc) = &effective.quantization_config {
             Some(QuantStore::create(
                 &data_dir,
-                config.vector_size,
-                config.distance,
+                effective.vector_size,
+                effective.distance,
                 qc,
                 meta.segment_slots,
                 meta.slot_capacity,

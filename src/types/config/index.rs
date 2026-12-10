@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VectorSearchError};
 
+use super::Memory;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, utoipa::ToSchema)]
 pub enum DistanceMetric {
     #[default]
@@ -36,6 +38,11 @@ pub struct HnswConfig {
     /// keeps hot indexes fully in memory and never spills them to disk.
     #[serde(default)]
     pub on_disk: Option<bool>,
+    /// Memory placement of the graph. Overrides `on_disk` when set.
+    /// Defaults to cached when neither is set. Persisted; the local engine
+    /// keeps hot graphs resident and treats cold as a load hint.
+    #[serde(default)]
+    pub memory: Option<Memory>,
     /// Qdrant-compat field, reserved and not wired locally: per-layer
     /// connection caps are derived from `m` (ground layer `2 * m`).
     #[serde(default)]
@@ -76,6 +83,7 @@ impl Default for HnswConfig {
             full_scan_threshold: None,
             max_indexing_threads: None,
             on_disk: None,
+            memory: None,
             payload_m: None,
             ef_search: 40,
             stale_rebuild_ratio: None,
@@ -132,6 +140,16 @@ impl HnswConfig {
     pub fn with_on_disk(mut self, on_disk: bool) -> Self {
         self.on_disk = Some(on_disk);
         self
+    }
+
+    pub fn with_memory(mut self, memory: Memory) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    /// Effective placement, preferring `memory` over the legacy flag.
+    pub fn memory_placement(&self) -> Memory {
+        Memory::resolve(self.memory, self.on_disk).unwrap_or(Memory::Cached)
     }
 
     pub fn with_payload_m(mut self, payload_m: usize) -> Self {

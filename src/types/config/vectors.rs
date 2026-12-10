@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{CollectionConfig, DistanceMetric, IndexConfig, QuantizationConfig, VectorDataType};
+use super::{
+    CollectionConfig, DistanceMetric, IndexConfig, Memory, QuantizationConfig, VectorDataType,
+};
 
 /// Name of the single vector space in a non-named collection. Named layouts
 /// use their own explicit names; the default name keeps the dense storage and
@@ -149,6 +151,10 @@ pub enum VectorSpaceConfig {
         /// default; sparse and multi spaces reject any quantization.
         #[serde(default)]
         quantization: Option<QuantizationConfig>,
+        /// Memory placement of the vector column. `None` follows the
+        /// engine default; pinned placement is rejected at validation.
+        #[serde(default)]
+        memory: Option<Memory>,
     },
     Sparse {
         distance: DistanceMetric,
@@ -171,6 +177,14 @@ pub enum VectorSpaceConfig {
         /// no systematic quantization offset.
         #[serde(default)]
         dtype_params: SparseDtypeParams,
+        /// Point count below which the planner prefers a full scan over
+        /// posting traversal for this space. `None` uses the engine default.
+        #[serde(default)]
+        full_scan_threshold: Option<usize>,
+        /// Memory placement of the sparse index. `None` follows the engine
+        /// default; all placements are accepted.
+        #[serde(default)]
+        memory: Option<Memory>,
     },
 }
 
@@ -183,6 +197,7 @@ impl VectorSpaceConfig {
             dtype: VectorDataType::F32,
             index: None,
             quantization: None,
+            memory: None,
         }
     }
 
@@ -199,6 +214,7 @@ impl VectorSpaceConfig {
             dtype,
             index: None,
             quantization: None,
+            memory: None,
         }
     }
 
@@ -210,6 +226,7 @@ impl VectorSpaceConfig {
             dtype: VectorDataType::F32,
             index: None,
             quantization: None,
+            memory: None,
         }
     }
 
@@ -220,6 +237,8 @@ impl VectorSpaceConfig {
             datatype: VectorDataType::F32,
             index_type: SparseIndexType::MutableRam,
             dtype_params: SparseDtypeParams::default(),
+            full_scan_threshold: None,
+            memory: None,
         }
     }
 
@@ -235,6 +254,8 @@ impl VectorSpaceConfig {
             datatype,
             index_type: SparseIndexType::MutableRam,
             dtype_params: SparseDtypeParams::default(),
+            full_scan_threshold: None,
+            memory: None,
         }
     }
 
@@ -346,6 +367,28 @@ impl VectorSpaceConfig {
         self
     }
 
+    /// Attach a memory placement to either space kind.
+    pub fn with_memory(mut self, memory: Memory) -> Self {
+        match &mut self {
+            Self::Dense { memory: slot, .. } | Self::Sparse { memory: slot, .. } => {
+                *slot = Some(memory);
+            }
+        }
+        self
+    }
+
+    /// Set the sparse full-scan threshold for a sparse space.
+    pub fn with_sparse_full_scan_threshold(mut self, threshold: usize) -> Self {
+        if let Self::Sparse {
+            full_scan_threshold: slot,
+            ..
+        } = &mut self
+        {
+            *slot = Some(threshold);
+        }
+        self
+    }
+
     /// Per-space ANN tier; sparse spaces have none.
     pub fn index(&self) -> Option<&IndexConfig> {
         match self {
@@ -359,6 +402,24 @@ impl VectorSpaceConfig {
         match self {
             Self::Dense { quantization, .. } => quantization.as_ref(),
             Self::Sparse { .. } => None,
+        }
+    }
+
+    /// Requested memory placement for either space kind.
+    pub fn memory(&self) -> Option<Memory> {
+        match self {
+            Self::Dense { memory, .. } | Self::Sparse { memory, .. } => *memory,
+        }
+    }
+
+    /// Sparse full-scan threshold; dense spaces have none.
+    pub fn sparse_full_scan_threshold(&self) -> Option<usize> {
+        match self {
+            Self::Sparse {
+                full_scan_threshold,
+                ..
+            } => *full_scan_threshold,
+            Self::Dense { .. } => None,
         }
     }
 
@@ -530,5 +591,7 @@ mod tests {
             legacy.sparse_dtype_params(),
             Some(SparseDtypeParams::default())
         );
+        assert_eq!(legacy.sparse_full_scan_threshold(), None);
+        assert_eq!(legacy.memory(), None);
     }
 }

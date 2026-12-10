@@ -33,6 +33,10 @@ impl KindStore {
             .default_space()
             .and_then(|space| space.sparse_dtype_params())
             .unwrap_or_default();
+        let sparse_full_scan_threshold = config
+            .default_space()
+            .and_then(|space| space.sparse_full_scan_threshold());
+        let memory = config.default_space().and_then(|space| space.memory());
         let dtype_params = DtypeParams::default();
         let meta = KindMeta {
             collection: name.to_string(),
@@ -68,6 +72,8 @@ impl KindStore {
                 sparse_datatype,
                 sparse_index_type,
                 sparse_dtype_params,
+                sparse_full_scan_threshold,
+                memory,
                 segment_slots: DEFAULT_SEGMENT_SLOTS,
             },
         );
@@ -115,6 +121,8 @@ impl KindStore {
             sparse_datatype,
             sparse_index_type,
             sparse_dtype_params,
+            sparse_full_scan_threshold,
+            memory,
             max_points: meta.max_points,
             soft_bytes: meta.soft_bytes,
             max_bytes: meta.max_bytes,
@@ -229,6 +237,8 @@ impl KindStore {
             sparse_datatype: space.sparse_datatype,
             sparse_index_type: space.sparse_index_type,
             sparse_dtype_params: space.sparse_dtype_params,
+            sparse_full_scan_threshold: space.sparse_full_scan_threshold,
+            memory: space.memory,
             max_points: manifest.max_points,
             soft_bytes: manifest.soft_bytes,
             max_bytes: manifest.max_bytes,

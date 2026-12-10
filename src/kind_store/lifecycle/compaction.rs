@@ -249,6 +249,8 @@ impl KindStore {
                 sparse_datatype: self.sparse_datatype,
                 sparse_index_type: self.sparse_index_type,
                 sparse_dtype_params: self.sparse_dtype_params,
+                sparse_full_scan_threshold: self.sparse_full_scan_threshold,
+                memory: self.memory,
                 segment_slots: DEFAULT_SEGMENT_SLOTS,
             },
         );

@@ -128,6 +128,10 @@ pub struct KindStore {
     sparse_index_type: crate::types::SparseIndexType,
     /// Affine params for `Uint8` sparse posting weights.
     sparse_dtype_params: crate::types::SparseDtypeParams,
+    /// Sparse full-scan threshold; `None` uses the engine default.
+    sparse_full_scan_threshold: Option<usize>,
+    /// Requested memory placement; `None` follows the engine default.
+    memory: Option<crate::types::Memory>,
     inner: Mutex<Inner>,
     wal: Wal,
     /// Engine-level storage tuning this collection was opened with.

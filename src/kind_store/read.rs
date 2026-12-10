@@ -50,6 +50,16 @@ impl KindStore {
         self.max_vectors_per_point
     }
 
+    /// Sparse full-scan threshold, if configured.
+    pub fn sparse_full_scan_threshold(&self) -> Option<usize> {
+        self.sparse_full_scan_threshold
+    }
+
+    /// Requested memory placement, if configured.
+    pub fn memory(&self) -> Option<crate::types::Memory> {
+        self.memory
+    }
+
     /// Admission cap mirrored from the collection configuration.
     pub fn max_points(&self) -> Option<u64> {
         self.max_points
@@ -293,6 +303,7 @@ impl KindStore {
                 indices,
                 inner.live_count,
                 filter_cardinality_max,
+                self.sparse_full_scan_threshold,
             );
             if !full_scan {
                 let top_k = offset.saturating_add(limit);

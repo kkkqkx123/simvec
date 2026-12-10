@@ -237,3 +237,98 @@ fn test_ivf_config_validate_and_effective_max_probes() {
     assert_eq!(with_cap(None).effective_max_probes(8), 8);
     assert_eq!(with_cap(None).effective_max_probes(0), 1);
 }
+
+#[test]
+fn test_vector_size_upper_bound_rejected() {
+    let mut cfg = CollectionConfig::new(MAX_VECTOR_SIZE, DistanceMetric::Cosine);
+    assert!(cfg.validate_kind().is_ok());
+    cfg.vector_size = MAX_VECTOR_SIZE + 1;
+    cfg.vectors = std::collections::BTreeMap::from([(
+        DEFAULT_VECTOR_NAME.to_string(),
+        VectorSpaceConfig::dense(MAX_VECTOR_SIZE + 1, DistanceMetric::Cosine),
+    )]);
+    assert!(cfg.validate_kind().is_err());
+}
+
+#[test]
+fn test_scalar_quantile_range_tightened() {
+    assert!(QuantizationConfig::scalar(0.5).validate(64).is_ok());
+    assert!(QuantizationConfig::scalar(0.99).validate(64).is_ok());
+    assert!(QuantizationConfig::scalar(0.49).validate(64).is_err());
+    assert!(QuantizationConfig::scalar(0.0).validate(64).is_err());
+}
+
+#[test]
+fn test_sparse_threshold_and_memory_roundtrip() {
+    let space = VectorSpaceConfig::sparse(DistanceMetric::Dot)
+        .with_sparse_full_scan_threshold(1000)
+        .with_memory(Memory::Cached);
+    assert_eq!(space.sparse_full_scan_threshold(), Some(1000));
+    assert_eq!(space.memory(), Some(Memory::Cached));
+    let json = serde_json::to_string(&space).unwrap();
+    let back: VectorSpaceConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, space);
+    let bad = VectorSpaceConfig::sparse(DistanceMetric::Dot).with_sparse_full_scan_threshold(0);
+    let cfg = CollectionConfig::with_named(std::collections::BTreeMap::from([(
+        "s".to_string(),
+        bad,
+    )]));
+    assert!(cfg.validate_kind().is_err());
+}
+
+#[test]
+fn test_dense_pinned_memory_rejected() {
+    let space =
+        VectorSpaceConfig::dense(8, DistanceMetric::Cosine).with_memory(Memory::Pinned);
+    let cfg = CollectionConfig::with_named(std::collections::BTreeMap::from([(
+        "d".to_string(),
+        space,
+    )]));
+    assert!(cfg.validate_kind().is_err());
+    let cfg = CollectionConfig::new(8, DistanceMetric::Cosine)
+        .with_payload_memory(Memory::Pinned);
+    assert!(cfg.validate_kind().is_err());
+}
+
+#[test]
+fn test_memory_resolve_prefers_new_field() {
+    assert_eq!(
+        Memory::resolve(Some(Memory::Cold), Some(true)),
+        Some(Memory::Cold)
+    );
+    assert_eq!(Memory::resolve(None, Some(true)), Some(Memory::Cold));
+    assert_eq!(Memory::resolve(None, Some(false)), Some(Memory::Cached));
+    assert_eq!(Memory::resolve(None, None), None);
+    let hnsw = HnswConfig::default()
+        .with_on_disk(true)
+        .with_memory(Memory::Cached);
+    assert_eq!(hnsw.memory_placement(), Memory::Cached);
+}
+
+#[test]
+fn test_binary_encoding_roundtrip() {
+    let cfg = QuantizationConfig::binary()
+        .with_binary_encoding(BinaryQuantizationEncoding::TwoBits)
+        .with_binary_query_encoding(BinaryQuantizationQueryEncoding::Scalar8Bits)
+        .with_memory(Memory::Cached);
+    assert_eq!(cfg.binary_encoding(), BinaryQuantizationEncoding::TwoBits);
+    assert_eq!(
+        cfg.binary_query_encoding(),
+        BinaryQuantizationQueryEncoding::Scalar8Bits
+    );
+    assert_eq!(cfg.memory_placement(), Some(Memory::Cached));
+    let json = serde_json::to_string(&cfg).unwrap();
+    let back: QuantizationConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, cfg);
+}
+
+#[test]
+fn test_strict_mode_validation() {
+    let mut strict = StrictModeConfig::default();
+    assert!(strict.validate().is_ok());
+    strict.max_query_limit = Some(0);
+    assert!(strict.validate().is_err());
+    strict.max_query_limit = Some(100);
+    strict.search_max_oversampling = Some(f64::NAN);
+    assert!(strict.validate().is_err());
+}

@@ -60,6 +60,8 @@ impl NamedStore {
                             sparse_datatype: config.sparse_datatype().unwrap_or_default(),
                             sparse_index_type: config.sparse_index_type().unwrap_or_default(),
                             sparse_dtype_params: config.sparse_dtype_params().unwrap_or_default(),
+                            sparse_full_scan_threshold: config.sparse_full_scan_threshold(),
+                            memory: config.memory(),
                         },
                     )
                 })
@@ -153,6 +155,8 @@ impl NamedStore {
                         sparse_datatype: space.sparse_datatype,
                         sparse_index_type: space.sparse_index_type,
                         sparse_dtype_params: space.sparse_dtype_params,
+                        sparse_full_scan_threshold: space.sparse_full_scan_threshold,
+                        memory: space.memory,
                     },
                 )
             })

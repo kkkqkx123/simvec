@@ -43,7 +43,7 @@ fn planner_prefers_full_scan_when_df_sum_exceeds_live() {
     // One frequent term with df=100; Σdf = 100 > 2*live = 20.
     let p = postings_with(&[(1, 100)]);
     assert!(
-        !prefer_posting_scan(&p, &[1], 10, None),
+        !prefer_posting_scan(&p, &[1], 10, None, None),
         "fat posting should prefer a full scan"
     );
 }
@@ -52,7 +52,7 @@ fn planner_prefers_full_scan_when_df_sum_exceeds_live() {
 fn planner_prefers_postings_for_rare_terms() {
     let p = postings_with(&[(1, 1), (2, 2)]);
     assert!(
-        prefer_posting_scan(&p, &[1, 2], 1000, None),
+        prefer_posting_scan(&p, &[1, 2], 1000, None, None),
         "rare terms should use postings"
     );
 }
@@ -62,9 +62,16 @@ fn planner_prefers_full_scan_for_selective_filter() {
     // Rare terms would normally take the posting path, but a filter whose
     // cardinality upper bound is below the threshold must force a scan.
     let p = postings_with(&[(1, 1), (2, 2)]);
-    assert!(!prefer_posting_scan(&p, &[1, 2], 1000, Some(42)));
-    assert!(!prefer_posting_scan(&p, &[1, 2], 1000, Some(4999)));
-    assert!(prefer_posting_scan(&p, &[1, 2], 1000, Some(5000)));
+    assert!(!prefer_posting_scan(&p, &[1, 2], 1000, Some(42), None));
+    assert!(!prefer_posting_scan(&p, &[1, 2], 1000, Some(4999), None));
+    assert!(prefer_posting_scan(&p, &[1, 2], 1000, Some(5000), None));
+}
+
+#[test]
+fn planner_honors_per_space_threshold_override() {
+    let p = postings_with(&[(1, 1), (2, 2)]);
+    assert!(!prefer_posting_scan(&p, &[1, 2], 1000, Some(42), Some(100)));
+    assert!(prefer_posting_scan(&p, &[1, 2], 1000, Some(42), Some(40)));
 }
 
 fn sorted_top(scores: Vec<(u32, f32)>, k: usize) -> Vec<(u32, f32)> {

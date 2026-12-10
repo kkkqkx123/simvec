@@ -278,6 +278,15 @@ impl LocalVectorEngine {
         if config.is_named_layout() {
             config.validate_kind()?;
             config.validate_quota()?;
+            if config.payload_memory.is_some()
+                || config.id_tracker_memory.is_some()
+                || config.strict_mode_config.is_some()
+            {
+                return Err(VectorSearchError::InvalidConfig(
+                    "payload/id-tracker/strict governance is dense-only in this version"
+                        .to_string(),
+                ));
+            }
             let spaces = config.vectors.clone();
             let dir = self.root_dir.join(name);
             let store = crate::named_store::NamedStore::create_with_quota(
@@ -329,6 +338,15 @@ impl LocalVectorEngine {
             // with the default `CollectionConfig::new`.
             effective.index = IndexConfig::Flat;
             effective.quantization_config = None;
+            if effective.payload_memory.is_some()
+                || effective.id_tracker_memory.is_some()
+                || effective.strict_mode_config.is_some()
+            {
+                return Err(VectorSearchError::InvalidConfig(
+                    "payload/id-tracker/strict governance is dense-only in this version"
+                        .to_string(),
+                ));
+            }
             let store =
                 crate::kind_store::KindStore::create(&dir, name, &effective, &self.storage)?;
             self.stores
@@ -487,6 +505,21 @@ impl LocalVectorEngine {
             config.max_points = store.max_points();
             config.soft_bytes = store.soft_bytes();
             config.max_bytes = store.max_bytes();
+            if let Some(space) = config
+                .vectors
+                .get_mut(crate::types::DEFAULT_VECTOR_NAME)
+            {
+                let old =
+                    std::mem::replace(space, crate::types::VectorSpaceConfig::sparse(store.distance()));
+                let mut updated = old;
+                if let Some(threshold) = store.sparse_full_scan_threshold() {
+                    updated = updated.with_sparse_full_scan_threshold(threshold);
+                }
+                if let Some(memory) = store.memory() {
+                    updated = updated.with_memory(memory);
+                }
+                *space = updated;
+            }
             return Ok(Some(config));
         }
         let Some(store) = self.handle(name).and_then(|h| h.as_dense().cloned()) else {
@@ -500,6 +533,9 @@ impl LocalVectorEngine {
         config.soft_bytes = meta.soft_bytes;
         config.max_bytes = meta.max_bytes;
         config.vectors_on_disk = meta.vectors_on_disk;
+        config.payload_memory = meta.payload_memory;
+        config.id_tracker_memory = meta.id_tracker_memory;
+        config.strict_mode_config = meta.strict_mode_config.clone();
         config.storage_hints = meta.storage_hints.clone();
         Ok(Some(config))
     }
@@ -551,6 +587,21 @@ impl LocalVectorEngine {
             config.max_points = store.max_points();
             config.soft_bytes = store.soft_bytes();
             config.max_bytes = store.max_bytes();
+            if let Some(space) = config
+                .vectors
+                .get_mut(crate::types::DEFAULT_VECTOR_NAME)
+            {
+                let old =
+                    std::mem::replace(space, crate::types::VectorSpaceConfig::sparse(store.distance()));
+                let mut updated = old;
+                if let Some(threshold) = store.sparse_full_scan_threshold() {
+                    updated = updated.with_sparse_full_scan_threshold(threshold);
+                }
+                if let Some(memory) = store.memory() {
+                    updated = updated.with_memory(memory);
+                }
+                *space = updated;
+            }
             let used = store.memory_bytes();
             let quota_used = used.saturating_add(store.quota_used_bytes());
             let soft_hit = store.soft_bytes().is_some_and(|soft| quota_used > soft);
@@ -587,6 +638,9 @@ impl LocalVectorEngine {
         config.soft_bytes = meta.soft_bytes;
         config.max_bytes = meta.max_bytes;
         config.vectors_on_disk = meta.vectors_on_disk;
+        config.payload_memory = meta.payload_memory;
+        config.id_tracker_memory = meta.id_tracker_memory;
+        config.strict_mode_config = meta.strict_mode_config.clone();
         config.storage_hints = meta.storage_hints.clone();
         let used = store.memory_estimate();
         let soft_hit = meta.soft_bytes.is_some_and(|soft| used > soft);

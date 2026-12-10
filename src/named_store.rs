@@ -130,6 +130,12 @@ struct NamedSpaceMeta {
     /// Affine params for `Uint8` sparse posting weights.
     #[serde(default)]
     sparse_dtype_params: crate::types::SparseDtypeParams,
+    /// Sparse full-scan threshold; `None` uses the engine default.
+    #[serde(default)]
+    sparse_full_scan_threshold: Option<usize>,
+    /// Requested memory placement; `None` follows the engine default.
+    #[serde(default)]
+    memory: Option<crate::types::Memory>,
 }
 
 /// One checkpointed point. The vector map is referenced through `blob`: the

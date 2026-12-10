@@ -4,19 +4,28 @@ use crate::error::{Result, VectorSearchError};
 
 mod dtype;
 mod index;
+mod memory;
 mod quantization;
 mod remote_hints;
 mod storage;
+mod strict;
 mod vectors;
 
 pub use self::dtype::*;
 pub use self::index::*;
+pub use self::memory::*;
 pub use self::quantization::*;
 pub use self::remote_hints::*;
 pub use self::storage::*;
+pub use self::strict::*;
 pub use self::vectors::*;
 
 pub type CollectionName = String;
+
+/// Largest dense dimension accepted at creation. Matches the remote
+/// service upper bound so oversized configs fail fast instead of
+/// allocating an unusable segment.
+pub const MAX_VECTOR_SIZE: usize = 65536;
 
 /// Byte quota pair for collection creation: crossing the soft limit only
 /// warns and degrades background work, while growth past the hard limit
@@ -73,6 +82,18 @@ pub struct CollectionConfig {
     /// can be described with the same type.
     #[serde(default)]
     pub vectors_on_disk: Option<bool>,
+    /// Memory placement of the payload store. Overrides `on_disk_payload`
+    /// when set; pinned placement is rejected.
+    #[serde(default)]
+    pub payload_memory: Option<Memory>,
+    /// Memory placement of the point id mapping. No placement restriction.
+    #[serde(default)]
+    pub id_tracker_memory: Option<Memory>,
+    /// Query governance (limits and strict-mode caps). Point and byte
+    /// quotas stay enforced through admission; other fields persist and
+    /// surface in collection info.
+    #[serde(default)]
+    pub strict_mode_config: Option<StrictModeConfig>,
     /// Remote storage-engine hints (optimizers, WAL, strict mode). The local
     /// engine persists but never acts on them.
     #[serde(default)]
@@ -100,6 +121,9 @@ impl CollectionConfig {
             soft_bytes: None,
             max_bytes: None,
             vectors_on_disk: None,
+            payload_memory: None,
+            id_tracker_memory: None,
+            strict_mode_config: None,
             storage_hints: None,
         }
     }
@@ -184,9 +208,20 @@ impl CollectionConfig {
                             "space {name:?} vector_size must be >= 1"
                         )));
                     }
+                    if *vector_size > MAX_VECTOR_SIZE {
+                        return Err(VectorSearchError::InvalidConfig(format!(
+                            "space {name:?} vector_size {} exceeds maximum {MAX_VECTOR_SIZE}",
+                            *vector_size
+                        )));
+                    }
                     dtype.validate_metric(*distance).map_err(|e| {
                         VectorSearchError::InvalidConfig(format!("space {name:?}: {e}"))
                     })?;
+                    if let Some(memory) = space.memory() {
+                        validate_dense_vector_memory(&memory).map_err(|e| {
+                            VectorSearchError::InvalidConfig(format!("space {name:?}: {e}"))
+                        })?;
+                    }
                     if let Some(multi) = multi_config {
                         if multi.max_vectors_per_point == 0 {
                             return Err(VectorSearchError::InvalidConfig(format!(
@@ -211,6 +246,11 @@ impl CollectionConfig {
                         return Err(VectorSearchError::InvalidConfig(format!(
                             "space {name:?}: sparse datatype {} has no weight mapping",
                             datatype.as_name()
+                        )));
+                    }
+                    if space.sparse_full_scan_threshold().is_some_and(|v| v == 0) {
+                        return Err(VectorSearchError::InvalidConfig(format!(
+                            "space {name:?} sparse full_scan_threshold must be >= 1 when set"
                         )));
                     }
                 }
@@ -257,6 +297,12 @@ impl CollectionConfig {
                     ));
                 }
             }
+        }
+        if let Some(memory) = self.payload_memory {
+            validate_payload_memory(&memory)?;
+        }
+        if let Some(strict) = &self.strict_mode_config {
+            strict.validate()?;
         }
         Ok(())
     }
@@ -344,6 +390,35 @@ impl CollectionConfig {
     pub fn with_vectors_on_disk(mut self, vectors_on_disk: bool) -> Self {
         self.vectors_on_disk = Some(vectors_on_disk);
         self
+    }
+
+    /// Set payload memory placement.
+    pub fn with_payload_memory(mut self, memory: Memory) -> Self {
+        self.payload_memory = Some(memory);
+        self
+    }
+
+    /// Set id-tracker memory placement.
+    pub fn with_id_tracker_memory(mut self, memory: Memory) -> Self {
+        self.id_tracker_memory = Some(memory);
+        self
+    }
+
+    /// Attach query governance.
+    pub fn with_strict_mode(mut self, strict: StrictModeConfig) -> Self {
+        self.strict_mode_config = Some(strict);
+        self
+    }
+
+    /// Effective payload placement, preferring the new field over the
+    /// legacy on-disk flag and defaulting to cold storage.
+    pub fn payload_memory_placement(&self) -> Memory {
+        Memory::resolve(self.payload_memory, self.on_disk_payload).unwrap_or(Memory::Cold)
+    }
+
+    /// Requested id-tracker placement, if configured.
+    pub fn id_tracker_memory_placement(&self) -> Option<Memory> {
+        Memory::resolve_heap(self.id_tracker_memory, None)
     }
 
     /// Attach remote storage-engine hints.

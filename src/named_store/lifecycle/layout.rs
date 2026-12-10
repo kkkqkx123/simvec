@@ -149,6 +149,8 @@ pub(super) fn build_space_meta(
                     sparse_datatype: config.sparse_datatype().unwrap_or_default(),
                     sparse_index_type: config.sparse_index_type().unwrap_or_default(),
                     sparse_dtype_params: config.sparse_dtype_params().unwrap_or_default(),
+                    sparse_full_scan_threshold: config.sparse_full_scan_threshold(),
+                    memory: config.memory(),
                     segment_slots: DEFAULT_SEGMENT_SLOTS,
                 },
             )

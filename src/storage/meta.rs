@@ -21,7 +21,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VectorSearchError};
-use crate::types::{DistanceMetric, IndexConfig, QuantizationConfig, StorageHints};
+use crate::types::{
+    DistanceMetric, IndexConfig, Memory, QuantizationConfig, StorageHints, StrictModeConfig,
+};
 
 /// On-disk format version written into `meta.bin`.
 ///
@@ -103,6 +105,15 @@ pub struct Meta {
     /// `CollectionConfig::vectors_on_disk`). Remote-backend metadata only.
     #[serde(default)]
     pub vectors_on_disk: Option<bool>,
+    /// Payload memory placement; `None` follows the engine default.
+    #[serde(default)]
+    pub payload_memory: Option<Memory>,
+    /// Id-tracker memory placement; `None` uses the deployment default.
+    #[serde(default)]
+    pub id_tracker_memory: Option<Memory>,
+    /// Query governance; persisted for collection info round-trips.
+    #[serde(default)]
+    pub strict_mode_config: Option<StrictModeConfig>,
     /// Remote storage-engine hints (see `CollectionConfig::storage_hints`).
     #[serde(default)]
     pub storage_hints: Option<StorageHints>,
@@ -142,6 +153,9 @@ impl Meta {
             soft_bytes: None,
             max_bytes: None,
             vectors_on_disk: None,
+            payload_memory: None,
+            id_tracker_memory: None,
+            strict_mode_config: None,
             storage_hints: None,
             created_at: Utc::now().timestamp(),
         }

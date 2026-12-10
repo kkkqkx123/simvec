@@ -50,6 +50,11 @@ pub struct OptimizersHints {
     /// Optimizer threads; `Some(0)` means the server picks.
     #[serde(default)]
     pub max_optimization_threads: Option<u64>,
+    /// When enabled, oversized unoptimized segments hold new points out of
+    /// search until optimized. Persisted as a hint; the local engine keeps
+    /// all writes visible and never defers points.
+    #[serde(default)]
+    pub prevent_unoptimized: Option<bool>,
 }
 
 /// Write-ahead log hints.
@@ -61,4 +66,8 @@ pub struct WalHints {
     /// How many segments to keep ahead of the current one.
     #[serde(default)]
     pub wal_segments_ahead: Option<u64>,
+    /// Closed segments retained for replication catch-up. Single-file WAL
+    /// keeps no closed segments; carried for remote compatibility.
+    #[serde(default)]
+    pub wal_retain_closed: Option<u64>,
 }

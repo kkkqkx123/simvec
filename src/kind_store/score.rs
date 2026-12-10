@@ -282,11 +282,16 @@ pub(crate) fn sparse_candidate_scores_pruned(
 /// accumulation more expensive than one filtered pass over the live set.
 /// The verdict only chooses an execution path — every path applies the full
 /// filter to each candidate.
+/// Default point count below which the planner prefers a full scan over
+/// posting traversal when no per-space threshold is configured.
+pub(crate) const DEFAULT_SPARSE_FULL_SCAN_THRESHOLD: usize = 5000;
+
 pub(crate) fn prefer_posting_scan(
     postings: &Postings,
     indices: &[u32],
     live: u64,
     filter_cardinality_max: Option<usize>,
+    full_scan_threshold: Option<usize>,
 ) -> bool {
     // An empty query has no posting hits at all; taking the posting path
     // yields an empty candidate set instead of a full scan of zero scores.
@@ -297,8 +302,8 @@ pub(crate) fn prefer_posting_scan(
     // directly is cheaper than walking posting lists that ignore the filter
     // and re-testing each hit. Qdrant uses a full-scan threshold on the
     // cardinality upper bound; we mirror that with the same default.
-    const FULL_SCAN_THRESHOLD: usize = 5000;
-    if filter_cardinality_max.is_some_and(|max| max < FULL_SCAN_THRESHOLD) {
+    let full_scan_threshold = full_scan_threshold.unwrap_or(DEFAULT_SPARSE_FULL_SCAN_THRESHOLD);
+    if filter_cardinality_max.is_some_and(|max| max < full_scan_threshold) {
         return false;
     }
     // Cost of the posting path scales with the total postings visited across
