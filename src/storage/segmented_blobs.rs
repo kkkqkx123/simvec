@@ -31,8 +31,9 @@ use crate::types::{VectorData, VectorView};
 
 use super::point_blobs::{decode_vector, BlobRef};
 
-/// Default logical capacity of one segment (64 MiB), matching the WAL segment
-/// size so a segment is a meaningful checkpoint/compaction unit.
+/// Default logical capacity of one segment (64 MiB). Logical only: files
+/// grow in small chunks and are trimmed back on sync, so this does not
+/// preallocate apparent size the way the WAL and payload pages do.
 pub(crate) const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// How much a segment file grows by when an append does not fit the mapping.

@@ -1,6 +1,6 @@
 //! mmap-backed data pages for the payload store.
 //!
-//! Each page is a fixed-size file (default 32 MiB) holding payload data
+//! Each page is a fixed-size file (default 4 MiB) holding payload data
 //! across contiguous 128-byte blocks. Pages are memory-mapped for fast
 //! reads and written through a `File` handle.
 //!

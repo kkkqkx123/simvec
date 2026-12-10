@@ -12,7 +12,7 @@
 //! ├── tracker.bin     — slot → ValuePointer mapping
 //! ├── tracker.journal.bin — changes since the last tracker.bin publication
 //! ├── bitmask.bin     — block usage bitmap (1 = used, 0 = free)
-//! ├── page_0000.bin   — 32 MB data page (256K × 128 B blocks)
+//! ├── page_0000.bin   — 4 MB data page (32K × 128 B blocks)
 //! ├── page_0001.bin
 //! └── ...
 //! ```
@@ -62,8 +62,8 @@ const CODEC_LZ4: u8 = 1;
 /// Default block size: 128 bytes.
 pub const DEFAULT_BLOCK_SIZE: usize = 128;
 
-/// Default page size: 32 MiB (256K blocks of 128 B each).
-pub const DEFAULT_PAGE_SIZE: usize = 32 * 1024 * 1024;
+/// Default page size: 4 MiB (32K blocks of 128 B each).
+pub const DEFAULT_PAGE_SIZE: usize = 4 * 1024 * 1024;
 
 /// Configuration for the payload store.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

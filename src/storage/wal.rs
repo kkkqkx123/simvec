@@ -56,9 +56,10 @@ use ack::read_ack;
 use file::OpenedLog;
 
 /// Initial log capacity (and growth step). Not persisted: changing it
-/// applies to the next growth or compaction only. Kept under its historical
-/// name so the storage configuration stays stable.
-pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+/// applies to the next growth or compaction only. Small enough that an
+/// empty collection does not carry tens of megabytes of apparent size;
+/// large writes still grow on demand and checkpoint at the byte threshold.
+pub const DEFAULT_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Maximum accepted single-record size (guards against corrupt length fields).
 const MAX_RECORD_LEN: u32 = 512 * 1024 * 1024;
