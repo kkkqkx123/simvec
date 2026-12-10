@@ -10,8 +10,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VectorSearchError};
 
-use super::DistanceMetric;
-
 /// On-disk element encoding of a vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum VectorDataType {
@@ -24,9 +22,6 @@ pub enum VectorDataType {
     Uint8,
     /// Packed 1-bit values mapped to {-1, +1} for scoring.
     Binary,
-    /// Turbo (experimental) encoding; rejected unless the metric mapping is
-    /// explicit. Currently no metric qualifies, so it is always rejected.
-    Turbo,
 }
 
 impl VectorDataType {
@@ -36,7 +31,6 @@ impl VectorDataType {
             Self::F16 => "f16",
             Self::Uint8 => "uint8",
             Self::Binary => "binary",
-            Self::Turbo => "turbo",
         }
     }
 
@@ -47,20 +41,6 @@ impl VectorDataType {
             Self::F16 => 1,
             Self::Uint8 => 2,
             Self::Binary => 3,
-            Self::Turbo => 4,
-        }
-    }
-
-    pub fn from_tag(tag: u8) -> Result<Self> {
-        match tag {
-            0 => Ok(Self::F32),
-            1 => Ok(Self::F16),
-            2 => Ok(Self::Uint8),
-            3 => Ok(Self::Binary),
-            4 => Ok(Self::Turbo),
-            _ => Err(VectorSearchError::CorruptData(format!(
-                "unknown vector data type tag {tag}"
-            ))),
         }
     }
 
@@ -72,25 +52,18 @@ impl VectorDataType {
             Self::F16 => 2,
             Self::Uint8 => 1,
             Self::Binary => 0,
-            Self::Turbo => 0,
         }
     }
 
-    /// Validate that this dtype can be scored with `metric`. Quantized and
-    /// binary encodings map cleanly onto dot/cosine/euclid; turbo has no
-    /// defined mapping yet and is always rejected at creation.
-    pub fn validate_metric(self, metric: DistanceMetric) -> Result<()> {
-        match self {
-            Self::F32 | Self::F16 => Ok(()),
-            Self::Uint8 | Self::Binary => match metric {
-                DistanceMetric::Dot
-                | DistanceMetric::Cosine
-                | DistanceMetric::Euclid
-                | DistanceMetric::Manhattan => Ok(()),
-            },
-            Self::Turbo => Err(VectorSearchError::InvalidConfig(
-                "turbo vectors have no defined distance mapping".to_string(),
-            )),
+    pub fn from_tag(tag: u8) -> Result<Self> {
+        match tag {
+            0 => Ok(Self::F32),
+            1 => Ok(Self::F16),
+            2 => Ok(Self::Uint8),
+            3 => Ok(Self::Binary),
+            _ => Err(VectorSearchError::CorruptData(format!(
+                "unknown vector data type tag {tag}"
+            ))),
         }
     }
 }

@@ -3,7 +3,7 @@
 //!
 //! A pin is a live guard over a version. While any guard is alive, the
 //! effective acknowledge water mark must not advance past the lowest pinned
-//! version. Snapshots and remote copies register a pin before capturing files
+//! version. Snapshots register a pin before capturing files
 //! and release it afterwards, so a concurrent checkpoint cannot unlink the
 //! segments they are still reading.
 

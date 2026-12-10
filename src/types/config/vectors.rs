@@ -40,8 +40,7 @@ impl VectorKind {
 ///
 /// `None` keeps raw query weights (historical behaviour). `Idf` multiplies
 /// each query weight by `ln((n - df + 0.5) / (df + 0.5) + 1)`, where `n` is
-/// the live point count and `df` the term's document frequency. This mirrors
-/// Qdrant's `Modifier::Idf` and, like it, changes **only** the query side;
+/// the live point count and `df` the term's document frequency. Only the query side changes;
 /// stored posting weights and sparse norms stay untouched so cosine scoring
 /// remains consistent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

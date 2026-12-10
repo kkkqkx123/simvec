@@ -203,10 +203,8 @@ pub enum CollectionStatus {
     Grey,
 }
 
-/// Metadata describing a registered vector index.
-///
-/// Shared between the local engine and the qdrant client so the sync layer can
-/// track logical indexes without depending on the transport-specific crate.
+/// Metadata describing a registered vector index: name, config, creation
+/// time and point counts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexMetadata {
     pub name: String,
@@ -288,9 +286,7 @@ pub struct DeleteResult {
     pub operation_id: Option<u64>,
     /// Best-effort estimate of the number of deleted points.
     ///
-    /// The local engine reports exact counts. Remote backends report the
-    /// requested batch size once the server acknowledges completion, and a
-    /// status-only estimate (1/0) for filter deletes; callers must not rely
-    /// on this value for accounting.
+    /// The engine reports exact counts; callers must not rely on this value
+    /// for accounting.
     pub deleted_count: u64,
 }

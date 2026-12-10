@@ -202,7 +202,7 @@ impl Default for ValuesCountCondition {
     }
 }
 
-/// Top-level payload filter with Qdrant-style clause groups.
+/// Top-level payload filter with must/should/must_not clause groups.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[schema(no_recursion)]
 pub struct VectorFilter {

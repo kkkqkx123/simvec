@@ -2,16 +2,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VectorSearchError};
 
-use super::Memory;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, utoipa::ToSchema)]
 pub enum DistanceMetric {
     #[default]
     Cosine,
     Euclid,
     Dot,
-    /// Manhattan distance (`Σ|a-b|`). Supported by both the local engine
-    /// and the remote Qdrant backend.
+    /// Manhattan distance (`Σ|a-b|`).
     Manhattan,
 }
 
@@ -26,9 +23,7 @@ pub struct HnswConfig {
     /// index build time.
     pub ef_construct: usize,
     /// Live-point threshold above which an exact-scan collection is promoted
-    /// to a published graph. `None` = engine default. Counted in live points;
-    /// the reference service counts the same knob in kilobytes, so values
-    /// copied across backends need unit conversion.
+    /// to a published graph. `None` = engine default. Counted in live points.
     pub full_scan_threshold: Option<usize>,
     /// Build parallelism for local graph builds. `None`/0 = sequential
     /// insertion on the global rayon pool; 1 = sequential on a dedicated
@@ -36,27 +31,8 @@ pub struct HnswConfig {
     /// into the shared graph concurrently (nondeterministic topology, same
     /// recall invariants).
     pub max_indexing_threads: Option<usize>,
-    /// Qdrant-compat field, reserved and not wired locally: the local engine
-    /// keeps hot indexes fully in memory and never spills them to disk.
-    #[serde(default)]
-    pub on_disk: Option<bool>,
-    /// Memory placement of the graph. Overrides `on_disk` when set.
-    /// Defaults to cached when neither is set. Persisted; the local engine
-    /// keeps hot graphs resident and treats cold as a load hint.
-    #[serde(default)]
-    pub memory: Option<Memory>,
-    /// Qdrant-compat field, reserved and not wired locally: per-layer
-    /// connection caps are derived from `m` (ground layer `2 * m`).
-    #[serde(default)]
-    pub payload_m: Option<usize>,
-    /// Qdrant-compat field, reserved and not wired locally: graph files
-    /// store topology only and distances always resolve through the
-    /// authoritative vector columns. Persisted so configurations round-trip.
-    #[serde(default)]
-    pub inline_storage: Option<bool>,
     /// Default `ef` for layer-0 graph search when a query leaves
-    /// `SearchMode::KNN.ef_search` unset. Local engine only; remote backends
-    /// apply their server-side default.
+    /// `SearchMode::KNN.ef_search` unset.
     #[serde(default = "default_hnsw_ef_search")]
     pub ef_search: usize,
     /// Staleness rebuild trigger: when the ratio of overwrite upserts since
@@ -89,10 +65,6 @@ impl Default for HnswConfig {
             ef_construct: 100,
             full_scan_threshold: None,
             max_indexing_threads: None,
-            on_disk: None,
-            memory: None,
-            payload_m: None,
-            inline_storage: None,
             ef_search: 40,
             stale_rebuild_ratio: None,
             iterative_max_rounds: None,
@@ -145,31 +117,6 @@ impl HnswConfig {
         self
     }
 
-    pub fn with_on_disk(mut self, on_disk: bool) -> Self {
-        self.on_disk = Some(on_disk);
-        self
-    }
-
-    pub fn with_memory(mut self, memory: Memory) -> Self {
-        self.memory = Some(memory);
-        self
-    }
-
-    /// Effective placement, preferring `memory` over the legacy flag.
-    pub fn memory_placement(&self) -> Memory {
-        Memory::resolve(self.memory, self.on_disk).unwrap_or(Memory::Cached)
-    }
-
-    pub fn with_payload_m(mut self, payload_m: usize) -> Self {
-        self.payload_m = Some(payload_m);
-        self
-    }
-
-    pub fn with_inline_storage(mut self, inline_storage: bool) -> Self {
-        self.inline_storage = Some(inline_storage);
-        self
-    }
-
     pub fn with_ef_search(mut self, ef_search: usize) -> Self {
         self.ef_search = ef_search;
         self
@@ -193,9 +140,8 @@ impl HnswConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum IndexType {
-    /// Default local ANN tier. Mirrors Qdrant's primary index so the local
-    /// engine and remote backends expose the same knobs (`m`,
-    /// `ef_construct`, per-query `ef_search`) and comparable behavior.
+    /// Default local ANN tier. The primary index; exposes `m`,
+    /// `ef_construct` and per-query `ef_search` with comparable behavior.
     #[default]
     HNSW,
     /// Exact scan only; no ANN structure is built or consulted.
@@ -309,6 +255,11 @@ impl IvfConfig {
     /// Validate the probe-widening bound. Kept separate from the HNSW
     /// validator so each tier's creation path checks only its own knobs.
     pub fn validate(&self) -> Result<()> {
+        if self.lists.is_some_and(|l| l == 0) {
+            return Err(VectorSearchError::InvalidConfig(
+                "ivf lists must be >= 1 when set".to_string(),
+            ));
+        }
         if self.max_probes.is_some_and(|p| p == 0) {
             return Err(VectorSearchError::InvalidConfig(
                 "ivf max_probes must be >= 1 when set".to_string(),

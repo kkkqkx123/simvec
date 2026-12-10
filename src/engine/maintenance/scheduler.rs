@@ -411,7 +411,7 @@ pub(super) fn sweep_ivf(
 }
 
 /// HNSW maintenance: promote from exact scan once the collection outgrows
-/// `full_scan_threshold` (Qdrant semantics: automatic, no separate switch);
+/// `full_scan_threshold` (automatic, no separate switch);
 /// keep a published graph fresh by scheduling rebuilds while pending slots
 /// remain, or when overwrite-driven staleness crosses
 /// `HnswConfig::stale_rebuild_ratio`. Overwrite upserts keep the node's old

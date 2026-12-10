@@ -11,10 +11,10 @@ use crate::types::{
 // Unified async VectorEngine trait
 // ---------------------------------------------------------------------------
 //
-// Both the local (in-process) engine and the remote Qdrant client implement
-// this trait. Callers in the sync layer talk exclusively through this
-// interface via a trait object (`Arc<dyn VectorEngine>`), eliminating the
-// previous enum-dispatch boilerplate.
+// The local (in-process) engine implements this trait. Callers talk
+// exclusively through this interface via a trait object
+// (`Arc<dyn VectorEngine>`), eliminating the previous enum-dispatch
+// boilerplate.
 //
 // The local engine is synchronous; its implementation wraps each call in
 // `tokio::task::spawn_blocking` so that blocking I/O / CPU work never
@@ -26,9 +26,8 @@ use futures::Stream;
 
 /// Asynchronous vector engine abstraction.
 ///
-/// Implementors must be `Send + Sync + Debug`.  The local engine runs
-/// synchronously through `block_in_place`; remote engines execute
-/// directly against the network.
+/// Implementors must be `Send + Sync + Debug`. The engine runs its calls
+/// synchronously through `block_in_place`.
 #[async_trait]
 pub trait VectorEngine: Send + Sync + std::fmt::Debug {
     /// Human-readable engine name (used for logging and health checks).
@@ -54,7 +53,7 @@ pub trait VectorEngine: Send + Sync + std::fmt::Debug {
         false
     }
 
-    /// Whether the engine is currently unavailable (e.g. disabled Qdrant).
+    /// Whether the engine is currently unavailable.
     fn is_disabled(&self) -> bool {
         false
     }
@@ -178,8 +177,7 @@ pub trait VectorEngine: Send + Sync + std::fmt::Debug {
     /// Streaming search: yields results one by one as a stream.
     ///
     /// Default implementation executes a full search and streams the
-    /// buffered results. Remote engines may override with a true gRPC
-    /// streaming implementation. The stream is boxed to keep the trait
+    /// buffered results. The stream is boxed to keep the trait
     /// object-safe.
     async fn search_stream(
         &self,

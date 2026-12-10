@@ -1,6 +1,6 @@
 //! Pluggable read access to f32 vectors for ANN graph traversal.
 //!
-//! Mirrors qdrant's `VectorStorageRead`: the graph stores only topology, and
+//! The graph stores only topology, and
 //! the vectors are borrowed from an authoritative source at query/build time.
 //! This decouples `HnswIndex` from the dense `vectors.bin` mmap layout so a
 //! named dense space can serve graph probes straight from its authoritative

@@ -1,7 +1,6 @@
 //! ANN index tiers for the local engine.
 //!
-//! [`HnswIndex`] is the default tier: incremental inserts, no retraining,
-//! and the same algorithm/knob surface as Qdrant. [`IvfIndex`] is the bulk
+//! [`HnswIndex`] is the default tier: incremental inserts, no retraining. [`IvfIndex`] is the bulk
 //! alternative with cluster-based pruning. Both are derived structures over
 //! `vectors.bin`: they can be dropped and rebuilt at any time without
 //! affecting correctness.

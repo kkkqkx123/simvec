@@ -117,11 +117,6 @@ pub fn decode_typed_into(
         VectorDataType::F16 => dim.saturating_mul(2),
         VectorDataType::Uint8 => dim,
         VectorDataType::Binary => dim.div_ceil(8),
-        VectorDataType::Turbo => {
-            return Err(VectorSearchError::InvalidConfig(
-                "turbo vectors have no defined encoding".to_string(),
-            ));
-        }
     };
     if bytes.len() != expected {
         return Err(VectorSearchError::CorruptData(format!(
@@ -166,7 +161,6 @@ pub fn decode_typed_into(
                 out.push(if bit == 1 { 1.0 } else { -1.0 });
             }
         }
-        VectorDataType::Turbo => unreachable!("validated above"),
     }
     Ok(())
 }
@@ -230,9 +224,6 @@ pub fn encode_typed(values: &[f32], dtype: VectorDataType, params: QuantParams) 
             }
             Ok(out)
         }
-        VectorDataType::Turbo => Err(VectorSearchError::InvalidConfig(
-            "turbo vectors have no defined encoding".to_string(),
-        )),
     }
 }
 

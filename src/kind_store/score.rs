@@ -7,7 +7,7 @@ use crate::types::{DistanceMetric, SparseModifier, VectorData, VectorView};
 
 /// Multiply each query weight by its inverse document frequency.
 ///
-/// Uses Qdrant's smoothed formula `ln((n - df + 0.5)/(df + 0.5) + 1)` with
+/// Uses the smoothed formula `ln((n - df + 0.5)/(df + 0.5) + 1)` with
 /// `n = live` and `df` from the posting index. Only the query side changes:
 /// stored posting weights and sparse norms are left untouched, so cosine
 /// scoring stays internally consistent (the query norm is computed from the
@@ -174,7 +174,7 @@ impl Ord for ScoreKey {
 ///   traversal stops.
 /// - **Negative weights**: the bound is not monotone (a negative weight makes
 ///   the largest stored weight the *worst* contribution), so pruning is
-///   disabled, matching Qdrant.
+///   disabled.
 /// - **Cosine**: the score divides by the stored norm, so a single weight
 ///   bound no longer bounds the score. Disabled; enabling it first needs a
 ///   scale conversion plus a point-by-point proof against the exact path.
@@ -300,8 +300,8 @@ pub(crate) fn prefer_posting_scan(
     }
     // A high-selectivity filter leaves very few candidates. Scanning those
     // directly is cheaper than walking posting lists that ignore the filter
-    // and re-testing each hit. Qdrant uses a full-scan threshold on the
-    // cardinality upper bound; we mirror that with the same default.
+    // and re-testing each hit. A full-scan threshold on the cardinality
+    // upper bound guards the posting path, with the same default.
     let full_scan_threshold = full_scan_threshold.unwrap_or(DEFAULT_SPARSE_FULL_SCAN_THRESHOLD);
     if filter_cardinality_max.is_some_and(|max| max < full_scan_threshold) {
         return false;
@@ -480,7 +480,7 @@ fn max_sim_with_norms(
 
 /// Per-query preprocessed state for Multi (MaxSim) scoring.
 ///
-/// Mirrors Qdrant's `TMetric::preprocess`: the invariant query-side work (the
+/// The invariant query-side work (the
 /// L2 norm of each query sub-vector under Cosine) is computed exactly once in
 /// [`MultiQueryScorer::new`] and reused for every candidate point. Exact /
 /// ANN-candidate rescoring share one scorer, so the query norm is never

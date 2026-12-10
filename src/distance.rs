@@ -89,7 +89,7 @@ pub fn query_norm_for_search(metric: DistanceMetric, query: &[f32]) -> Option<f3
     }
 }
 
-/// Convert an internal distance to the Qdrant-compatible output score.
+/// Convert an internal distance to the output score (higher is better).
 pub fn to_score(metric: DistanceMetric, dist: f32) -> f32 {
     match metric {
         DistanceMetric::Euclid | DistanceMetric::Manhattan => 1.0 / (1.0 + dist.sqrt()),

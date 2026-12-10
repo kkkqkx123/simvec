@@ -20,13 +20,9 @@ fn test_hnsw_config_new() {
 fn test_hnsw_config_builder() {
     let cfg = HnswConfig::new(16, 100)
         .with_full_scan_threshold(10000)
-        .with_max_indexing_threads(4)
-        .with_on_disk(true)
-        .with_payload_m(8);
+        .with_max_indexing_threads(4);
     assert_eq!(cfg.full_scan_threshold, Some(10000));
     assert_eq!(cfg.max_indexing_threads, Some(4));
-    assert_eq!(cfg.on_disk, Some(true));
-    assert_eq!(cfg.payload_m, Some(8));
 }
 
 #[test]
@@ -68,17 +64,6 @@ fn test_quantization_config_binary() {
     match cfg.quant_type {
         QuantizationType::Binary { .. } => {}
         _ => panic!("expected Binary"),
-    }
-}
-
-#[test]
-fn test_quantization_config_with_always_ram() {
-    let cfg = QuantizationConfig::scalar(0.5).with_always_ram(false);
-    match cfg.quant_type {
-        QuantizationType::Scalar { always_ram, .. } => {
-            assert_eq!(always_ram, Some(false));
-        }
-        _ => panic!("expected Scalar"),
     }
 }
 
@@ -138,18 +123,6 @@ fn test_collection_config_with_quantization() {
     let q = QuantizationConfig::scalar(0.99);
     let cfg = CollectionConfig::new(1536, DistanceMetric::Cosine).with_quantization(q);
     assert!(cfg.quantization_config.is_some());
-}
-
-#[test]
-fn test_collection_config_with_shard_number() {
-    let cfg = CollectionConfig::new(768, DistanceMetric::Cosine).with_shard_number(2);
-    assert_eq!(cfg.shard_number, Some(2));
-}
-
-#[test]
-fn test_collection_config_with_on_disk_payload() {
-    let cfg = CollectionConfig::new(768, DistanceMetric::Cosine).with_on_disk_payload(true);
-    assert_eq!(cfg.on_disk_payload, Some(true));
 }
 
 #[test]
@@ -285,37 +258,11 @@ fn test_dense_pinned_memory_rejected() {
         space,
     )]));
     assert!(cfg.validate_kind().is_err());
-    let cfg = CollectionConfig::new(8, DistanceMetric::Cosine)
-        .with_payload_memory(Memory::Pinned);
-    assert!(cfg.validate_kind().is_err());
 }
 
 #[test]
-fn test_memory_resolve_prefers_new_field() {
-    assert_eq!(
-        Memory::resolve(Some(Memory::Cold), Some(true)),
-        Some(Memory::Cold)
-    );
-    assert_eq!(Memory::resolve(None, Some(true)), Some(Memory::Cold));
-    assert_eq!(Memory::resolve(None, Some(false)), Some(Memory::Cached));
-    assert_eq!(Memory::resolve(None, None), None);
-    let hnsw = HnswConfig::default()
-        .with_on_disk(true)
-        .with_memory(Memory::Cached);
-    assert_eq!(hnsw.memory_placement(), Memory::Cached);
-}
-
-#[test]
-fn test_binary_encoding_roundtrip() {
-    let cfg = QuantizationConfig::binary()
-        .with_binary_encoding(BinaryQuantizationEncoding::TwoBits)
-        .with_binary_query_encoding(BinaryQuantizationQueryEncoding::Scalar8Bits)
-        .with_memory(Memory::Cached);
-    assert_eq!(cfg.binary_encoding(), BinaryQuantizationEncoding::TwoBits);
-    assert_eq!(
-        cfg.binary_query_encoding(),
-        BinaryQuantizationQueryEncoding::Scalar8Bits
-    );
+fn test_binary_quantization_roundtrip() {
+    let cfg = QuantizationConfig::binary().with_memory(Memory::Cached);
     assert_eq!(cfg.memory_placement(), Some(Memory::Cached));
     let json = serde_json::to_string(&cfg).unwrap();
     let back: QuantizationConfig = serde_json::from_str(&json).unwrap();
@@ -327,92 +274,6 @@ fn test_memory_populate_on_open() {
     assert!(!Memory::Cold.populate_on_open());
     assert!(Memory::Cached.populate_on_open());
     assert!(Memory::Pinned.populate_on_open());
-}
-
-#[test]
-fn test_strict_mode_validation() {
-    let mut strict = StrictModeConfig::default();
-    assert!(strict.validate().is_ok());
-    strict.max_query_limit = Some(0);
-    assert!(strict.validate().is_err());
-    strict.max_query_limit = Some(100);
-    strict.search_max_oversampling = Some(f64::NAN);
-    assert!(strict.validate().is_err());
-}
-
-#[test]
-fn test_hnsw_inline_storage_roundtrip() {
-    assert_eq!(HnswConfig::default().inline_storage, None);
-    let cfg = HnswConfig::new(16, 100).with_inline_storage(true);
-    assert_eq!(cfg.inline_storage, Some(true));
-    let json = serde_json::to_string(&cfg).unwrap();
-    let back: HnswConfig = serde_json::from_str(&json).unwrap();
-    assert_eq!(back, cfg);
-    let legacy: HnswConfig =
-        serde_json::from_str(r#"{"m": 16, "ef_construct": 100}"#).unwrap();
-    assert_eq!(legacy.inline_storage, None);
-}
-
-#[test]
-fn test_storage_hints_validation() {
-    assert!(StorageHints::default().validate().is_ok());
-    let mut hints = StorageHints {
-        optimizers: Some(OptimizersHints {
-            deleted_threshold: Some(0.2),
-            vacuum_min_vector_number: Some(1000),
-            ..OptimizersHints::default()
-        }),
-        wal: Some(WalHints {
-            wal_capacity_mb: Some(32),
-            ..WalHints::default()
-        }),
-        strict_mode_enabled: None,
-    };
-    assert!(hints.validate().is_ok());
-    // Server-decides zeros stay accepted.
-    hints.optimizers.as_mut().unwrap().default_segment_number = Some(0);
-    hints
-        .optimizers
-        .as_mut()
-        .unwrap()
-        .max_optimization_threads = Some(0);
-    hints.wal.as_mut().unwrap().wal_segments_ahead = Some(0);
-    assert!(hints.validate().is_ok());
-    // Out-of-range ratio and zero count thresholds are rejected.
-    hints.optimizers.as_mut().unwrap().deleted_threshold = Some(1.5);
-    assert!(hints.validate().is_err());
-    hints.optimizers.as_mut().unwrap().deleted_threshold = Some(0.2);
-    hints
-        .optimizers
-        .as_mut()
-        .unwrap()
-        .vacuum_min_vector_number = Some(0);
-    assert!(hints.validate().is_err());
-    hints
-        .optimizers
-        .as_mut()
-        .unwrap()
-        .vacuum_min_vector_number = Some(1000);
-    hints.wal.as_mut().unwrap().wal_capacity_mb = Some(0);
-    assert!(hints.validate().is_err());
-    hints.wal.as_mut().unwrap().wal_capacity_mb = Some(32);
-    hints.wal.as_mut().unwrap().wal_retain_closed = Some(0);
-    assert!(hints.validate().is_err());
-}
-
-#[test]
-fn test_storage_hints_hook_into_collection() {
-    let mut cfg = CollectionConfig::new(8, DistanceMetric::Cosine);
-    assert!(cfg.validate_kind().is_ok());
-    cfg.storage_hints = Some(StorageHints {
-        optimizers: Some(OptimizersHints {
-            indexing_threshold: Some(0),
-            ..OptimizersHints::default()
-        }),
-        wal: None,
-        strict_mode_enabled: None,
-    });
-    assert!(cfg.validate_kind().is_err());
 }
 
 #[test]
@@ -437,4 +298,51 @@ fn test_storage_config_new_knobs() {
         ..StorageConfig::default()
     };
     assert!(bad.validate().is_err());
+}
+
+#[test]
+fn test_per_space_tier_params_validated() {
+    // Collection-level tier with illegal parameters is rejected.
+    let cfg =
+        CollectionConfig::new(8, DistanceMetric::Cosine).with_hnsw(HnswConfig::new(16, 20));
+    assert!(cfg.validate_kind().is_err());
+    // Per-space override with illegal parameters is rejected on named paths too.
+    let space =
+        VectorSpaceConfig::dense(8, DistanceMetric::Cosine).with_index(IndexConfig::Hnsw(HnswConfig::new(16, 20)));
+    let cfg = CollectionConfig::with_named(std::collections::BTreeMap::from([(
+        "d".to_string(),
+        space,
+    )]));
+    assert!(cfg.validate_kind().is_err());
+    // Per-space illegal quantization is rejected against the space dimension.
+    let space = VectorSpaceConfig::dense(8, DistanceMetric::Cosine)
+        .with_quantization(QuantizationConfig::scalar(0.1));
+    let cfg = CollectionConfig::with_named(std::collections::BTreeMap::from([(
+        "d".to_string(),
+        space,
+    )]));
+    assert!(cfg.validate_kind().is_err());
+    // Legal tiers keep passing on every path.
+    let space = VectorSpaceConfig::dense(8, DistanceMetric::Cosine)
+        .with_index(IndexConfig::Hnsw(HnswConfig::new(16, 100)))
+        .with_quantization(QuantizationConfig::scalar(0.99));
+    let cfg = CollectionConfig::with_named(std::collections::BTreeMap::from([(
+        "d".to_string(),
+        space,
+    )]));
+    assert!(cfg.validate_kind().is_ok());
+}
+
+#[test]
+fn test_ivf_lists_zero_rejected() {
+    let ivf = IvfConfig {
+        lists: Some(0),
+        ..IvfConfig::default()
+    };
+    assert!(ivf.validate().is_err());
+    let cfg = CollectionConfig::new(8, DistanceMetric::Cosine).with_ivf(IvfConfig {
+        lists: Some(0),
+        ..IvfConfig::default()
+    });
+    assert!(cfg.validate_kind().is_err());
 }

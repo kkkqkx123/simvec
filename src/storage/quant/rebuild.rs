@@ -10,12 +10,11 @@ use crate::types::{DistanceMetric, QuantizationType};
 
 use super::{save_meta, write_at, QuantStore};
 
-/// Max training vectors for PQ codebooks (aligned with qdrant's
-/// `KMEANS_SAMPLE_SIZE`).
+/// Max training vectors for PQ codebooks.
 const PQ_TRAIN_SAMPLE: usize = 10_000;
 /// Cap on scalar-quantile calibration values (~stride-sampled slots × dim).
 const SCALAR_SAMPLE_VALUES: usize = 4_000_000;
-/// PQ k-means iterations (aligned with qdrant's `KMEANS_MAX_ITERATIONS`).
+/// PQ k-means iterations.
 const PQ_KMEANS_MAX_ITER: u32 = 100;
 const PQ_KMEANS_K: usize = 256;
 
@@ -169,7 +168,7 @@ impl QuantStore {
                 let m = compression.pq_m(dim);
                 let subdim = dim / m.max(1);
                 // Sample training set once and share it across subspaces
-                // (qdrant-style: one gather pass instead of one per chunk).
+                // (one gather pass instead of one per chunk).
                 let train_slots = stride_sample(live_slots, PQ_TRAIN_SAMPLE);
                 let mut codebook: Vec<f32> = Vec::with_capacity(m * PQ_KMEANS_K * subdim);
                 for s in 0..m {

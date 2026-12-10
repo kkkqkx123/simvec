@@ -6,25 +6,20 @@ mod dtype;
 mod index;
 mod memory;
 mod quantization;
-mod remote_hints;
 mod storage;
-mod strict;
 mod vectors;
 
 pub use self::dtype::*;
 pub use self::index::*;
 pub use self::memory::*;
 pub use self::quantization::*;
-pub use self::remote_hints::*;
 pub use self::storage::*;
-pub use self::strict::*;
 pub use self::vectors::*;
 
 pub type CollectionName = String;
 
-/// Largest dense dimension accepted at creation. Matches the remote
-/// service upper bound so oversized configs fail fast instead of
-/// allocating an unusable segment.
+/// Largest dense dimension accepted at creation. Oversized configs fail
+/// fast instead of allocating an unusable segment.
 pub const MAX_VECTOR_SIZE: usize = 65536;
 
 /// Byte quota pair for collection creation: crossing the soft limit only
@@ -58,10 +53,6 @@ pub struct CollectionConfig {
     pub multi_config: Option<MultiConfig>,
     pub index: IndexConfig,
     pub quantization_config: Option<QuantizationConfig>,
-    pub replication_factor: Option<usize>,
-    pub write_consistency_factor: Option<usize>,
-    pub on_disk_payload: Option<bool>,
-    pub shard_number: Option<usize>,
     /// Optional admission cap on live points. When set, an upsert that would
     /// grow the live set past this limit fails with
     /// [`VectorSearchError::CapacityExceeded`](crate::error::VectorSearchError::CapacityExceeded)
@@ -76,28 +67,6 @@ pub struct CollectionConfig {
     /// past this limit fails with `InsufficientSpace`. `None` = no cap.
     #[serde(default)]
     pub max_bytes: Option<u64>,
-    /// Whether the dense vectors themselves live on disk (Qdrant
-    /// `vectors.on_disk`). The local engine always memory-maps its vector
-    /// segment and therefore only carries this field so the remote backend
-    /// can be described with the same type.
-    #[serde(default)]
-    pub vectors_on_disk: Option<bool>,
-    /// Memory placement of the payload store. Overrides `on_disk_payload`
-    /// when set; pinned placement is rejected.
-    #[serde(default)]
-    pub payload_memory: Option<Memory>,
-    /// Memory placement of the point id mapping. No placement restriction.
-    #[serde(default)]
-    pub id_tracker_memory: Option<Memory>,
-    /// Query governance (limits and strict-mode caps). Point and byte
-    /// quotas stay enforced through admission; other fields persist and
-    /// surface in collection info.
-    #[serde(default)]
-    pub strict_mode_config: Option<StrictModeConfig>,
-    /// Remote storage-engine hints (optimizers, WAL, strict mode). The local
-    /// engine persists but never acts on them.
-    #[serde(default)]
-    pub storage_hints: Option<StorageHints>,
 }
 
 impl CollectionConfig {
@@ -113,18 +82,9 @@ impl CollectionConfig {
             multi_config: None,
             index: IndexConfig::default(),
             quantization_config: None,
-            replication_factor: None,
-            write_consistency_factor: None,
-            on_disk_payload: None,
-            shard_number: None,
             max_points: None,
             soft_bytes: None,
             max_bytes: None,
-            vectors_on_disk: None,
-            payload_memory: None,
-            id_tracker_memory: None,
-            strict_mode_config: None,
-            storage_hints: None,
         }
     }
 
@@ -156,28 +116,6 @@ impl CollectionConfig {
         result
     }
 
-    /// Validate the element dtype of every declared dense space.
-    ///
-    /// Separate from [`Self::validate_kind`] because it is the subset the
-    /// storage layer itself must reject before it creates files: an encoding
-    /// with no distance mapping (`Turbo`) has no writer, so a collection
-    /// created with it would fail on its first upsert instead of at creation.
-    /// It deliberately skips the cross-field mirror checks, so a caller that
-    /// only tunes the convenience fields is unaffected.
-    pub fn validate_element_types(&self) -> Result<()> {
-        for (name, space) in &self.vectors {
-            if let VectorSpaceConfig::Dense {
-                distance, dtype, ..
-            } = space
-            {
-                dtype.validate_metric(*distance).map_err(|e| {
-                    VectorSearchError::InvalidConfig(format!("space {name:?}: {e}"))
-                })?;
-            }
-        }
-        Ok(())
-    }
-
     /// Validate every declared space. The single-space convenience fields
     /// are mirrors of the authoritative `vectors` map and are checked against
     /// it so a hand-written configuration cannot select two kinds at once.
@@ -198,9 +136,7 @@ impl CollectionConfig {
             match space {
                 VectorSpaceConfig::Dense {
                     vector_size,
-                    distance,
                     multi_config,
-                    dtype,
                     ..
                 } => {
                     if *vector_size == 0 {
@@ -214,9 +150,6 @@ impl CollectionConfig {
                             *vector_size
                         )));
                     }
-                    dtype.validate_metric(*distance).map_err(|e| {
-                        VectorSearchError::InvalidConfig(format!("space {name:?}: {e}"))
-                    })?;
                     if let Some(memory) = space.memory() {
                         validate_dense_vector_memory(&memory).map_err(|e| {
                             VectorSearchError::InvalidConfig(format!("space {name:?}: {e}"))
@@ -241,8 +174,8 @@ impl CollectionConfig {
                     })?;
                     // Posting weights decode to f32 on read in this version,
                     // so only encodings with an f32 mapping are admitted.
-                    // Binary/Turbo have no sparse weight representation.
-                    if matches!(datatype, VectorDataType::Binary | VectorDataType::Turbo) {
+                    // Binary has no sparse weight representation.
+                    if matches!(datatype, VectorDataType::Binary) {
                         return Err(VectorSearchError::InvalidConfig(format!(
                             "space {name:?}: sparse datatype {} has no weight mapping",
                             datatype.as_name()
@@ -285,6 +218,47 @@ impl CollectionConfig {
                 )));
             }
         }
+        // Tier parameters are validated on every creation path, not just the
+        // dense one: named and kind stores only run this entry point, so a
+        // bad collection-level or per-space graph/quantization setting would
+        // otherwise be persisted unchecked. The collection tier is inherited
+        // by named spaces without an override, so it is always checked.
+        // Collection-level quantization only serves single-space layouts
+        // (named spaces carry their own); checking it against named spaces
+        // would reject configurations that are otherwise honored exactly.
+        // Dense-only callers re-validate what their store already checks,
+        // which is idempotent.
+        match &self.index {
+            IndexConfig::Hnsw(hnsw) => hnsw.validate()?,
+            IndexConfig::Ivf(Some(ivf)) => ivf.validate()?,
+            IndexConfig::Ivf(None) | IndexConfig::Flat => {}
+        }
+        let inherited_quantization = if self.is_named_layout() {
+            None
+        } else {
+            self.quantization_config.as_ref()
+        };
+        for (name, space) in &self.vectors {
+            if space.kind() != VectorKind::Dense {
+                continue;
+            }
+            if let Some(index) = space.index() {
+                match index {
+                    IndexConfig::Hnsw(hnsw) => hnsw.validate().map_err(|e| {
+                        VectorSearchError::InvalidConfig(format!("space {name:?}: {e}"))
+                    })?,
+                    IndexConfig::Ivf(Some(ivf)) => ivf.validate().map_err(|e| {
+                        VectorSearchError::InvalidConfig(format!("space {name:?}: {e}"))
+                    })?,
+                    IndexConfig::Ivf(None) | IndexConfig::Flat => {}
+                }
+            }
+            if let Some(qc) = space.quantization().or(inherited_quantization) {
+                qc.validate(space.vector_size()).map_err(|e| {
+                    VectorSearchError::InvalidConfig(format!("space {name:?}: {e}"))
+                })?;
+            }
+        }
         if !self.is_named_layout() {
             if let Some(space) = self.default_space() {
                 if self.vector_size != space.vector_size()
@@ -297,15 +271,6 @@ impl CollectionConfig {
                     ));
                 }
             }
-        }
-        if let Some(memory) = self.payload_memory {
-            validate_payload_memory(&memory)?;
-        }
-        if let Some(strict) = &self.strict_mode_config {
-            strict.validate()?;
-        }
-        if let Some(hints) = &self.storage_hints {
-            hints.validate()?;
         }
         Ok(())
     }
@@ -335,16 +300,6 @@ impl CollectionConfig {
 
     pub fn with_quantization(mut self, quantization_config: QuantizationConfig) -> Self {
         self.quantization_config = Some(quantization_config);
-        self
-    }
-
-    pub fn with_shard_number(mut self, shard_number: usize) -> Self {
-        self.shard_number = Some(shard_number);
-        self
-    }
-
-    pub fn with_on_disk_payload(mut self, on_disk_payload: bool) -> Self {
-        self.on_disk_payload = Some(on_disk_payload);
         self
     }
 
@@ -389,46 +344,6 @@ impl CollectionConfig {
         Ok(())
     }
 
-    /// Set whether the dense vectors live on disk (remote backend only).
-    pub fn with_vectors_on_disk(mut self, vectors_on_disk: bool) -> Self {
-        self.vectors_on_disk = Some(vectors_on_disk);
-        self
-    }
-
-    /// Set payload memory placement.
-    pub fn with_payload_memory(mut self, memory: Memory) -> Self {
-        self.payload_memory = Some(memory);
-        self
-    }
-
-    /// Set id-tracker memory placement.
-    pub fn with_id_tracker_memory(mut self, memory: Memory) -> Self {
-        self.id_tracker_memory = Some(memory);
-        self
-    }
-
-    /// Attach query governance.
-    pub fn with_strict_mode(mut self, strict: StrictModeConfig) -> Self {
-        self.strict_mode_config = Some(strict);
-        self
-    }
-
-    /// Effective payload placement, preferring the new field over the
-    /// legacy on-disk flag and defaulting to cold storage.
-    pub fn payload_memory_placement(&self) -> Memory {
-        Memory::resolve(self.payload_memory, self.on_disk_payload).unwrap_or(Memory::Cold)
-    }
-
-    /// Requested id-tracker placement, if configured.
-    pub fn id_tracker_memory_placement(&self) -> Option<Memory> {
-        Memory::resolve_heap(self.id_tracker_memory, None)
-    }
-
-    /// Attach remote storage-engine hints.
-    pub fn with_storage_hints(mut self, storage_hints: StorageHints) -> Self {
-        self.storage_hints = Some(storage_hints);
-        self
-    }
 }
 
 /// Sparse scoring supports raw dot and normalized cosine only. Distance

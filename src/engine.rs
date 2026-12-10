@@ -87,8 +87,7 @@ impl MaintenanceJob {
 }
 
 /// Default live-point threshold above which HNSW collections are promoted
-/// from exact scan to the published graph (Qdrant's `full_scan_threshold`
-/// default) when the config leaves it unset.
+/// from exact scan to the published graph when the config leaves its threshold unset.
 const HNSW_PROMOTION_DEFAULT: usize = 10_000;
 
 /// Pending backlog at which mutations ask the maintenance worker to drain

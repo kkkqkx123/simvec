@@ -233,7 +233,7 @@ fn unpack_bits(words: &[u64], capacity: usize) -> BitVec {
 
 /// Estimated number of points a filter will admit.
 ///
-/// `min`/`max` follow Qdrant's cardinality contract: the true count is always
+/// `min`/`max` bound the true count: it is always
 /// inside `[min, max]`. When an exact pre-filter mask exists the two coincide;
 /// without a mask the estimate falls back to `[0, capacity]`. Planning only
 /// reads `max` (a candidate upper bound), so the estimate can never exclude a

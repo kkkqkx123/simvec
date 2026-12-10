@@ -60,16 +60,12 @@ impl From<VectorSearchError> for VectorEngineError {
     }
 }
 
-/// Unified error type for the `VectorEngine` trait. Wraps both local
-/// (`VectorSearchError`) and remote (client) errors under one type so that
-/// the trait object can return a single error without depending on any
-/// specific backend crate.
+/// Error type for the `VectorEngine` trait. The trait object returns a
+/// single error without depending on any specific backend crate.
 #[derive(Debug, thiserror::Error)]
 pub enum VectorEngineError {
     #[error("local vector engine error: {0}")]
     Local(String),
-    #[error("remote vector engine error: {0}")]
-    Remote(String),
     #[error("vector engine internal error: {0}")]
     Internal(String),
     #[error("operation not supported: {0}")]

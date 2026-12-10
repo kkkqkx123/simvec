@@ -109,15 +109,8 @@ impl CollectionStore {
         // restating the default space.
         let mut effective = config.clone();
         effective.normalize();
-        // Reject an element dtype the storage layer cannot serve (`Turbo` has
-        // no distance mapping) at creation time instead of on the first write,
-        // where the collection would already exist on disk.
-        effective.validate_element_types()?;
         effective.validate_kind()?;
         effective.validate_quota()?;
-        if let Some(strict) = &effective.strict_mode_config {
-            strict.validate()?;
-        }
         if effective.max_points == Some(0) {
             return Err(VectorSearchError::InvalidConfig(
                 "max_points must be >= 1 when set".to_string(),
@@ -147,18 +140,11 @@ impl CollectionStore {
         meta.max_points = effective.max_points;
         meta.soft_bytes = effective.soft_bytes;
         meta.max_bytes = effective.max_bytes;
-        // Remote-only layout flags round-trip through meta.bin so collection
-        // info and re-created requests stay byte-identical with the original.
-        meta.vectors_on_disk = effective.vectors_on_disk;
         // The single dense space carries no separate manifest; its memory
         // request rides here so reopen can prime the vector columns.
         meta.vector_memory = effective
             .default_space()
             .and_then(|space| space.memory());
-        meta.payload_memory = effective.payload_memory;
-        meta.id_tracker_memory = effective.id_tracker_memory;
-        meta.strict_mode_config = effective.strict_mode_config.clone();
-        meta.storage_hints = effective.storage_hints.clone();
         // The generation manifest is published last, so an interrupted create
         // leaves no partially described serving generation behind.
         let generation = Generation::create(dir)?;

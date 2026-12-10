@@ -56,42 +56,25 @@ fn test_create_validates_inputs() {
     assert_eq!(store.meta().distance, DistanceMetric::Manhattan);
 }
 
-/// `Turbo` has no storage encoding and no distance mapping, so a collection
-/// configured with it is rejected at create time — before anything is written
-/// to disk, rather than on its first upsert.
+/// A space combination the engine cannot serve (sparse spaces have no ANN
+/// tier) fails at create time — before anything is written to disk.
 #[test]
-fn test_turbo_dtype_is_rejected_at_create() {
+fn test_bad_space_combo_is_rejected_at_create() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = config(4);
-    cfg.vectors.insert(
-        crate::types::DEFAULT_VECTOR_NAME.to_string(),
-        crate::types::VectorSpaceConfig::dense_typed(
-            4,
-            DistanceMetric::Cosine,
-            crate::types::VectorDataType::Turbo,
-        ),
-    );
-    let store_dir = dir.path().join("col_turbo");
-    let err = CollectionStore::create(&store_dir, "col_turbo", &cfg).unwrap_err();
+    let cfg = CollectionConfig::with_sparse(DistanceMetric::Dot)
+        .with_hnsw(crate::types::HnswConfig::default());
+    let store_dir = dir.path().join("col_sparse_ann");
+    let err = CollectionStore::create(&store_dir, "col_sparse_ann", &cfg).unwrap_err();
     assert!(
-        matches!(err, VectorSearchError::InvalidConfig(ref message) if message.contains("turbo")),
+        matches!(err, VectorSearchError::InvalidConfig(ref message) if message.contains("does not support ANN")),
         "unexpected error: {err}"
     );
     assert!(
         !store_dir.exists(),
         "a rejected create must not leave a collection directory behind"
     );
-    // The same directory stays usable with a dtype that has an encoding.
-    let mut cfg = config(4);
-    cfg.vectors.insert(
-        crate::types::DEFAULT_VECTOR_NAME.to_string(),
-        crate::types::VectorSpaceConfig::dense_typed(
-            4,
-            DistanceMetric::Cosine,
-            crate::types::VectorDataType::F16,
-        ),
-    );
-    let store = CollectionStore::create(&store_dir, "col_turbo", &cfg).unwrap();
+    // The same directory stays usable with a serving layout.
+    let store = CollectionStore::create(&store_dir, "col_sparse_ann", &config(4)).unwrap();
     upsert_logged(&store, &point(1, 4));
     assert_eq!(store.count(), 1);
 }

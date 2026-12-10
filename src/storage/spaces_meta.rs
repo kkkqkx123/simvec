@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, VectorSearchError};
 use crate::types::{
     DistanceMetric, IndexConfig, Memory, MultiConfig, QuantizationConfig, SparseDtypeParams,
-    SparseIndexType, SparseModifier, StrictModeConfig, VectorDataType, VectorKind,
+    SparseIndexType, SparseModifier, VectorDataType, VectorKind,
 };
 
 /// Affine parameters for an `Uint8` element dtype: `value = (q - zero_point) * scale`.
@@ -125,15 +125,6 @@ pub(crate) struct SpacesManifest {
     /// Hard byte quota mirrored from the collection configuration.
     #[serde(default)]
     pub max_bytes: Option<u64>,
-    /// Payload memory placement; reserved for future wiring.
-    #[serde(default)]
-    pub payload_memory: Option<Memory>,
-    /// Id-tracker memory placement; reserved for future wiring.
-    #[serde(default)]
-    pub id_tracker_memory: Option<Memory>,
-    /// Query governance; reserved for future enforcement.
-    #[serde(default)]
-    pub strict_mode_config: Option<StrictModeConfig>,
 }
 
 impl SpacesManifest {
@@ -155,9 +146,6 @@ impl SpacesManifest {
             max_points,
             soft_bytes: None,
             max_bytes: None,
-            payload_memory: None,
-            id_tracker_memory: None,
-            strict_mode_config: None,
         }
     }
 

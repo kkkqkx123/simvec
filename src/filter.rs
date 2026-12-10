@@ -1,5 +1,5 @@
 //! `VectorFilter` evaluation against point payloads (post-filter,
-//! Qdrant-compatible semantics).
+//! match/filter/range semantics).
 //!
 //! Semantics:
 //! - `must`: every condition must match;
@@ -235,7 +235,7 @@ fn get_field<'a>(payload: Option<&'a Payload>, field: &str) -> Option<&'a serde_
     payload.and_then(|p| p.get(field))
 }
 
-/// Qdrant `match` semantics: for array fields any element may match, scalars
+/// `match` semantics: for array fields any element may match, scalars
 /// match by string equality for strings and by stringified value for
 /// numbers/bools.
 fn value_matches_any(v: &serde_json::Value, expected: &str) -> bool {
@@ -283,8 +283,7 @@ pub(crate) fn geo_point(v: Option<&serde_json::Value>) -> Option<crate::types::G
     Some(crate::types::GeoPoint::new(lat, lon))
 }
 
-/// Great-circle distance in meters (haversine, Earth radius 6371.0088 km as
-/// used by Qdrant).
+/// Great-circle distance in meters (haversine, Earth radius 6371.0088 km).
 pub(crate) fn haversine_meters(a: crate::types::GeoPoint, b: crate::types::GeoPoint) -> f64 {
     const EARTH_RADIUS_M: f64 = 6_371_008.8;
     let d_lat = (b.lat - a.lat).to_radians();

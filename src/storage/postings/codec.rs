@@ -57,7 +57,7 @@ pub(super) enum WeightEncoding {
     F32,
     F16,
     /// One-byte weights for a sparse space that explicitly declares
-    /// `datatype: uint8`. Mirrors Qdrant's `Weight for u8`: the value is
+    /// `datatype: uint8`: the value is
     /// truncated to a byte, so the space is "declared-lossy" — a space that
     /// does not declare uint8 is never quantised silently.
     Uint8,

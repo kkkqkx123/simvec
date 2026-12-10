@@ -1,7 +1,7 @@
 //! Local vector search engine.
 //!
 //! HNSW-first ANN search with exact-scan fallback. Leaf crate: does not depend on any
-//! host project crate and does not pull in the qdrant networking stack.
+//! host project crate and pulls in no networking stack.
 
 pub mod checksum;
 pub mod distance;

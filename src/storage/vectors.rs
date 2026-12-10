@@ -41,7 +41,6 @@ impl VectorDtypeMeta {
             VectorDataType::F16 => dim * 2,
             VectorDataType::Uint8 => dim,
             VectorDataType::Binary => dim.div_ceil(8),
-            VectorDataType::Turbo => 0,
         }
     }
 
@@ -115,11 +114,6 @@ impl VectorSegment {
         len: u64,
     ) -> Result<Self> {
         let stride = dtype.bytes_per_vector(dim);
-        if stride == 0 {
-            return Err(VectorSearchError::InvalidConfig(
-                "turbo vectors have no on-disk layout".to_string(),
-            ));
-        }
         let mapping = Arc::new(unsafe { MmapOptions::new().len(len as usize).map(&file)? });
         Ok(Self {
             path,

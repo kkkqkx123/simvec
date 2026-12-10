@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VectorSearchError};
 use crate::types::{
-    DistanceMetric, IndexConfig, Memory, QuantizationConfig, StorageHints, StrictModeConfig,
+    DistanceMetric, IndexConfig, Memory, QuantizationConfig,
 };
 
 /// On-disk format version written into `meta.bin`.
@@ -101,31 +101,11 @@ pub struct Meta {
     /// Optional hard byte quota (see `CollectionConfig::max_bytes`).
     #[serde(default)]
     pub max_bytes: Option<u64>,
-    /// Whether dense vectors live on disk (see
-    /// `CollectionConfig::vectors_on_disk`). Remote-backend metadata only.
-    #[serde(default)]
-    pub vectors_on_disk: Option<bool>,
     /// Vector column memory placement; `None` opens demand-paged.
     /// Persisted so a requested cached placement survives reopen and the
     /// opener can prime the page cache with the vector columns.
     #[serde(default)]
     pub vector_memory: Option<Memory>,
-    /// Payload memory placement; `None` follows the engine default.
-    /// Persisted as a request: payload pages currently fault on first use
-    /// regardless of placement, eviction stays with the OS.
-    #[serde(default)]
-    pub payload_memory: Option<Memory>,
-    /// Id-tracker memory placement; `None` uses the deployment default.
-    /// Persisted as a request: frozen segments serve id lookups from
-    /// sorted cold views regardless of placement.
-    #[serde(default)]
-    pub id_tracker_memory: Option<Memory>,
-    /// Query governance; persisted for collection info round-trips.
-    #[serde(default)]
-    pub strict_mode_config: Option<StrictModeConfig>,
-    /// Remote storage-engine hints (see `CollectionConfig::storage_hints`).
-    #[serde(default)]
-    pub storage_hints: Option<StorageHints>,
     pub created_at: i64,
 }
 
@@ -161,12 +141,7 @@ impl Meta {
             max_points: None,
             soft_bytes: None,
             max_bytes: None,
-            vectors_on_disk: None,
             vector_memory: None,
-            payload_memory: None,
-            id_tracker_memory: None,
-            strict_mode_config: None,
-            storage_hints: None,
             created_at: Utc::now().timestamp(),
         }
     }

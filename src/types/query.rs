@@ -15,8 +15,7 @@ pub enum SearchMode {
     /// `limit = k ∧ score_threshold = None`; on exact-scan (named/kind)
     /// collections it is simply an alias of `KNN`.
     TopK(usize),
-    /// HNSW-style kNN search; `ef_search` is the only recall knob remote
-    /// (Qdrant) backends honor — `nprobe` is ignored there.
+    /// HNSW-style kNN search with an optional per-query `ef_search` recall knob.
     KNN { k: usize, ef_search: Option<usize> },
     Range {
         radius: f32,
@@ -24,8 +23,7 @@ pub enum SearchMode {
     },
 }
 
-/// Per-search quantization controls (mirrors qdrant's
-/// `QuantizationSearchParams`).
+/// Per-search quantization controls.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct QuantizationSearchParams {
     pub ignore: bool,

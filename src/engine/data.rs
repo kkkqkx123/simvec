@@ -215,8 +215,6 @@ impl LocalVectorEngine {
     ///
     /// Output scores follow the crate-wide contract: higher is better
     /// (cosine similarity, inner product, and `1/(1+distance)` for euclid).
-    /// Remote Qdrant engines normalize their raw Euclid distances to the
-    /// same contract at the client boundary.
     pub fn search(&self, collection: &str, query: &SearchQuery) -> Result<Vec<SearchResult>> {
         match self.require_handle(collection)? {
             SpaceHandle::Named(named) => named

@@ -295,7 +295,7 @@ fn vector_query_from_parts(
 /// Extended vector search with explicit threshold / offset / Range controls.
 ///
 /// `options` carries all knobs; `has_score_threshold` is the authoritative
-/// "is there a bound" flag (Qdrant's `Option<ScoreType>` equivalent), so a
+/// "is there a bound" flag, so a
 /// negative threshold is expressible. `max_results > 0` maps to a
 /// `SearchMode::Range` with that cap; otherwise a plain KNN query is used.
 /// Fields beyond `options.struct_size` take their [`Default`] values, letting

@@ -6,8 +6,7 @@ use super::QuantStore;
 /// Preprocessed query for quantized scoring.
 ///
 /// Built once per search via [`QuantStore::encode_query`], so the per-slot
-/// hot path needs no locks and no per-slot metadata access. Mirrors qdrant's
-/// `encode_query` model (see `ref/qdrant/lib/quantization/src/`).
+/// hot path needs no locks and no per-slot metadata access.
 pub enum QuantQuery<'a> {
     Scalar {
         /// Full-precision query; dequantized codes are compared against it.
