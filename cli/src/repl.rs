@@ -60,6 +60,7 @@ pub struct Repl {
     editor: Editor<SimvecHelper, DefaultHistory>,
     history_path: Option<PathBuf>,
     names: Arc<Mutex<Vec<String>>>,
+    spaces: Arc<Mutex<Vec<String>>>,
 }
 
 /// Decide whether `head` (everything before the word being completed) starts
@@ -85,10 +86,12 @@ impl Repl {
             .build();
         let mut editor: Editor<SimvecHelper, DefaultHistory> = Editor::with_config(config).ok()?;
         let names = Arc::new(Mutex::new(Vec::new()));
+        let spaces = Arc::new(Mutex::new(Vec::new()));
         editor.set_helper(Some(SimvecHelper {
             commands,
             dot,
             names: Arc::clone(&names),
+            spaces: Arc::clone(&spaces),
             file_completer: FilenameCompleter::new(),
         }));
         let history_path = history_path();
@@ -101,6 +104,7 @@ impl Repl {
             editor,
             history_path,
             names,
+            spaces,
         })
     }
 
@@ -108,6 +112,13 @@ impl Repl {
     pub fn refresh_collections(&self, names: Vec<String>) {
         if let Ok(mut guard) = self.names.lock() {
             *guard = names;
+        }
+    }
+
+    /// Refresh the values offered after `--space`.
+    pub fn refresh_spaces(&self, spaces: Vec<String>) {
+        if let Ok(mut guard) = self.spaces.lock() {
+            *guard = spaces;
         }
     }
 
@@ -141,6 +152,7 @@ struct SimvecHelper {
     commands: Vec<&'static str>,
     dot: Vec<&'static str>,
     names: Arc<Mutex<Vec<String>>>,
+    spaces: Arc<Mutex<Vec<String>>>,
     file_completer: FilenameCompleter,
 }
 
@@ -183,6 +195,22 @@ impl Completer for SimvecHelper {
         // is worse than not completing them.
         if word.starts_with('-') {
             return Ok((start, Vec::new()));
+        }
+        // `--space <name>` takes a vector space, not a collection. Complete
+        // from the union of spaces seen across collections.
+        if head.split_whitespace().last() == Some("--space") {
+            let mut out = Vec::new();
+            if let Ok(spaces) = self.spaces.lock() {
+                for name in spaces.iter() {
+                    if name.starts_with(word) {
+                        out.push(Pair {
+                            display: name.clone(),
+                            replacement: name.clone(),
+                        });
+                    }
+                }
+            }
+            return Ok((start, out));
         }
         let command = head.split_whitespace().next().unwrap_or("");
         let first_argument = head.split_whitespace().count() == 1;
@@ -253,6 +281,22 @@ mod tests {
     }
 
     #[test]
+    fn completes_space_names_after_space_flag() {
+        let helper = SimvecHelper {
+            commands: vec!["search_vector"],
+            dot: vec![],
+            names: Arc::new(Mutex::new(vec!["docs".to_string()])),
+            spaces: Arc::new(Mutex::new(vec!["text".to_string(), "image".to_string()])),
+            file_completer: rustyline::completion::FilenameCompleter::new(),
+        };
+        let line = "search_vector docs --space ";
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+        let (_, candidates) = helper.complete(line, line.len(), &ctx).unwrap();
+        assert_eq!(candidates.len(), 2);
+    }
+
+    #[test]
     fn completes_real_paths_for_dot_commands() {
         let dir = std::env::temp_dir().join("simvec-repl-completion-test");
         let _ = std::fs::create_dir_all(&dir);
@@ -263,6 +307,7 @@ mod tests {
             commands: vec!["count"],
             dot: vec![".read", ".tables"],
             names: Arc::new(Mutex::new(Vec::new())),
+            spaces: Arc::new(Mutex::new(Vec::new())),
             file_completer: rustyline::completion::FilenameCompleter::new(),
         };
         let line = format!(".read {}", unique.display());

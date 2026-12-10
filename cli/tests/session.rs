@@ -154,10 +154,11 @@ fn agent_environments_get_json_errors() {
 
     // `auto` (the default) keys off the marker variables an agent runtime
     // exports; the failure channel becomes one JSON object on stderr.
+    // Auto agent mode also prints a one-line startup note, so the JSON is
+    // the error line, not the whole stream.
     let run = simvec_env(root, &[], &[("CLAUDECODE", "1")], "count nope");
     run.fails(3);
-    let parsed: serde_json::Value = serde_json::from_str(run.stderr.trim())
-        .unwrap_or_else(|_| panic!("stderr must be one JSON line: {:?}", run.stderr));
+    let parsed = json_error(&run.stderr);
     assert_eq!(parsed["error"]["kind"], "not_found");
     assert_eq!(parsed["error"]["code"], 3);
     assert!(
@@ -212,9 +213,7 @@ fn error_format_dot_command_switches_the_failure_channel() {
 
     let json = script(root, ".error-format json\ncount nope\n");
     json.fails(3);
-    let last = json.stderr.lines().last().expect("one error line");
-    let parsed: serde_json::Value =
-        serde_json::from_str(last).unwrap_or_else(|_| panic!("stderr: {:?}", json.stderr));
+    let parsed = json_error(&json.stderr);
     assert_eq!(parsed["error"]["code"], 3);
 
     let text = script(root, ".error-format text\ncount nope\n");
@@ -230,9 +229,7 @@ fn error_format_dot_command_switches_the_failure_channel() {
         ".error-format auto\ncount nope\n",
     );
     auto_agent.fails(3);
-    let last = auto_agent.stderr.lines().last().expect("one error line");
-    let parsed: serde_json::Value =
-        serde_json::from_str(last).unwrap_or_else(|_| panic!("stderr: {:?}", auto_agent.stderr));
+    let parsed = json_error(&auto_agent.stderr);
     assert_eq!(parsed["error"]["code"], 3);
 
     let auto_text = script(root, ".error-format auto\ncount nope\n");
@@ -261,8 +258,23 @@ fn additional_agent_markers_are_detected() {
     ] {
         let run = simvec_env(root, &[], &[(marker, "1")], "count nope");
         run.fails(3);
-        let parsed: serde_json::Value = serde_json::from_str(run.stderr.trim())
-            .unwrap_or_else(|_| panic!("{marker} must produce JSON: {:?}", run.stderr));
+        let parsed = json_error(&run.stderr);
         assert_eq!(parsed["error"]["code"], 3, "{marker}");
     }
+}
+
+/// The JSON error line inside stderr. Auto agent mode prepends a startup
+/// note and piped failures may append a `--agent` hint, so callers must not
+/// parse the whole stream as one JSON document.
+fn json_error(stderr: &str) -> serde_json::Value {
+    stderr
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim_start();
+            trimmed
+                .starts_with("{\"error\"")
+                .then(|| serde_json::from_str(trimmed).ok())
+                .flatten()
+        })
+        .unwrap_or_else(|| panic!("stderr must contain a JSON error line: {stderr:?}"))
 }

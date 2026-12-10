@@ -5,6 +5,7 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::agent::{self, AgentCaps};
 use crate::error::{CliError, Result};
 
 /// Rendering style for command results.
@@ -22,6 +23,7 @@ pub enum OutputMode {
     Csv,
     Table,
     Raw,
+    Agent,
 }
 
 impl OutputMode {
@@ -33,6 +35,7 @@ impl OutputMode {
             "csv" => Some(OutputMode::Csv),
             "table" => Some(OutputMode::Table),
             "raw" => Some(OutputMode::Raw),
+            "agent" => Some(OutputMode::Agent),
             _ => None,
         }
     }
@@ -45,6 +48,7 @@ impl OutputMode {
             OutputMode::Csv => "csv",
             OutputMode::Table => "table",
             OutputMode::Raw => "raw",
+            OutputMode::Agent => "agent",
         }
     }
 }
@@ -59,6 +63,8 @@ enum Destination {
 pub struct Output {
     mode: OutputMode,
     max_rows: Option<usize>,
+    max_bytes: Option<u64>,
+    max_cell_width: Option<usize>,
     destination: Destination,
     rows: usize,
     bytes: usize,
@@ -69,6 +75,8 @@ impl Output {
         Self {
             mode: OutputMode::Json,
             max_rows: None,
+            max_bytes: None,
+            max_cell_width: None,
             destination: Destination::Stdout,
             rows: 0,
             bytes: 0,
@@ -89,6 +97,36 @@ impl Output {
 
     pub fn max_rows(&self) -> Option<usize> {
         self.max_rows
+    }
+
+    pub fn set_max_bytes(&mut self, max_bytes: Option<u64>) {
+        self.max_bytes = max_bytes;
+    }
+
+    pub fn max_bytes(&self) -> Option<u64> {
+        self.max_bytes
+    }
+
+    pub fn set_max_cell_width(&mut self, max_cell_width: Option<usize>) {
+        self.max_cell_width = max_cell_width;
+    }
+
+    pub fn max_cell_width(&self) -> Option<usize> {
+        self.max_cell_width
+    }
+
+    pub fn agent_caps(&self) -> AgentCaps {
+        AgentCaps {
+            max_rows: self.max_rows,
+            max_bytes: self.max_bytes,
+            max_cell_width: self.max_cell_width,
+        }
+    }
+
+    pub fn set_agent_caps(&mut self, caps: AgentCaps) {
+        self.max_rows = caps.max_rows;
+        self.max_bytes = caps.max_bytes;
+        self.max_cell_width = caps.max_cell_width;
     }
 
     pub fn redirect(&mut self, path: &Path) -> Result<()> {
@@ -140,6 +178,17 @@ impl Output {
     }
 
     fn render(&self, value: &Value) -> Result<Rendered> {
+        if self.mode == OutputMode::Agent {
+            let rendered = agent::render_agent(value, &self.agent_caps());
+            let bytes = rendered.lines.iter().map(|line| line.len() + 1).sum();
+            let rows = usize::try_from(rendered.total_rows).unwrap_or(usize::MAX);
+            return Ok(Rendered {
+                lines: rendered.lines,
+                rows,
+                bytes,
+                truncated: None,
+            });
+        }
         let (value, truncated) = self.apply_max_rows(value);
         let value = &value;
         let mut lines = Vec::new();
@@ -164,6 +213,7 @@ impl Output {
                 }
                 other => lines.push(raw_record(other)?),
             },
+            OutputMode::Agent => unreachable!("agent handled above"),
         }
         if lines.is_empty() {
             // An empty page must still be visible: csv has no header without

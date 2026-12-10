@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod commands;
 pub mod dto;
 pub mod error;
@@ -25,8 +26,12 @@ Options:
   -f, --file <script>  execute commands from a file before anything else
   --storage <json>     engine-level StorageConfig (WAL, payload, maintenance pool)
   --storage-file <p>   read the StorageConfig from a JSON file
-  --mode <name>        result rendering: json|pretty|jsonl|csv|table|raw
-  --max-rows <n>       truncate array results to n data rows
+  --mode <name>        result rendering: json|pretty|jsonl|csv|table|raw|agent
+  --max-rows <n>       truncate array results to n data rows (off/0/-1 = unlimited)
+  --max-bytes <n>      agent cap on printed bytes (off/0/-1 = unlimited)
+  --max-cell-width <n> agent cap on cell characters (off/0/-1 = unlimited)
+  --agent              force agent mode on (compact Markdown, capped results, JSON errors)
+  --no-agent           force agent mode off
   --stats              print rows/bytes/milliseconds per command on stderr
   --error-format <f>   error rendering: auto|text|json (auto = json under an agent runtime)
   --read-only          refuse write commands (create/upsert/delete/…)
@@ -69,6 +74,12 @@ struct Options {
     storage: Option<StorageConfig>,
     mode: Option<OutputMode>,
     max_rows: Option<usize>,
+    max_rows_set: bool,
+    max_bytes: Option<u64>,
+    max_bytes_set: bool,
+    max_cell_width: Option<usize>,
+    max_cell_width_set: bool,
+    agent: Option<bool>,
     stats: bool,
     error_format: ErrorFormat,
     read_only: bool,
@@ -100,41 +111,14 @@ impl ErrorFormat {
 
     pub(crate) fn resolve(self) -> bool {
         match self {
-            ErrorFormat::Auto => agent_environment(),
+            ErrorFormat::Auto => agent::agent_environment(),
             ErrorFormat::Text => false,
             ErrorFormat::Json => true,
         }
     }
 }
 
-/// Environment markers set by agent runtimes.
-///
-/// Aligned with ladybug's `tools/shell/include/agent_mode.h`, plus simvec's own
-/// `SIMVEC_AGENT`. Under any of them errors default to one JSON object per
-/// line: a model can parse `{"error":{"kind","code","message"}}` without
-/// guessing from prose. Explicit `--error-format`/`.error-format text|json`
-/// always wins, so scripts stay predictable.
-const AGENT_MARKERS: &[&str] = &[
-    "SIMVEC_AGENT",
-    "AI_AGENT",
-    "AGENT",
-    "CLAUDECODE",
-    "CODEX_CI",
-    "CODEX_SANDBOX",
-    "CODEX_THREAD_ID",
-    "CURSOR_AGENT",
-    "GEMINI_CLI",
-    "COPILOT_AGENT",
-    "COPILOT_CLI",
-    "COPILOT_AGENT_SESSION_ID",
-];
-
-fn agent_environment() -> bool {
-    AGENT_MARKERS.iter().any(|name| match std::env::var(name) {
-        Ok(value) => !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false"),
-        Err(_) => false,
-    })
-}
+/// Re-exported for tests and shell status; single source lives in `agent`.
 
 enum Invocation {
     Help,
@@ -157,11 +141,68 @@ fn run_shell(options: Options) -> i32 {
     shell.set_error_format(error_format);
     shell.set_read_only(options.read_only);
     shell.set_stats(options.stats);
+    let mode_explicit = options.mode.is_some();
     if let Some(mode) = options.mode {
         shell.set_mode(mode);
     }
-    if let Some(max_rows) = options.max_rows {
-        shell.set_max_rows(Some(max_rows));
+    shell.set_mode_explicit(mode_explicit);
+    // Caps: explicit flags win; agent defaults fill the gaps only when agent
+    // result mode is on. Non-agent runs keep unlimited unless asked.
+    let stdout_is_tty = std::io::stdout().is_terminal();
+    let detected_env = agent::detect_agent_env();
+    let agent_flag_given = options.agent.is_some();
+    let agent_on = if let Some(forced) = options.agent {
+        forced
+    } else if agent::env_forces_agent_on() {
+        true
+    } else if mode_explicit {
+        false
+    } else {
+        detected_env.is_some() && !stdout_is_tty
+    };
+    let agent_auto = agent_on && options.agent.is_none() && !agent::env_forces_agent_on() && mode_explicit == false;
+    shell.set_agent_mode(agent_on);
+    shell.set_agent_env(detected_env.clone());
+    shell.set_agent_auto_detected(agent_auto);
+    shell.set_agent_flag_given(agent_flag_given);
+    if agent_on {
+        let defaults = agent::AgentCaps::default();
+        shell.set_max_rows(options.max_rows.or(if options.max_rows_set {
+            None
+        } else {
+            defaults.max_rows
+        }));
+        shell.set_max_bytes(options.max_bytes.or(if options.max_bytes_set {
+            None
+        } else {
+            defaults.max_bytes
+        }));
+        shell.set_max_cell_width(options.max_cell_width.or(if options.max_cell_width_set {
+            None
+        } else {
+            defaults.max_cell_width
+        }));
+        if !mode_explicit {
+            shell.set_mode(crate::output::OutputMode::Agent);
+            shell.set_mode_explicit(false);
+        }
+    } else {
+        if let Some(max_rows) = options.max_rows {
+            shell.set_max_rows(Some(max_rows));
+        }
+        if let Some(max_bytes) = options.max_bytes {
+            shell.set_max_bytes(Some(max_bytes));
+        }
+        if let Some(max_cell_width) = options.max_cell_width {
+            shell.set_max_cell_width(Some(max_cell_width));
+        }
+    }
+    if agent_auto {
+        if let Some(env) = detected_env.as_deref() {
+            eprintln!(
+                "simvec agent mode on: {env} is set and stdout is not a terminal; --no-agent turns it off, .help agent explains the output"
+            );
+        }
     }
 
     let scripted = options.command.is_some() || options.file.is_some() || options.batch;
@@ -188,7 +229,13 @@ fn run_shell(options: Options) -> i32 {
         loader::claim_stdin();
         shell.run_batch(std::io::stdin().lock());
     }
-    shell.exit_code()
+    let code = shell.exit_code();
+    if code != 0 && !shell.agent_mode() && !stdout_is_tty && !shell.agent_flag_given() {
+        eprintln!(
+            "hint: --agent renders errors as JSON and results compactly for AI agents (simvec --help lists all options; --no-agent disables this hint)"
+        );
+    }
+    code
 }
 
 fn report(err: &CliError, error_json: bool) {
@@ -208,7 +255,13 @@ fn parse_args(args: Vec<String>) -> std::result::Result<Invocation, CliError> {
     let mut storage_json: Option<String> = None;
     let mut storage_file: Option<String> = None;
     let mut mode = None;
-    let mut max_rows = None;
+    let mut max_rows: Option<usize> = None;
+    let mut max_rows_set = false;
+    let mut max_bytes: Option<u64> = None;
+    let mut max_bytes_set = false;
+    let mut max_cell_width: Option<usize> = None;
+    let mut max_cell_width_set = false;
+    let mut agent: Option<bool> = None;
     let mut stats = false;
     let mut error_format = ErrorFormat::Auto;
     let mut read_only = false;
@@ -242,17 +295,30 @@ fn parse_args(args: Vec<String>) -> std::result::Result<Invocation, CliError> {
                 let raw = require_value(&mut iter, "--mode")?;
                 mode = Some(OutputMode::parse(&raw).ok_or_else(|| {
                     CliError::usage(format!(
-                        "--mode: unknown mode {raw:?}; expected json|pretty|jsonl|csv|table|raw"
+                        "--mode: unknown mode {raw:?}; expected json|pretty|jsonl|csv|table|raw|agent"
                     ))
                 })?);
             }
             "--max-rows" => {
                 let raw = require_value(&mut iter, "--max-rows")?;
-                let rows: usize = raw.parse().map_err(|err| {
-                    CliError::usage(format!("--max-rows: invalid number {raw:?}: {err}"))
-                })?;
-                max_rows = Some(rows);
+                max_rows = agent::parse_cap(&raw, "--max-rows").map_err(CliError::usage)?;
+                max_rows_set = true;
             }
+            "--max-bytes" => {
+                let raw = require_value(&mut iter, "--max-bytes")?;
+                let parsed =
+                    agent::parse_cap(&raw, "--max-bytes").map_err(CliError::usage)?;
+                max_bytes = parsed.map(|value| value as u64);
+                max_bytes_set = true;
+            }
+            "--max-cell-width" => {
+                let raw = require_value(&mut iter, "--max-cell-width")?;
+                max_cell_width =
+                    agent::parse_cap(&raw, "--max-cell-width").map_err(CliError::usage)?;
+                max_cell_width_set = true;
+            }
+            "--agent" => agent = Some(true),
+            "--no-agent" => agent = Some(false),
             "--error-format" => {
                 let raw = require_value(&mut iter, "--error-format")?;
                 error_format = ErrorFormat::parse(&raw).ok_or_else(|| {
@@ -307,6 +373,12 @@ fn parse_args(args: Vec<String>) -> std::result::Result<Invocation, CliError> {
         storage,
         mode,
         max_rows,
+        max_rows_set,
+        max_bytes,
+        max_bytes_set,
+        max_cell_width,
+        max_cell_width_set,
+        agent,
         stats,
         error_format,
         read_only,

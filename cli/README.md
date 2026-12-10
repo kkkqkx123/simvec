@@ -31,8 +31,12 @@ simvec [OPTIONS] <engine-dir> [command]
 -f, --file <script>  先执行脚本文件
 --storage <json>     引擎级 StorageConfig（WAL/checkpoint/payload 压缩/维护线程池）
 --storage-file <p>   从 JSON 文件读取 StorageConfig
---mode <name>        结果渲染：json|pretty|jsonl|csv|table|raw
---max-rows <n>       数组结果截断到 n 条数据行
+--mode <name>        结果渲染：json|pretty|jsonl|csv|table|raw|agent
+--max-rows <n>       数组结果截断到 n 条数据行（off/0/-1 = 无限）
+--max-bytes <n>      agent 打印字节上限（off/0/-1 = 无限）
+--max-cell-width <n> agent 单元格字符上限（off/0/-1 = 无限）
+--agent              强制 agent 模式开（紧凑 Markdown、截断 hash、JSON 错误）
+--no-agent           强制 agent 模式关
 --stats              每条命令在 stderr 追加 {"rows","bytes","ms"}
 --error-format <f>   错误渲染：auto|text|json（auto：agent 环境下按 json）
 --read-only          拒绝写入命令（create/upsert/delete/… 一律退出 9）
@@ -76,7 +80,7 @@ target/release/simvec -f setup.simvec ./data       # 先跑脚本
 
 交互态启用行编辑（rustyline）：历史写入 `$SIMVEC_HISTORY`，否则
 `$XDG_STATE_HOME/simvec/history`，否则 `~/.simvec_history`（上限 1000 条、去重）；
-Tab 补全点命令、引擎命令、当前集合名与 `.read`/`.output`/`.open` 的路径；Ctrl-C 丢弃
+Tab 补全点命令、引擎命令、当前集合名、`--space` 空间名与 `.read`/`.output`/`.open` 的路径；Ctrl-C 丢弃
 当前行并留在会话，Ctrl-D 退出。stdin 不是 TTY 时**不**启用行编辑，避免把转义序列写进
 管道；rustyline 初始化失败也会回落到逐行读取，不会让进程失败。
 
@@ -89,7 +93,8 @@ Tab 补全点命令、引擎命令、当前集合名与 `.read`/`.output`/`.open
 .stdout                   .read <path>              .echo on|off
 .bail on|off              .timer on|off             .stats on|off
 .read-only on|off         .error-format auto|text|json
-.mode json|pretty|jsonl|csv|table|raw               .max-rows <n|off>
+.mode json|pretty|jsonl|csv|table|raw|agent               .max-rows <n|off>
+.max-bytes <n|off>   .max-cell-width <n|off>   .show
 .version
 ```
 
@@ -184,12 +189,27 @@ export <c> <path|-> [--format json|jsonl|csv] [--batch-size N] [--limit N]
 - 未闭合引号会进入续行输入，提示符为 `...>`。
 - 以 `#` 开头的行是注释。
 - 结果默认紧凑 JSON；`.mode`/`--mode` 可切 `pretty`（缩进）、`jsonl`（一行一条）、
-  `csv`（表头 + 行）、`table`（对齐表格）、`raw`（只出 payload）。`--max-rows`/`.max-rows`
+  `csv`（表头 + 行）、`table`（对齐表格）、`raw`（只出 payload）、`agent`（紧凑 Markdown）。`--max-rows`/`.max-rows`
   只截断数据行，并在 stderr 报告 `-- truncated K of N rows`。
 - `table` 每列宽度取表头与单元格显示宽度的最大值（上限 48，超出用 `~` 截断；ASCII 记 1、
   非 ASCII 记 2），数字右对齐、其余左对齐，分隔行只用 `-` 与 `+` 以便 `grep`/`awk`；非对象
   数组退化成单列 `value`，标量结果退化成紧凑 JSON。
 - 错误、帮助（除显式 `.help`）、计时与统计走 stderr，不跟随 `.output` 重定向。
+
+## Agent 模式
+
+管道驱动且命中 agent 环境变量、标准输出非终端、又未显式指定 `--mode` 时，结果自动切为
+紧凑 Markdown（`--agent` 强制开，`--no-agent` 强制关，`SIMVEC_AGENT_MODE=1` 等价强制开）。
+显式 `--mode`/`.mode` 永远优先，老脚本无感知。
+
+* 行形态：对象数组取并集列，标量数组退化为单列 `value`，标量退化为紧凑行；表头只写字段名，
+  单元格转义 `|` 与换行，空值渲染为 `NULL`。
+* 截断：默认 `200` 行 / `65536` 字节 / `1000` 字符，`0/-1/off` 为无限；超限只印首/末 `20` 行
+  加省略标记行，`40` 行以下全印但注帽；向量单元格保留前缀并注明维数，`export` 走全量不受影响。
+* 校验：顺序相关的 `FNV-1a` 十六进制哈希覆盖全量结果，空与小结果同样给出；`10` 行以上注总数，
+  超限注放开方法（`.max-rows 0` / `.max-bytes 0`）。
+* 状态：`.show` 输出开关与来源、当前模式、三维上限与集合概要；`.tables` 保持集合名数组不变；
+  `.help agent` 输出完整规则。
 
 ## 测试
 
@@ -197,6 +217,7 @@ export <c> <path|-> [--format json|jsonl|csv] [--batch-size N] [--limit N]
 cargo test -p simvec-cli
 ```
 
-六组集成测试：`coverage`（每命令最小路径）、`errors`（退出码矩阵，含 `9` 只读）、
-`modes`（六输出模式与截断）、`layouts`（dense/sparse/multi/named）、`import_export`
-（三格式回环与 `--infer-types`）、`session`（点命令、agent 探测与退出码保留）。
+七组集成测试：`coverage`（每命令最小路径）、`errors`（退出码矩阵，含 `9` 只读）、
+`modes`（输出模式与截断）、`layouts`（dense/sparse/multi/named）、`import_export`
+（三格式回环与 `--infer-types`）、`session`（点命令、agent 探测与退出码保留）、
+`agent`（自动探测、强制开关、三维截断、hash、`.show`）。

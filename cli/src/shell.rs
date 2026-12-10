@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use simvec::{LocalVectorEngine, StorageConfig};
 
+use crate::agent::{self, AgentCaps};
 use crate::commands;
 use crate::error::{CliError, ErrorKind, Result};
 use crate::lexer::{self, Split};
@@ -32,7 +33,7 @@ const DOT_COMMANDS: &[(&str, &str)] = &[
         "print rows/bytes/milliseconds after each command",
     ),
     (
-        ".mode json|pretty|jsonl|csv|table|raw",
+        ".mode json|pretty|jsonl|csv|table|raw|agent",
         "select result rendering",
     ),
     (
@@ -44,6 +45,15 @@ const DOT_COMMANDS: &[(&str, &str)] = &[
         "refuse write commands for the rest of the session",
     ),
     (".max-rows <n|off>", "truncate data rows in array results"),
+    (
+        ".max-bytes <n|off>",
+        "cap printed bytes in agent results (0/-1 = unlimited)",
+    ),
+    (
+        ".max-cell-width <n|off>",
+        "cap cell characters in agent results (0/-1 = unlimited)",
+    ),
+    (".show", "print agent and session status"),
     (".version", "print the shell version"),
 ];
 
@@ -61,6 +71,11 @@ pub struct Shell {
     read_only: bool,
     quit: bool,
     exit_code: i32,
+    agent_mode: bool,
+    agent_env: Option<String>,
+    agent_auto_detected: bool,
+    agent_flag_given: bool,
+    mode_explicit: bool,
 }
 
 impl Shell {
@@ -82,6 +97,11 @@ impl Shell {
             read_only: false,
             quit: false,
             exit_code: 0,
+            agent_mode: false,
+            agent_env: None,
+            agent_auto_detected: false,
+            agent_flag_given: false,
+            mode_explicit: false,
         })
     }
 
@@ -110,8 +130,48 @@ impl Shell {
         self.output.set_mode(mode);
     }
 
+    pub fn set_mode_explicit(&mut self, explicit: bool) {
+        self.mode_explicit = explicit;
+    }
+
+    pub fn set_agent_mode(&mut self, agent: bool) {
+        self.agent_mode = agent;
+    }
+
+    pub fn agent_mode(&self) -> bool {
+        self.agent_mode
+    }
+
+    pub fn set_agent_env(&mut self, env: Option<String>) {
+        self.agent_env = env;
+    }
+
+    pub fn set_agent_auto_detected(&mut self, auto: bool) {
+        self.agent_auto_detected = auto;
+    }
+
+    pub fn set_agent_flag_given(&mut self, given: bool) {
+        self.agent_flag_given = given;
+    }
+
+    pub fn agent_flag_given(&self) -> bool {
+        self.agent_flag_given
+    }
+
+    pub fn agent_caps(&self) -> AgentCaps {
+        self.output.agent_caps()
+    }
+
     pub fn set_max_rows(&mut self, max_rows: Option<usize>) {
         self.output.set_max_rows(max_rows);
+    }
+
+    pub fn set_max_bytes(&mut self, max_bytes: Option<u64>) {
+        self.output.set_max_bytes(max_bytes);
+    }
+
+    pub fn set_max_cell_width(&mut self, max_cell_width: Option<usize>) {
+        self.output.set_max_cell_width(max_cell_width);
     }
 
     pub fn exit_code(&self) -> i32 {
@@ -150,7 +210,20 @@ impl Shell {
         };
         loop {
             if let Some(engine) = &self.engine {
-                repl.refresh_collections(engine.collection_names());
+                let names = engine.collection_names();
+                repl.refresh_collections(names.clone());
+                let mut spaces: Vec<String> = Vec::new();
+                for name in &names {
+                    if let Ok(Some(config)) = engine.collection_config(name) {
+                        for space in config.vectors.keys() {
+                            if !spaces.iter().any(|existing| existing == space) {
+                                spaces.push(space.clone());
+                            }
+                        }
+                    }
+                }
+                spaces.sort();
+                repl.refresh_spaces(spaces);
             }
             let prompt = if self.pending.is_empty() {
                 "simvec> "
@@ -308,6 +381,11 @@ impl Shell {
                     return Err(CliError::usage("usage: .help [command]"));
                 }
                 let target = argv.get(1).map(String::as_str);
+                if target == Some("agent") {
+                    print!("{}", agent_help_text());
+                    io::stdout().flush()?;
+                    return Ok(());
+                }
                 let text = match target {
                     Some(name) if name.starts_with('.') => dot_help_text(Some(name))?,
                     other => commands::help_text(other)?,
@@ -371,14 +449,15 @@ impl Shell {
                 Ok(())
             }
             ".mode" => {
-                self.exact(argv, 2, ".mode json|pretty|jsonl|csv|table|raw")?;
+                self.exact(argv, 2, ".mode json|pretty|jsonl|csv|table|raw|agent")?;
                 let mode = OutputMode::parse(&argv[1]).ok_or_else(|| {
                     CliError::usage(format!(
-                        ".mode: unknown mode {}; expected json|pretty|jsonl|csv|table|raw",
+                        ".mode: unknown mode {}; expected json|pretty|jsonl|csv|table|raw|agent",
                         argv[1]
                     ))
                 })?;
                 self.output.set_mode(mode);
+                self.mode_explicit = true;
                 Ok(())
             }
             ".error-format" => {
@@ -398,14 +477,28 @@ impl Shell {
             }
             ".max-rows" => {
                 self.exact(argv, 2, ".max-rows <n|off>")?;
-                if argv[1].eq_ignore_ascii_case("off") || argv[1] == "0" {
-                    self.output.set_max_rows(None);
-                } else {
-                    let rows: usize = argv[1].parse().map_err(|err| {
-                        CliError::usage(format!(".max-rows: invalid number {}: {err}", argv[1]))
-                    })?;
-                    self.output.set_max_rows(Some(rows));
-                }
+                let parsed =
+                    agent::parse_cap(&argv[1], ".max-rows").map_err(CliError::usage)?;
+                self.output.set_max_rows(parsed);
+                Ok(())
+            }
+            ".max-bytes" => {
+                self.exact(argv, 2, ".max-bytes <n|off>")?;
+                let parsed =
+                    agent::parse_cap(&argv[1], ".max-bytes").map_err(CliError::usage)?;
+                self.output.set_max_bytes(parsed.map(|value| value as u64));
+                Ok(())
+            }
+            ".max-cell-width" => {
+                self.exact(argv, 2, ".max-cell-width <n|off>")?;
+                let parsed = agent::parse_cap(&argv[1], ".max-cell-width")
+                    .map_err(CliError::usage)?;
+                self.output.set_max_cell_width(parsed);
+                Ok(())
+            }
+            ".show" => {
+                self.exact(argv, 1, ".show")?;
+                self.print_show();
                 Ok(())
             }
             ".version" => {
@@ -517,4 +610,101 @@ fn parse_flag(value: &str, command: &str) -> Result<bool> {
             "{command}: expected on/off or 1/0, got {value:?}"
         ))),
     }
+}
+
+impl Shell {
+    fn print_show(&self) {
+        if self.agent_mode {
+            let id = match self.agent_env.as_deref() {
+                Some(env) => agent::agent_id_for_env(env),
+                None => "flag".to_string(),
+            };
+            if self.agent_auto_detected {
+                if let Some(env) = self.agent_env.as_deref() {
+                    println!("agent: on ({id}, auto-detected via {env})");
+                } else {
+                    println!("agent: on ({id})");
+                }
+            } else {
+                println!("agent: on ({id})");
+            }
+        } else {
+            println!("agent: off");
+        }
+        let mode_label = if self.agent_mode && !self.mode_explicit {
+            format!("{} (agent auto)", self.output.mode().as_str())
+        } else if self.mode_explicit {
+            format!("{} (explicit)", self.output.mode().as_str())
+        } else {
+            self.output.mode().as_str().to_string()
+        };
+        println!("mode: {mode_label}");
+        let caps = self.output.agent_caps();
+        let rows = caps.max_rows.map_or("unlimited".to_string(), |v| v.to_string());
+        let bytes = caps.max_bytes.map_or("unlimited".to_string(), |v| v.to_string());
+        let cell = caps
+            .max_cell_width
+            .map_or("unlimited".to_string(), |v| v.to_string());
+        println!("max-rows: {rows}, max-bytes: {bytes}, max-cell-width: {cell} (0/-1 = unlimited)");
+        println!("stats: {}", if self.stats { "on" } else { "off" });
+        match self.engine.as_ref() {
+            None => println!("(no engine is open; use .open <path>)"),
+            Some(engine) => {
+                let names = engine.collection_names();
+                if names.is_empty() {
+                    println!("(no collections)");
+                }
+                for name in names {
+                    match engine.collection_config(&name) {
+                        Ok(Some(config)) => {
+                            let live = engine.count(&name).unwrap_or(0);
+                            let spaces = config.vectors.len();
+                            let detail = config
+                                .vectors
+                                .iter()
+                                .next()
+                                .map(|(space, params)| {
+                                    let label = if space.is_empty() {
+                                        "default".to_string()
+                                    } else {
+                                        space.clone()
+                                    };
+                                    format!(
+                                        "{label}:{:?}/dim={}",
+                                        params.kind(),
+                                        params.vector_size()
+                                    )
+                                })
+                                .unwrap_or_default();
+                            if spaces <= 1 {
+                                println!("- {name}: live={live}, {detail}");
+                            } else {
+                                println!("- {name}: live={live}, spaces={spaces}, e.g. {detail}");
+                            }
+                        }
+                        Err(_) | Ok(None) => println!("- {name}: unavailable"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn agent_help_text() -> String {
+    let mut text = String::from("Agent mode renders results and errors for AI coding agents.\n");
+    text.push_str("It turns on automatically when an agent env var (e.g. CLAUDECODE) is set,\n");
+    text.push_str("stdout is not a terminal, and no output-format flag was passed.\n");
+    text.push_str("--agent forces it on, --no-agent forces it off, SIMVEC_AGENT_MODE=1 forces it on.\n");
+    text.push_str("\nOutput rules:\n");
+    text.push_str("  - results are compact Markdown tables, one row per record\n");
+    text.push_str("  - at most 200 rows / 65536 bytes print in full; beyond that the\n");
+    text.push_str("    first and last 20 rows are shown around an omitted-rows marker,\n");
+    text.push_str("    plus a footer with an order-dependent hash of the full result\n");
+    text.push_str("  - long cell values are cut at 1000 chars with a marker; vectors keep dim\n");
+    text.push_str("  - errors go to stderr as JSON {kind, code, message}\n");
+    text.push_str("\nUseful settings (explicit settings win over agent defaults):\n");
+    text.push_str("  .mode agent|json|..., .max-rows N, .max-bytes N, .max-cell-width N (0/-1 = unlimited)\n");
+    text.push_str("  .show (agent status), .tables (collection names)\n");
+    text.push_str("  search modes: KNN/Range/TopK via search_vector --radius/--threshold/--limit\n");
+    text
 }

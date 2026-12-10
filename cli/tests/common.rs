@@ -19,7 +19,7 @@ pub struct Run {
 /// Environment variables that make the binary switch errors to JSON. The test
 /// suite may itself run under an agent (these are exported by CI runners), so
 /// every child clears them and only the agent tests set one back. Kept in sync
-/// with `cli/src/lib.rs::AGENT_MARKERS`.
+/// with `cli/src/agent.rs::AGENT_MARKERS` plus `AGENT_MODE_ENV`.
 const AGENT_MARKERS: &[&str] = &[
     "SIMVEC_AGENT",
     "AI_AGENT",
@@ -33,6 +33,7 @@ const AGENT_MARKERS: &[&str] = &[
     "COPILOT_AGENT",
     "COPILOT_CLI",
     "COPILOT_AGENT_SESSION_ID",
+    "SIMVEC_AGENT_MODE",
 ];
 
 fn base_command() -> Command {
