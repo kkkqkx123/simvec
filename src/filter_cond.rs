@@ -9,6 +9,8 @@
 
 use std::collections::HashMap;
 
+use crate::error::VectorSearchError;
+
 /// Payload attached to a vector point: a JSON object keyed by field name.
 pub type Payload = HashMap<String, serde_json::Value>;
 
@@ -217,6 +219,39 @@ impl VectorFilter {
         Self::default()
     }
 
+    /// Reject range conditions that mix bound kinds. JSON parsing already
+    /// enforces this at the boundary; this covers programmatically built
+    /// filters so every read path agrees without its own walk. The
+    /// evaluator re-checks as a backstop for paths that take bare
+    /// filters without query validation.
+    pub fn validate_ranges(&self) -> crate::error::Result<()> {
+        for conditions in [&self.must, &self.must_not, &self.should]
+            .into_iter()
+            .flatten()
+        {
+            for condition in conditions {
+                Self::validate_condition(condition)?;
+            }
+        }
+        if let Some(min_should) = &self.min_should {
+            for condition in &min_should.conditions {
+                Self::validate_condition(condition)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_condition(condition: &FilterCondition) -> crate::error::Result<()> {
+        match &condition.condition {
+            ConditionType::Range(range) => range
+                .check_uniform()
+                .map_err(VectorSearchError::InvalidConfig),
+            ConditionType::Nested { filter } => filter.validate_ranges(),
+            ConditionType::Not { condition } => Self::validate_condition(condition),
+            _ => Ok(()),
+        }
+    }
+
     pub fn must(mut self, condition: FilterCondition) -> Self {
         self.must.get_or_insert_with(Vec::new).push(condition);
         self
@@ -340,7 +375,7 @@ pub enum ConditionType {
         #[schema(value_type = Vec<FilterValue>)]
         values: Vec<PayloadValue>,
     },
-    /// Numeric range over the field value.
+    /// Range over the field value: numbers, datetimes, or uuids.
     Range(RangeCondition),
     IsEmpty,
     IsNull,
@@ -366,13 +401,229 @@ pub enum ConditionType {
     },
 }
 
-/// Numeric range bounds; absent bounds are open.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+/// One endpoint of a range: a number, an RFC3339 datetime, or a uuid.
+///
+/// JSON numbers decode to `Num`; strings decode to `Uuid` when they
+/// normalize to canonical uuid form, otherwise to `Datetime` when they
+/// parse as a datetime (microsecond-truncated). Anything else is rejected
+/// at the boundary so an invalid filter never reaches evaluation.
+/// Serialization writes back the canonical form: numbers as JSON
+/// numbers, datetimes as RFC3339 strings, uuids as lowercase hyphenated
+/// strings.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RangeBound {
+    Num(f64),
+    Datetime(i64),
+    Uuid(String),
+}
+
+impl From<f64> for RangeBound {
+    fn from(value: f64) -> Self {
+        Self::Num(value)
+    }
+}
+
+impl RangeBound {
+    /// Parse a datetime endpoint, truncating to microseconds.
+    pub fn datetime(value: &str) -> crate::error::Result<Self> {
+        parse_datetime_micros(value).map(Self::Datetime).ok_or_else(|| {
+            crate::error::VectorSearchError::InvalidConfig(format!(
+                "range bound '{value}' is not an accepted datetime (RFC3339, e.g. 2014-01-01T00:00:00Z)"
+            ))
+        })
+    }
+
+    /// Parse a uuid endpoint, normalizing to canonical form.
+    pub fn uuid(value: &str) -> crate::error::Result<Self> {
+        canonical_uuid(value).map(Self::Uuid).ok_or_else(|| {
+            crate::error::VectorSearchError::InvalidConfig(format!(
+                "range bound '{value}' is not an accepted uuid"
+            ))
+        })
+    }
+}
+
+impl serde::Serialize for RangeBound {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Num(n) => serializer.serialize_f64(*n),
+            Self::Datetime(micros) => serializer.serialize_str(&format_datetime_micros(*micros)),
+            Self::Uuid(id) => serializer.serialize_str(id),
+        }
+    }
+}
+
+struct BoundVisitor;
+
+impl<'de> serde::de::Visitor<'de> for BoundVisitor {
+    type Value = RangeBound;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a number or a datetime/uuid string")
+    }
+
+    fn visit_i64<E>(self, value: i64) -> std::result::Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(RangeBound::Num(value as f64))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> std::result::Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(RangeBound::Num(value as f64))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> std::result::Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(RangeBound::Num(value))
+    }
+
+    fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        if let Some(id) = canonical_uuid(value) {
+            return Ok(RangeBound::Uuid(id));
+        }
+        if let Some(micros) = parse_datetime_micros(value) {
+            return Ok(RangeBound::Datetime(micros));
+        }
+        Err(E::custom(format!(
+            "range bound '{value}' is neither a uuid nor an accepted datetime (RFC3339, e.g. 2014-01-01T00:00:00Z)"
+        )))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RangeBound {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Filters only cross self-describing boundaries (JSON); a binary
+        // format would fail here loudly rather than misread a bound.
+        deserializer.deserialize_any(BoundVisitor)
+    }
+}
+
+/// Wire shape of one range endpoint for OpenAPI: a JSON number or string.
+/// This mirrors [`RangeBound`] the way [`FilterValue`] mirrors payload
+/// values: runtime keeps the typed form, the schema shows the wire shape.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)]
+enum RangeBoundSchema {
+    Number(f64),
+    Text(String),
+}
+
+/// Microseconds since the Unix epoch for an accepted datetime string:
+/// RFC3339 first, then date-only and naive datetime forms assumed UTC.
+/// Truncates below microseconds so index and evaluator compare the same
+/// value. Returns `None` for anything unparseable.
+pub(crate) fn parse_datetime_micros(s: &str) -> Option<i64> {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp_micros());
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        let day = date.and_hms_opt(0, 0, 0)?;
+        return Some(day.and_utc().timestamp_micros());
+    }
+    for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(s, format) {
+            return Some(naive.and_utc().timestamp_micros());
+        }
+    }
+    None
+}
+
+/// Canonical RFC3339 rendering of microsecond timestamps for range
+/// bounds. Values outside the representable datetime range saturate to
+/// the nearer extreme instead of failing.
+pub(crate) fn format_datetime_micros(micros: i64) -> String {
+    let dt = chrono::DateTime::from_timestamp_micros(micros).unwrap_or_else(|| {
+        if micros < 0 {
+            chrono::DateTime::<chrono::Utc>::MIN_UTC
+        } else {
+            chrono::DateTime::<chrono::Utc>::MAX_UTC
+        }
+    });
+    dt.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+}
+
+/// Canonical lowercase hyphenated form of a uuid input. Accepts hyphenated
+/// and plain hex, braces, and a `urn:uuid:` prefix; upper case is folded.
+/// Returns `None` for anything that is not 32 hex digits.
+pub(crate) fn canonical_uuid(s: &str) -> Option<String> {
+    let rest = s
+        .strip_prefix("urn:uuid:")
+        .or_else(|| s.strip_prefix("URN:UUID:"))
+        .unwrap_or(s);
+    let rest = rest
+        .strip_prefix('{')
+        .and_then(|inner| inner.strip_suffix('}'))
+        .unwrap_or(rest);
+    let hex: String = rest.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hex = hex.to_ascii_lowercase();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+/// Range bounds over numbers, datetimes, or uuids. Absent bounds are open.
+/// All present bounds must share one kind; mixing numbers with
+/// datetime/uuid strings (or datetimes with uuids) is rejected at parse
+/// time and fails closed at evaluation.
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 pub struct RangeCondition {
-    pub gt: Option<f64>,
-    pub gte: Option<f64>,
-    pub lt: Option<f64>,
-    pub lte: Option<f64>,
+    #[schema(value_type = Option<RangeBoundSchema>)]
+    pub gt: Option<RangeBound>,
+    #[schema(value_type = Option<RangeBoundSchema>)]
+    pub gte: Option<RangeBound>,
+    #[schema(value_type = Option<RangeBoundSchema>)]
+    pub lt: Option<RangeBound>,
+    #[schema(value_type = Option<RangeBoundSchema>)]
+    pub lte: Option<RangeBound>,
+}
+
+impl<'de> serde::Deserialize<'de> for RangeCondition {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct Fields {
+            gt: Option<RangeBound>,
+            gte: Option<RangeBound>,
+            lt: Option<RangeBound>,
+            lte: Option<RangeBound>,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        let condition = Self {
+            gt: fields.gt,
+            gte: fields.gte,
+            lt: fields.lt,
+            lte: fields.lte,
+        };
+        condition
+            .check_uniform()
+            .map_err(serde::de::Error::custom)?;
+        Ok(condition)
+    }
 }
 
 impl RangeCondition {
@@ -385,23 +636,69 @@ impl RangeCondition {
         }
     }
 
+    /// All present bounds share one kind; mixing kinds cannot order
+    /// against a single stored value and is rejected.
+    fn check_uniform(&self) -> std::result::Result<(), String> {
+        let mut kind: Option<u8> = None;
+        for bound in [&self.gt, &self.gte, &self.lt, &self.lte]
+            .into_iter()
+            .flatten()
+        {
+            let current = match bound {
+                RangeBound::Num(_) => 0,
+                RangeBound::Datetime(_) => 1,
+                RangeBound::Uuid(_) => 2,
+            };
+            if let Some(previous) = kind {
+                if previous != current {
+                    return Err(
+                        "range bounds mix numeric, datetime and uuid values".to_string()
+                    );
+                }
+            } else {
+                kind = Some(current);
+            }
+        }
+        Ok(())
+    }
+
     pub fn gt(mut self, value: f64) -> Self {
-        self.gt = Some(value);
+        self.gt = Some(RangeBound::Num(value));
         self
     }
 
     pub fn gte(mut self, value: f64) -> Self {
-        self.gte = Some(value);
+        self.gte = Some(RangeBound::Num(value));
         self
     }
 
     pub fn lt(mut self, value: f64) -> Self {
-        self.lt = Some(value);
+        self.lt = Some(RangeBound::Num(value));
         self
     }
 
     pub fn lte(mut self, value: f64) -> Self {
-        self.lte = Some(value);
+        self.lte = Some(RangeBound::Num(value));
+        self
+    }
+
+    pub fn gt_bound(mut self, bound: RangeBound) -> Self {
+        self.gt = Some(bound);
+        self
+    }
+
+    pub fn gte_bound(mut self, bound: RangeBound) -> Self {
+        self.gte = Some(bound);
+        self
+    }
+
+    pub fn lt_bound(mut self, bound: RangeBound) -> Self {
+        self.lt = Some(bound);
+        self
+    }
+
+    pub fn lte_bound(mut self, bound: RangeBound) -> Self {
+        self.lte = Some(bound);
         self
     }
 }

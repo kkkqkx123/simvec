@@ -2,10 +2,17 @@
 //!
 //! The manager owns one [`FieldIndex`] per indexed field. Supported
 //! acceleration:
-//! - `MapIndex`   — equality (`Match` / `MatchAny`) over keyword, boolean
-//!   and string-shaped fields;
-//! - `NumericIndex` — equality plus range (`gt/gte/lt/lte`) over numeric
-//!   fields via a sorted value array with binary search.
+//! - `MapIndex`      — equality (`Match` / `MatchAny`) over keyword and
+//!   string-shaped fields;
+//! - `BoolIndex`     — equality over boolean fields in fixed bitmaps,
+//!   keeping the JSON boolean and `"true"` / `"false"` string forms apart;
+//! - `NumericIndex`  — equality plus range (`gt/gte/lt/lte`) over numeric
+//!   fields via a sorted value array with binary search;
+//! - `DatetimeIndex` — equality plus range over datetime fields, stored
+//!   as microsecond timestamps with the same truncation as the filter
+//!   evaluator;
+//! - `UuidIndex`     — equality plus range over uuid fields in canonical
+//!   string order, equivalent to numeric uuid order.
 //!
 //! Index definitions persist as `payload_indexes.json` in the collection
 //! directory; index contents are derived structures rebuilt from the payload
@@ -16,11 +23,14 @@
 //! the conservative pre-filter contract (a planned mask never excludes a
 //! slot the full filter would accept).
 
+mod bool_index;
+mod datetime_index;
 mod geo_index;
 mod map_index;
 mod numeric_index;
 mod shape_index;
 mod text_index;
+mod uuid_index;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -28,14 +38,17 @@ use std::path::Path;
 use bitvec::prelude::*;
 use serde::{Deserialize, Serialize};
 
+pub(crate) use bool_index::{BoolExport, BoolIndex};
+pub(crate) use datetime_index::DatetimeIndex;
 pub(crate) use geo_index::GeoIndex;
 pub(crate) use map_index::MapIndex;
 pub(crate) use numeric_index::NumericIndex;
 pub(crate) use shape_index::{Shape, ShapeIndex};
 pub(crate) use text_index::{TextExport, TextIndex};
+pub(crate) use uuid_index::UuidIndex;
 
 use crate::error::{Result, VectorSearchError};
-use crate::types::{ConditionType, FilterCondition, Payload, PayloadSchemaType, VectorFilter};
+use crate::types::{ConditionType, FilterCondition, Payload, PayloadSchemaType, PointId, VectorFilter};
 
 /// A persisted payload index definition (`payload_indexes.json`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -47,10 +60,13 @@ pub(crate) struct PayloadIndexDef {
 /// Concrete per-field index implementation.
 #[derive(Debug, Clone)]
 pub(crate) enum FieldIndex {
+    Bool(BoolIndex),
+    Datetime(DatetimeIndex),
     Map(MapIndex),
     Numeric(NumericIndex),
     Geo(GeoIndex),
     Text(TextIndex),
+    Uuid(UuidIndex),
 }
 
 impl FieldIndex {
@@ -60,9 +76,12 @@ impl FieldIndex {
             PayloadSchemaType::Integer | PayloadSchemaType::Float => {
                 Self::Numeric(NumericIndex::new(field, capacity))
             }
+            PayloadSchemaType::Bool => Self::Bool(BoolIndex::new(capacity)),
+            PayloadSchemaType::Datetime => Self::Datetime(DatetimeIndex::new(field, capacity)),
+            PayloadSchemaType::Uuid => Self::Uuid(UuidIndex::new(field, capacity)),
             PayloadSchemaType::Geo => Self::Geo(GeoIndex::new(capacity)),
             PayloadSchemaType::Text => Self::Text(TextIndex::new(capacity)),
-            PayloadSchemaType::Keyword | PayloadSchemaType::Bool | PayloadSchemaType::Datetime | PayloadSchemaType::Uuid => {
+            PayloadSchemaType::Keyword => {
                 Self::Map(MapIndex::new(field, capacity))
             }
         }
@@ -70,20 +89,26 @@ impl FieldIndex {
 
     pub(crate) fn resize(&mut self, capacity: usize) {
         match self {
+            Self::Bool(i) => i.resize(capacity),
+            Self::Datetime(i) => i.resize(capacity),
             Self::Map(i) => i.resize(capacity),
             Self::Numeric(i) => i.resize(capacity),
             Self::Geo(i) => i.resize(capacity),
             Self::Text(i) => i.resize(capacity),
+            Self::Uuid(i) => i.resize(capacity),
         }
     }
 
     /// Register a slot's current field value (`None` unregisters).
     pub(crate) fn register_slot(&mut self, slot: u32, value: Option<&serde_json::Value>) {
         match self {
+            Self::Bool(i) => i.register_slot(slot, value),
+            Self::Datetime(i) => i.register_slot(slot, value),
             Self::Map(i) => i.register_slot(slot, value),
             Self::Numeric(i) => i.register_slot(slot, value),
             Self::Geo(i) => i.register_slot(slot, value),
             Self::Text(i) => i.register_slot(slot, value),
+            Self::Uuid(i) => i.register_slot(slot, value),
         }
     }
 
@@ -91,24 +116,35 @@ impl FieldIndex {
     /// cannot be accelerated by this index kind.
     pub(crate) fn bits(&self, condition: &ConditionType) -> Option<BitVec> {
         match self {
+            Self::Bool(i) => i.bits(condition),
+            Self::Datetime(i) => i.bits(condition),
             Self::Map(i) => i.bits(condition),
             Self::Numeric(i) => i.bits(condition),
             Self::Geo(i) => i.bits(condition),
             Self::Text(i) => i.bits(condition),
+            Self::Uuid(i) => i.bits(condition),
         }
     }
 
     pub(crate) fn kind(&self) -> &'static str {
         match self {
+            Self::Bool(_) => "bool",
+            Self::Datetime(_) => "datetime",
             Self::Map(_) => "map",
             Self::Numeric(_) => "numeric",
             Self::Geo(_) => "geo",
             Self::Text(_) => "text",
+            Self::Uuid(_) => "uuid",
         }
     }
 
     fn export(&self) -> PersistedFieldIndex {
         match self {
+            Self::Bool(index) => PersistedFieldIndex::Bool(index.export()),
+            Self::Datetime(index) => PersistedFieldIndex::Datetime {
+                values: index.values().to_vec(),
+                slots: index.slots().to_vec(),
+            },
             Self::Map(index) => {
                 let mut postings: Vec<_> = index
                     .postings()
@@ -124,11 +160,25 @@ impl FieldIndex {
             },
             Self::Geo(index) => PersistedFieldIndex::Geo(index.export()),
             Self::Text(index) => PersistedFieldIndex::Text(index.export()),
+            Self::Uuid(index) => PersistedFieldIndex::Uuid {
+                values: index.values().to_vec(),
+                slots: index.slots().to_vec(),
+            },
         }
     }
 
     fn restore(&mut self, data: PersistedFieldIndex, capacity: usize) -> bool {
         match (self, data) {
+            (Self::Bool(index), PersistedFieldIndex::Bool(export)) => {
+                index.restore(export, capacity);
+                true
+            }
+            (Self::Datetime(index), PersistedFieldIndex::Datetime { values, slots })
+                if values.len() == slots.len() =>
+            {
+                index.restore(values, slots, capacity);
+                true
+            }
             (Self::Map(index), PersistedFieldIndex::Map(postings)) => {
                 index.restore(
                     postings
@@ -153,6 +203,12 @@ impl FieldIndex {
             (Self::Text(index), PersistedFieldIndex::Text(export)) => {
                 index.restore(export);
                 index.resize(capacity);
+                true
+            }
+            (Self::Uuid(index), PersistedFieldIndex::Uuid { values, slots })
+                if values.len() == slots.len() =>
+            {
+                index.restore(values, slots, capacity);
                 true
             }
             _ => false,
@@ -196,10 +252,13 @@ pub(crate) struct PersistedField {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum PersistedFieldIndex {
+    Bool(BoolExport),
+    Datetime { values: Vec<i64>, slots: Vec<u32> },
     Map(Vec<(super::payload_key::Key, Vec<u64>)>),
     Numeric { values: Vec<f64>, slots: Vec<u32> },
     Geo(Vec<(u32, crate::types::GeoPoint)>),
     Text(TextExport),
+    Uuid { values: Vec<String>, slots: Vec<u32> },
 }
 
 const INDEX_FILE: &str = "field_indexes.bin";
@@ -233,28 +292,47 @@ fn unpack_bits(words: &[u64], capacity: usize) -> BitVec {
 
 /// Estimated number of points a filter will admit.
 ///
-/// `min`/`max` bound the true count: it is always
-/// inside `[min, max]`. When an exact pre-filter mask exists the two coincide;
-/// without a mask the estimate falls back to `[0, capacity]`. Planning only
-/// reads `max` (a candidate upper bound), so the estimate can never exclude a
-/// matching point from consideration.
+/// `min`/`max` bound the true count: it is always inside `[min, max]`.
+/// `exp` is the expected count: equal to both bounds for an exact mask,
+/// a midpoint heuristic otherwise (half the candidate upper bound without
+/// any mask). Planning only reads `max` (a candidate upper bound), so the
+/// estimate can never exclude a matching point from consideration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Cardinality {
     pub min: usize,
     pub max: usize,
+    /// Expected admitted count, for future cost comparison between the
+    /// payload-first and vector-first execution paths.
+    pub exp: usize,
 }
 
 impl Cardinality {
-    /// Exact estimate (both bounds equal).
+    /// Exact estimate (all three values equal).
     pub(crate) fn exact(n: usize) -> Self {
-        Self { min: n, max: n }
+        Self {
+            min: n,
+            max: n,
+            exp: n,
+        }
     }
 
-    /// No information: anywhere from zero to `capacity`.
+    /// No information: anywhere from zero to `capacity`, expecting half.
     pub(crate) fn unknown(capacity: usize) -> Self {
         Self {
             min: 0,
             max: capacity,
+            exp: capacity / 2,
+        }
+    }
+
+    /// Bounded but inexact: inside `[0, upper]`, expecting the midpoint.
+    /// Used when a pre-filter mask exists yet uncovered clauses may still
+    /// narrow the true count below it.
+    pub(crate) fn bounded(upper: usize) -> Self {
+        Self {
+            min: 0,
+            max: upper,
+            exp: upper / 2,
         }
     }
 }
@@ -272,8 +350,9 @@ pub(crate) struct FilterPlan {
     /// Accelerated conditions, formatted `<field>(<kind>)` for explain /
     /// metrics.
     pub indexes_used: Vec<String>,
-    /// Estimated candidate cardinality. `min == max` when a pre-filter mask
-    /// made the estimate exact.
+    /// Estimated candidate cardinality. `min == max` only when a pre-filter
+    /// mask exists and every present clause group was fully accelerated;
+    /// otherwise the true count may fall below the mask.
     pub cardinality: Cardinality,
 }
 
@@ -418,7 +497,20 @@ impl PayloadIndexManager {
     /// Resolve one condition against its declared index, sized to the live
     /// slot capacity. `None` means the field or predicate cannot narrow the
     /// candidate set and must stay a post-filter.
-    fn condition_mask(&self, cond: &FilterCondition, capacity: usize) -> Option<BitVec> {
+    ///
+    /// `HasId` conditions bypass the field indexes and resolve through the
+    /// caller's id directory instead; without a resolver they stay
+    /// post-filtered like any unindexed predicate.
+    fn condition_mask(
+        &self,
+        cond: &FilterCondition,
+        capacity: usize,
+        resolve_id: Option<&dyn Fn(&PointId) -> Option<u32>>,
+    ) -> Option<BitVec> {
+        if let ConditionType::HasId { ids } = &cond.condition {
+            let resolve = resolve_id?;
+            return Some(Self::has_id_mask(ids, resolve, capacity));
+        }
         let m = self.indexes.get(&cond.field)?;
         // Shape predicates are available for every schema, including fields
         // whose typed index cannot answer the condition itself.
@@ -434,6 +526,25 @@ impl PayloadIndexManager {
             mask.resize(capacity, false);
         }
         Some(mask)
+    }
+
+    /// Slots holding one of `ids`, through the caller's id directory.
+    /// Unresolvable ids name no live point and contribute no bit; an empty
+    /// set yields an empty mask, which is exact because no point can match.
+    fn has_id_mask(
+        ids: &[PointId],
+        resolve: &dyn Fn(&PointId) -> Option<u32>,
+        capacity: usize,
+    ) -> BitVec {
+        let mut mask = BitVec::repeat(false, capacity);
+        for id in ids {
+            if let Some(slot) = resolve(id) {
+                if (slot as usize) < mask.len() {
+                    mask.set(slot as usize, true);
+                }
+            }
+        }
+        mask
     }
 
     /// Complement of an exact condition mask. Index masks are exact over the
@@ -458,6 +569,7 @@ impl PayloadIndexManager {
         conditions: &[FilterCondition],
         min_count: usize,
         capacity: usize,
+        resolve_id: Option<&dyn Fn(&PointId) -> Option<u32>>,
     ) -> Option<BitVec> {
         if conditions.is_empty() {
             return None;
@@ -470,7 +582,7 @@ impl PayloadIndexManager {
         }
         let mut masks = Vec::with_capacity(conditions.len());
         for cond in conditions {
-            masks.push(self.condition_mask(cond, capacity)?);
+            masks.push(self.condition_mask(cond, capacity, resolve_id)?);
         }
         if min_count == 1 {
             let mut acc = masks.remove(0);
@@ -506,29 +618,44 @@ impl PayloadIndexManager {
     /// clauses has no usable index, so the mask can never exclude a matching
     /// slot; the full filter still runs on every candidate.
     ///
-    /// Returns `pre_mask = None` when nothing was accelerated, meaning the
-    /// whole filter runs post-filter exactly like before this manager
-    /// existed.
-    pub(crate) fn plan_filter(&self, filter: &VectorFilter, capacity: usize) -> FilterPlan {
+    /// Plan with id-directory resolution for `HasId` conditions. The
+    /// resolver maps a point id to its live slot; ids it cannot resolve
+    /// name no live point. Masks built this way stay exact because the id
+    /// directory is authoritative and the full filter re-verifies every
+    /// surviving candidate.
+    pub(crate) fn plan_filter_with_ids(
+        &self,
+        filter: &VectorFilter,
+        capacity: usize,
+        resolve_id: Option<&dyn Fn(&PointId) -> Option<u32>>,
+    ) -> FilterPlan {
         let mut plan = FilterPlan {
             pre_mask: None,
             remaining_must: Vec::new(),
             indexes_used: Vec::new(),
             cardinality: Cardinality::unknown(capacity),
         };
+        // Exact only while every present clause group was fully
+        // accelerated; any skipped clause may still narrow the true count
+        // below the mask, so the estimate degrades to a bounded interval.
+        let mut covered = true;
         let mut acc: Option<BitVec> = None;
         if let Some(must) = filter.must.as_ref() {
             for cond in must {
-                let Some(m) = self.indexes.get(&cond.field) else {
+                let kind = if matches!(cond.condition, ConditionType::HasId { .. }) {
+                    Some("has_id")
+                } else {
+                    self.indexes.get(&cond.field).map(|m| m.index.kind())
+                };
+                let Some(cond_mask) = self.condition_mask(cond, capacity, resolve_id) else {
                     plan.remaining_must.push(cond.clone());
+                    covered = false;
                     continue;
                 };
-                let Some(cond_mask) = self.condition_mask(cond, capacity) else {
-                    plan.remaining_must.push(cond.clone());
-                    continue;
-                };
+                // A mask implies its kind label exists: directory ids label
+                // as `has_id`, declared fields through their index kind.
                 plan.indexes_used
-                    .push(format!("{}({})", cond.field, m.index.kind()));
+                    .push(format!("{}({})", cond.field, kind.unwrap_or("map")));
                 acc = Some(match acc {
                     Some(prev) => prev & cond_mask,
                     None => cond_mask,
@@ -537,14 +664,18 @@ impl PayloadIndexManager {
         }
         if let Some(must_not) = filter.must_not.as_ref() {
             for cond in must_not {
-                let Some(cond_mask) = self.condition_mask(cond, capacity) else {
+                let Some(cond_mask) = self.condition_mask(cond, capacity, resolve_id) else {
+                    covered = false;
                     continue;
                 };
-                let kind = self
-                    .indexes
-                    .get(&cond.field)
-                    .map(|m| m.index.kind())
-                    .unwrap_or("map");
+                let kind = if matches!(cond.condition, ConditionType::HasId { .. }) {
+                    "has_id"
+                } else {
+                    self.indexes
+                        .get(&cond.field)
+                        .map(|m| m.index.kind())
+                        .unwrap_or("map")
+                };
                 plan.indexes_used
                     .push(format!("{}({}:must_not)", cond.field, kind));
                 let inverted = Self::invert_mask(&cond_mask, capacity);
@@ -555,23 +686,31 @@ impl PayloadIndexManager {
             }
         }
         if let Some(should) = filter.should.as_ref() {
-            if let Some(union) = self.should_mask(should, 1, capacity) {
+            if should.is_empty() {
+                // Constrains nothing; skip without affecting coverage.
+            } else if let Some(union) = self.should_mask(should, 1, capacity, resolve_id) {
                 plan.indexes_used.push("should".to_string());
                 acc = Some(match acc {
                     Some(prev) => prev & union,
                     None => union,
                 });
+            } else {
+                covered = false;
             }
         }
         if let Some(min_should) = filter.min_should.as_ref() {
-            if let Some(counted) =
-                self.should_mask(&min_should.conditions, min_should.min_count, capacity)
+            if min_should.conditions.is_empty() {
+                // Constrains nothing; skip without affecting coverage.
+            } else if let Some(counted) =
+                self.should_mask(&min_should.conditions, min_should.min_count, capacity, resolve_id)
             {
                 plan.indexes_used.push("min_should".to_string());
                 acc = Some(match acc {
                     Some(prev) => prev & counted,
                     None => counted,
                 });
+            } else {
+                covered = false;
             }
         }
         // Intersect with the explicit live mask so tombstoned slots are never
@@ -585,7 +724,8 @@ impl PayloadIndexManager {
             }
         }
         plan.cardinality = match acc.as_ref() {
-            Some(mask) => Cardinality::exact(mask.count_ones()),
+            Some(mask) if covered => Cardinality::exact(mask.count_ones()),
+            Some(mask) => Cardinality::bounded(mask.count_ones()),
             None => Cardinality::unknown(capacity),
         };
         plan.pre_mask = acc;

@@ -249,17 +249,14 @@ impl KindStore {
         }
         // Derived field indexes may narrow the candidate set via a pre-filter
         // mask. The mask is only an upper bound: the full filter still runs on
-        // every surviving candidate.
-        let filter_plan = query.filter.as_ref().and_then(|filter| {
-            if inner.payload_indexes.is_empty() {
-                None
-            } else {
-                Some(
-                    inner
-                        .payload_indexes
-                        .plan_filter(filter, inner.points.len()),
-                )
-            }
+        // every surviving candidate. Id conditions resolve through the point
+        // directory even when no field index is declared.
+        let filter_plan = query.filter.as_ref().map(|filter| {
+            inner.payload_indexes.plan_filter_with_ids(
+                filter,
+                inner.points.len(),
+                Some(&|id| inner.reverse.get(id)),
+            )
         });
         let filter_cardinality_max = filter_plan.as_ref().map(|plan| plan.cardinality_max());
         let pre_mask = filter_plan.and_then(|plan| plan.pre_mask);

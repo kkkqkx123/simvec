@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use bitvec::prelude::*;
 
-use crate::types::ConditionType;
+use crate::types::{ConditionType, RangeBound};
 
 /// Range index over one numeric payload field.
 #[derive(Debug, Clone)]
@@ -136,16 +136,23 @@ impl NumericIndex {
     pub(crate) fn bits(&self, condition: &ConditionType) -> Option<BitVec> {
         match condition {
             ConditionType::Range(rc) => {
-                let lo = if let Some(gte) = rc.gte.and_then(normalize) {
+                // Only numeric bounds apply here; a datetime or uuid bound
+                // belongs to its own index, so decline instead of
+                // misreading it.
+                let gte = num_bound(&rc.gte).ok()?;
+                let gt = num_bound(&rc.gt).ok()?;
+                let lte = num_bound(&rc.lte).ok()?;
+                let lt = num_bound(&rc.lt).ok()?;
+                let lo = if let Some(gte) = gte {
                     self.sorted.partition_point(|&x| x < gte)
-                } else if let Some(gt) = rc.gt.and_then(normalize) {
+                } else if let Some(gt) = gt {
                     self.sorted.partition_point(|&x| x <= gt)
                 } else {
                     0
                 };
-                let hi = if let Some(lte) = rc.lte.and_then(normalize) {
+                let hi = if let Some(lte) = lte {
                     self.sorted.partition_point(|&x| x <= lte)
-                } else if let Some(lt) = rc.lt.and_then(normalize) {
+                } else if let Some(lt) = lt {
                     self.sorted.partition_point(|&x| x < lt)
                 } else {
                     self.sorted.len()
@@ -204,6 +211,17 @@ fn normalize(v: f64) -> Option<f64> {
         return None;
     }
     Some(if v == 0.0 { 0.0 } else { v })
+}
+
+/// Numeric value of a range bound, normalizing like registration.
+/// A datetime or uuid bound belongs to its own index: decline the whole
+/// condition so planning falls back to the full filter.
+fn num_bound(bound: &Option<RangeBound>) -> Result<Option<f64>, ()> {
+    match bound {
+        None => Ok(None),
+        Some(RangeBound::Num(n)) => Ok(normalize(*n)),
+        _ => Err(()),
+    }
 }
 
 fn parse_number(value: &str) -> Option<f64> {

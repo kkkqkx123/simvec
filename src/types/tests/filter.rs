@@ -52,8 +52,8 @@ fn test_range_condition_default() {
 #[test]
 fn test_range_condition_builder() {
     let r = RangeCondition::new().gte(1.5).lt(10.0);
-    assert_eq!(r.gte, Some(1.5));
-    assert_eq!(r.lt, Some(10.0));
+    assert_eq!(r.gte, Some(RangeBound::Num(1.5)));
+    assert_eq!(r.lt, Some(RangeBound::Num(10.0)));
     assert!(r.gt.is_none());
     assert!(r.lte.is_none());
 }
@@ -197,4 +197,76 @@ fn test_min_should_condition() {
     };
     assert_eq!(ms.min_count, 1);
     assert_eq!(ms.conditions.len(), 1);
+}
+
+#[test]
+fn test_range_bound_json_sniffing() {
+    // Numbers stay numeric, preserving the existing wire shape.
+    let r: RangeCondition = serde_json::from_str(r#"{"gte": 1.5, "lt": 10}"#).unwrap();
+    assert_eq!(r.gte, Some(RangeBound::Num(1.5)));
+    assert_eq!(r.lt, Some(RangeBound::Num(10.0)));
+    // Datetime strings become microsecond timestamps.
+    let r: RangeCondition =
+        serde_json::from_str(r#"{"gte": "2024-01-01T00:00:00Z"}"#).unwrap();
+    assert!(matches!(r.gte, Some(RangeBound::Datetime(_))));
+    // Uuid strings normalize before datetime parsing is attempted.
+    let r: RangeCondition =
+        serde_json::from_str(r#"{"gte": "550E8400-E29B-41D4-A716-446655440000"}"#).unwrap();
+    assert_eq!(
+        r.gte,
+        Some(RangeBound::Uuid(
+            "550e8400-e29b-41d4-a716-446655440000".to_string()
+        ))
+    );
+    // Mixed kinds are rejected at the boundary, not silently ordered.
+    assert!(serde_json::from_str::<RangeCondition>(r#"{"gte": 1.5, "lt": "2024-01-01T00:00:00Z"}"#).is_err());
+    assert!(serde_json::from_str::<RangeCondition>(
+        r#"{"gte": "2024-01-01T00:00:00Z", "lt": "550e8400-e29b-41d4-a716-446655440000"}"#
+    )
+    .is_err());
+    // Neither a uuid nor a datetime.
+    assert!(serde_json::from_str::<RangeCondition>(r#"{"gte": "not a bound"}"#).is_err());
+    // Serialization writes back the canonical wire form.
+    let text = serde_json::to_string(&r).unwrap();
+    assert!(text.contains("550e8400-e29b-41d4-a716-446655440000"));
+}
+
+#[test]
+fn test_range_typed_builders() {
+    let r = RangeCondition::new()
+        .gte_bound(RangeBound::datetime("2024-06-01").unwrap())
+        .lt_bound(RangeBound::datetime("2024-07-01T00:00:00Z").unwrap());
+    assert!(matches!(r.gte, Some(RangeBound::Datetime(_))));
+    assert!(matches!(r.lt, Some(RangeBound::Datetime(_))));
+    assert!(RangeBound::datetime("not a date").is_err());
+    let r = RangeCondition::new()
+        .gte_bound(RangeBound::uuid("6ba7b810-9dad-11d1-80b4-00c04fd430c8").unwrap());
+    assert!(matches!(r.gte, Some(RangeBound::Uuid(_))));
+    assert!(RangeBound::uuid("not-a-uuid").is_err());
+}
+
+#[test]
+fn test_datetime_truncation_and_uuid_forms() {
+    // Sub-microsecond input truncates to the same instant for both spellings.
+    let a = RangeBound::datetime("2024-01-01T00:00:00.123456789Z").unwrap();
+    let b = RangeBound::datetime("2024-01-01T00:00:00.123456Z").unwrap();
+    assert_eq!(a, b);
+    // Accepted uuid input forms share one canonical value.
+    let hyphenated = RangeBound::uuid("550e8400-e29b-41d4-a716-446655440000").unwrap();
+    assert_eq!(
+        RangeBound::uuid("550e8400e29b41d4a716446655440000").unwrap(),
+        hyphenated
+    );
+    assert_eq!(
+        RangeBound::uuid("{550E8400-E29B-41D4-A716-446655440000}").unwrap(),
+        hyphenated
+    );
+    assert_eq!(
+        RangeBound::uuid("urn:uuid:550e8400-e29b-41d4-a716-446655440000").unwrap(),
+        hyphenated
+    );
+    // Date-only input parses to midnight UTC.
+    let midnight = RangeBound::datetime("2024-01-01").unwrap();
+    let stamped = RangeBound::datetime("2024-01-01T00:00:00Z").unwrap();
+    assert_eq!(midnight, stamped);
 }

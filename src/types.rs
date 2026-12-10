@@ -11,7 +11,7 @@ pub use self::point::*;
 pub use self::query::*;
 pub use crate::filter_cond::{
     ConditionType, FilterCondition, GeoBoundingBox, GeoPoint, GeoRadius, MinShouldCondition,
-    PayloadSchemaType, PayloadSelector, PayloadValue, PointId, RangeCondition,
+    PayloadSchemaType, PayloadSelector, PayloadValue, PointId, RangeBound, RangeCondition,
     ValuesCountCondition, VectorFilter,
 };
 

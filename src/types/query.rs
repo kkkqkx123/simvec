@@ -308,6 +308,13 @@ impl SearchQuery {
                 ));
             }
         }
+        if let Some(filter) = &self.filter {
+            // Mixed-kind range bounds would otherwise flow into planning
+            // and the exact scan's swallowing post-filter; reject them at
+            // the boundary like the other malformed-query guards above.
+            // Bare-filter paths surface the same error from the evaluator.
+            filter.validate_ranges()?;
+        }
         Ok(())
     }
 

@@ -101,11 +101,15 @@ impl CollectionStore {
             }
             let mask = query.filter.as_ref().and_then(|f| {
                 let capacity = inner.meta.slot_capacity as usize;
-                // Prefer per-field index acceleration (numeric ranges plus
-                // equality on declared fields); when no condition could be
+                // Prefer per-field index acceleration (declared fields plus
+                // id-directory resolution); when no condition could be
                 // accelerated fall back to the auto-populated equality
                 // bitmap, and finally to no mask at all.
-                match inner.payload_indexes.plan_filter(f, capacity) {
+                match inner.payload_indexes.plan_filter_with_ids(
+                    f,
+                    capacity,
+                    Some(&|id| inner.lookup_slot(id)),
+                ) {
                     plan if plan.pre_mask.is_some() => plan.pre_mask,
                     _ => inner.filter_bitmap.build_mask(f),
                 }

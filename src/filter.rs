@@ -9,7 +9,7 @@
 
 use std::cmp::Ordering;
 
-use crate::error::Result;
+use crate::error::{Result, VectorSearchError};
 use crate::types::{
     ConditionType, FilterCondition, MinShouldCondition, Payload, PointId, VectorFilter,
 };
@@ -84,7 +84,10 @@ fn eval_condition(
         ConditionType::MatchAny { values } => Ok(get_field(payload, &condition.field)
             .is_some_and(|v| values.iter().any(|expected| value_equals_any(v, expected)))),
         ConditionType::Range(range) => {
-            Ok(get_field(payload, &condition.field).is_some_and(|v| eval_range(v, range)))
+            let Some(v) = get_field(payload, &condition.field) else {
+                return Ok(false);
+            };
+            eval_range(v, range)
         }
         ConditionType::IsEmpty => {
             Ok(get_field(payload, &condition.field).is_some_and(is_empty_value))
@@ -162,11 +165,137 @@ fn eval_condition(
     }
 }
 
-fn eval_range(v: &serde_json::Value, range: &crate::types::RangeCondition) -> bool {
-    let Some(n) = v.as_f64() else {
-        return false;
-    };
-    eval_f64_range(n, range.gt, range.gte, range.lt, range.lte)
+fn eval_range(v: &serde_json::Value, range: &crate::types::RangeCondition) -> Result<bool> {
+    use crate::types::RangeBound;
+    // All present bounds share one kind (parse time enforces this for
+    // JSON); a programmatically mixed range fails closed here so every
+    // read path agrees without its own validation.
+    let mut kind: Option<u8> = None;
+    for bound in [&range.gt, &range.gte, &range.lt, &range.lte]
+        .into_iter()
+        .flatten()
+    {
+        let current = match bound {
+            RangeBound::Num(_) => 0,
+            RangeBound::Datetime(_) => 1,
+            RangeBound::Uuid(_) => 2,
+        };
+        if let Some(previous) = kind {
+            if previous != current {
+                return Err(VectorSearchError::InvalidConfig(
+                    "range bounds mix numeric, datetime and uuid values".to_string(),
+                ));
+            }
+        } else {
+            kind = Some(current);
+        }
+    }
+    match kind {
+        Some(1) => {
+            let Value::String(s) = v else {
+                return Ok(false);
+            };
+            let Some(t) = crate::filter_cond::parse_datetime_micros(s) else {
+                return Ok(false);
+            };
+            Ok(within(
+                t,
+                datetime_bound(&range.gt),
+                datetime_bound(&range.gte),
+                datetime_bound(&range.lt),
+                datetime_bound(&range.lte),
+            ))
+        }
+        Some(2) => {
+            let Value::String(s) = v else {
+                return Ok(false);
+            };
+            let Some(id) = crate::filter_cond::canonical_uuid(s) else {
+                return Ok(false);
+            };
+            Ok(within(
+                id,
+                uuid_bound(&range.gt)?,
+                uuid_bound(&range.gte)?,
+                uuid_bound(&range.lt)?,
+                uuid_bound(&range.lte)?,
+            ))
+        }
+        // No bounds, like all-numeric bounds, follows legacy numeric
+        // comparison: only numeric stored values satisfy it. Typed
+        // indexes decline unbounded ranges, so both paths agree here.
+        _ => {
+            let Some(n) = v.as_f64() else {
+                return Ok(false);
+            };
+            Ok(eval_f64_range(
+                n,
+                num_bound(&range.gt),
+                num_bound(&range.gte),
+                num_bound(&range.lt),
+                num_bound(&range.lte),
+            ))
+        }
+    }
+}
+
+fn num_bound(bound: &Option<crate::types::RangeBound>) -> Option<f64> {
+    match bound {
+        Some(crate::types::RangeBound::Num(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+fn datetime_bound(bound: &Option<crate::types::RangeBound>) -> Option<i64> {
+    match bound {
+        Some(crate::types::RangeBound::Datetime(t)) => Some(*t),
+        _ => None,
+    }
+}
+
+/// Canonical form of a uuid bound. Bounds arrive canonical from parsing
+/// and constructors; a hand-built non-uuid string fails closed instead
+/// of comparing in the wrong order.
+fn uuid_bound(bound: &Option<crate::types::RangeBound>) -> Result<Option<String>> {
+    match bound {
+        None => Ok(None),
+        Some(crate::types::RangeBound::Uuid(id)) => {
+            crate::filter_cond::canonical_uuid(id)
+                .map(Some)
+                .ok_or_else(|| {
+                    VectorSearchError::InvalidConfig(format!(
+                        "range bound '{id}' is not a uuid"
+                    ))
+                })
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Ordered comparison against four optional bounds for totally ordered
+/// values. The float path keeps its own NaN-guarded helper.
+fn within<T: PartialOrd>(value: T, gt: Option<T>, gte: Option<T>, lt: Option<T>, lte: Option<T>) -> bool {
+    if let Some(gt) = gt {
+        if !(value > gt) {
+            return false;
+        }
+    }
+    if let Some(gte) = gte {
+        if value < gte {
+            return false;
+        }
+    }
+    if let Some(lt) = lt {
+        if !(value < lt) {
+            return false;
+        }
+    }
+    if let Some(lte) = lte {
+        if value > lte {
+            return false;
+        }
+    }
+    true
 }
 
 fn eval_f64_range(
@@ -649,5 +778,92 @@ mod tests {
         assert!(matches(&f, &id(), None).unwrap());
         let f = VectorFilter::new().must(FilterCondition::match_value("color", "red"));
         assert!(!matches(&f, &id(), None).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod range_typed_tests {
+    use super::*;
+    use crate::types::{RangeBound, RangeCondition};
+    use serde_json::json;
+
+    fn payload(kv: &[(&str, serde_json::Value)]) -> Payload {
+        kv.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    }
+
+    fn id() -> PointId {
+        PointId::Num(1)
+    }
+
+    fn matches_ok(filter: &VectorFilter, p: &Payload) -> bool {
+        matches(filter, &id(), Some(p)).unwrap()
+    }
+
+    #[test]
+    fn datetime_range_matches_instants() {
+        let p = payload(&[("at", json!("2024-06-15T12:00:00Z"))]);
+        let inside = VectorFilter::new().must(FilterCondition::range(
+            "at",
+            RangeCondition::new()
+                .gte_bound(RangeBound::datetime("2024-01-01T00:00:00Z").unwrap())
+                .lt_bound(RangeBound::datetime("2024-07-01T00:00:00Z").unwrap()),
+        ));
+        assert!(matches_ok(&inside, &p));
+        let outside = VectorFilter::new().must(FilterCondition::range(
+            "at",
+            RangeCondition::new()
+                .gte_bound(RangeBound::datetime("2024-07-01T00:00:00Z").unwrap()),
+        ));
+        assert!(!matches_ok(&outside, &p));
+        // Date-only bound parses to midnight UTC.
+        let day = VectorFilter::new().must(FilterCondition::range(
+            "at",
+            RangeCondition::new().gte_bound(RangeBound::datetime("2024-06-15").unwrap()),
+        ));
+        assert!(matches_ok(&day, &p));
+        // Non-string stored values never satisfy a datetime range.
+        let p2 = payload(&[("at", json!(1718443200))]);
+        assert!(!matches_ok(&inside, &p2));
+        // Missing field never satisfies a bounded range.
+        assert!(!matches_ok(&inside, &payload(&[])));
+    }
+
+    #[test]
+    fn uuid_range_follows_canonical_order() {
+        let lower = "550e8400-e29b-41d4-a716-446655440000";
+        let upper = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
+        let p = payload(&[("trace", json!(upper))]);
+        let range = VectorFilter::new().must(FilterCondition::range(
+            "trace",
+            RangeCondition::new()
+                .gt_bound(RangeBound::uuid(lower).unwrap())
+                .lte_bound(RangeBound::uuid(upper).unwrap()),
+        ));
+        assert!(matches_ok(&range, &p));
+        // Stored upper-case form normalizes before comparison.
+        let p2 = payload(&[("trace", json!(upper.to_ascii_uppercase()))]);
+        assert!(matches_ok(&range, &p2));
+        let below = VectorFilter::new().must(FilterCondition::range(
+            "trace",
+            RangeCondition::new().lt_bound(RangeBound::uuid(lower).unwrap()),
+        ));
+        assert!(!matches_ok(&below, &p));
+    }
+
+    #[test]
+    fn mixed_and_unbounded_ranges() {
+        // Mixed kinds fail closed instead of silently matching nothing.
+        let mixed = VectorFilter::new().must(FilterCondition::range(
+            "price",
+            RangeCondition::new()
+                .gte(1.0)
+                .lt_bound(RangeBound::datetime("2024-01-01T00:00:00Z").unwrap()),
+        ));
+        let p = payload(&[("price", json!(5.0))]);
+        assert!(matches(&mixed, &id(), Some(&p)).is_err());
+        // An unbounded range constrains nothing but still needs the field.
+        let open = VectorFilter::new().must(FilterCondition::range("price", RangeCondition::new()));
+        assert!(matches_ok(&open, &p));
+        assert!(!matches_ok(&open, &payload(&[])));
     }
 }
