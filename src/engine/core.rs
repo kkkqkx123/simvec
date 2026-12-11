@@ -12,7 +12,7 @@ use super::maintenance::{
 };
 use super::{LocalVectorEngine, MaintenanceJob, SpaceHandle};
 use crate::error::{Result, VectorSearchError};
-use crate::storage::{CollectionStore, SnapshotInfo};
+use crate::storage::{CollectionLock, CollectionStore, SnapshotInfo};
 use crate::types::{
     CollectionConfig, CollectionInfo, CollectionStatus, HnswConfig, IndexConfig, StorageConfig,
 };
@@ -37,10 +37,24 @@ impl LocalVectorEngine {
 
     /// Open (or create) the engine root directory with explicit engine-level
     /// storage tuning. Every collection loaded from disk adopts `storage`.
+    ///
+    /// The root is held exclusively for the engine's lifetime: a second process
+    /// opening the same directory fails instead of enumerating collections that
+    /// the first process owns but has not flushed. Quarantining a live
+    /// collection as `<name>.suspect-<ts>` is only ever a repair for a directory
+    /// no other process is serving.
     pub fn open_with_storage(root_dir: impl AsRef<Path>, storage: StorageConfig) -> Result<Self> {
         storage.validate()?;
         let root_dir = root_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&root_dir)?;
+        let root_lock = CollectionLock::acquire(&root_dir).map_err(|err| {
+            VectorSearchError::Internal(format!(
+                "engine root {} is already open by another process; one process per engine \
+                 directory is supported, so stop the other process (or point it at a different \
+                 root) before opening it here: {err}",
+                root_dir.display()
+            ))
+        })?;
 
         tracing::info!(
             "vector distance kernel: {}",
@@ -84,13 +98,14 @@ impl LocalVectorEngine {
             }
         }
 
-        Ok(Self::assemble(root_dir, stores, storage))
+        Ok(Self::assemble(root_dir, stores, storage, Some(root_lock)))
     }
 
     pub(super) fn assemble(
         root_dir: PathBuf,
         stores: HashMap<String, SpaceHandle>,
         storage: StorageConfig,
+        root_lock: Option<CollectionLock>,
     ) -> Self {
         let (priority_tx, priority_rx) = mpsc::channel::<MaintenanceJob>();
         let (bulk_tx, bulk_rx) = mpsc::channel::<MaintenanceJob>();
@@ -198,6 +213,7 @@ impl LocalVectorEngine {
 
         Self {
             root_dir,
+            root_lock,
             stores,
             storage,
             default_ivf: RwLock::new(None),

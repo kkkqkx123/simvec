@@ -17,7 +17,7 @@ use std::thread::JoinHandle;
 
 use parking_lot::{Mutex, RwLock};
 
-use crate::storage::CollectionStore;
+use crate::storage::{CollectionLock, CollectionStore};
 use crate::types::{HnswConfig, IvfConfig, PointId, StorageConfig, VectorPoint};
 
 /// A single operation of a coordinated transaction, grouped per collection.
@@ -193,6 +193,21 @@ pub struct LocalVectorEngine {
     workers: Mutex<Vec<JoinHandle<()>>>,
     /// Collections with a build already queued or running.
     in_flight: Arc<Mutex<HashSet<String>>>,
+    /// Exclusive hold on the engine root directory, alive for the engine's
+    /// lifetime.
+    ///
+    /// Collection directories carry their own lock, but only this one makes
+    /// "one process owns this root" true. Without it a second process opens
+    /// the root, enumerates collections it believes are unregistered, and
+    /// quarantines every one of them as suspect. Opening the same root twice
+    /// is therefore an error rather than a silent fork; handles inside one
+    /// process share the lock by reference count.
+    ///
+    /// Declared last and released explicitly in `Drop`, after the worker pools
+    /// have stopped. Releasing it earlier would let another process open the
+    /// root while this one still holds collection locks — the quarantine path
+    /// above.
+    root_lock: Option<CollectionLock>,
 }
 
 impl std::fmt::Debug for LocalVectorEngine {
@@ -223,6 +238,11 @@ impl Drop for LocalVectorEngine {
         for handle in self.workers.lock().drain(..) {
             let _ = handle.join();
         }
+        // Release the root only after every pool thread has stopped touching
+        // collections. Fields also drop in declaration order, which happens to
+        // put this last; taking it here states the ordering instead of
+        // depending on it.
+        self.root_lock.take();
     }
 }
 
