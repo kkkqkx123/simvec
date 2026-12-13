@@ -717,6 +717,38 @@ export class Engine {
     return takeJson(readPointer(out));
   }
 
+  /** Engine-level process gauges: window anchor, queue depth, page faults
+   *  and root-filesystem disk usage (unix). */
+  processMetrics() {
+    const handle = this._requireOpen();
+    const out = outPointer();
+    check(functions.simvec_process_metrics(handle, out), handle);
+    return takeJson(readPointer(out));
+  }
+
+  /** Zero a collection's operational metrics and restart its window. */
+  resetMetrics(collection) {
+    const handle = this._requireOpen();
+    check(functions.simvec_collection_reset_metrics(handle, String(collection)), handle);
+  }
+
+  /** Run one query and return its execution stats (path, probe counts,
+   *  retries) without building result payloads. */
+  searchStats(collection, query) {
+    const handle = this._requireOpen();
+    const out = outPointer();
+    check(
+      functions.simvec_collection_search_stats(
+        handle,
+        String(collection),
+        JSON.stringify(query),
+        out,
+      ),
+      handle,
+    );
+    return takeJson(readPointer(out));
+  }
+
   runMaintenanceSweep() {
     const handle = this._requireOpen();
     check(functions.simvec_run_maintenance_sweep(handle), handle);

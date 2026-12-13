@@ -506,6 +506,35 @@ simvec_maintenance_status <- function(engine, collection) {
   from_json(payload_or_raise(res))
 }
 
+#' Engine-level process gauges: window anchor, queue depth, page faults
+#' and root-filesystem disk usage (unix only).
+#' @export
+simvec_process_metrics <- function(engine) {
+  check_engine(engine)
+  res <- .Call(C_simvec_process_metrics, engine$ptr)
+  from_json(payload_or_raise(res))
+}
+
+#' Zero a collection's operational metrics and restart its stats window.
+#' @export
+simvec_reset_metrics <- function(engine, collection) {
+  check_engine(engine)
+  res <- .Call(C_simvec_collection_reset_metrics, engine$ptr,
+    tostring(collection, "collection"))
+  raise_if_failed(res)
+  invisible(NULL)
+}
+
+#' Run one query and return its execution stats (serving path, probe
+#' counts, retries) without building result payloads.
+#' @export
+simvec_search_stats <- function(engine, collection, query) {
+  check_engine(engine)
+  res <- .Call(C_simvec_collection_search_stats, engine$ptr,
+    tostring(collection, "collection"), to_json_or_null(query))
+  from_json(payload_or_raise(res))
+}
+
 #' @export
 simvec_run_maintenance_sweep <- function(engine) {
   check_engine(engine)

@@ -25,6 +25,11 @@ impl NamedStore {
         self.wal.blob_bytes()
     }
 
+    /// Valid data bytes currently held by the WAL log.
+    pub fn wal_bytes(&self) -> u64 {
+        self.wal.appended_bytes()
+    }
+
     /// Microseconds the last checkpoint waited for the write gate.
     pub fn gate_wait_us(&self) -> u64 {
         self.checkpoint_gate_wait_us

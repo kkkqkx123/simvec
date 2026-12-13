@@ -184,6 +184,12 @@ final class NativeLib {
 
     static native int nMaintenanceStatus(long handle, byte[] collection, byte[][] out);
 
+    static native int nProcessMetrics(long handle, byte[][] out);
+
+    static native int nResetMetrics(long handle, byte[] collection);
+
+    static native int nSearchStats(long handle, byte[] collection, byte[] query, byte[][] out);
+
     static native int nRunMaintenanceSweep(long handle);
 
     static native int nSetPayloadField(long handle, byte[] collection, byte[] id, byte[] key,

@@ -210,9 +210,15 @@ fn maintenance_commands_report_state() {
     simvec(root, "metrics docs")
         .ok()
         .out_has("\"search_total\"");
+    simvec(root, "reset_metrics docs")
+        .ok()
+        .out_has("\"reset\":\"docs\"");
     simvec(root, "maintenance_status docs")
         .ok()
         .out_has("\"healthy\":true");
+    simvec(root, "process_metrics")
+        .ok()
+        .out_has("\"maintenance_jobs_pending\"");
     simvec(root, "maintenance")
         .ok()
         .out_has("\"sweep\":\"done\"");
@@ -433,6 +439,15 @@ fn explain_describes_the_plan_without_searching() {
         .out_has("\"targets\":[\"default\"]")
         .out_has("\"spaces\":1");
 
+    // `--exec` runs the query and appends real execution statistics.
+    simvec(root, "explain docs '{\"vector\":[1,0],\"limit\":2}' --exec")
+        .ok()
+        .out_has("\"collection\":\"docs\"")
+        .out_has("\"execution\":{")
+        .out_has("\"path\":\"exact\"")
+        .out_has("\"results\":");
+
     simvec(root, "explain nope '{\"vector\":[1,0],\"limit\":1}'").fails(3);
     simvec(root, "explain docs '{bad'").fails(2);
+    simvec(root, "explain docs '{\"vector\":[1,0],\"limit\":1}' --nope").fails(2);
 }

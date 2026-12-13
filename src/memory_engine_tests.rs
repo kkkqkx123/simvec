@@ -152,3 +152,22 @@ fn memory_engine_rejects_non_dense_configs() {
         )
         .is_err());
 }
+
+#[test]
+fn memory_collection_metrics_are_recorded() {
+    let engine = engine_with_points();
+    engine
+        .search("docs", &SearchQuery::new(vec![1.0, 0.0], 2))
+        .unwrap();
+    engine
+        .delete("docs", &crate::types::PointId::from("a".to_string()))
+        .unwrap();
+
+    let snapshot = engine.collection_metrics("docs").unwrap();
+    assert_eq!(snapshot.txns_applied, 3, "two upserts + one delete");
+    assert_eq!(snapshot.points_upserted, 2);
+    assert_eq!(snapshot.points_deleted, 1);
+    assert_eq!(snapshot.search_total, 1);
+    assert_eq!(snapshot.search_exact, 1);
+    assert_eq!(snapshot.search.count, 1);
+}

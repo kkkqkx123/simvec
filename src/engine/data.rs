@@ -14,7 +14,7 @@ impl LocalVectorEngine {
             SpaceHandle::Named(named) => {
                 let result = named
                     .upsert_batch(std::slice::from_ref(&point))
-                    .inspect_err(|_| named.metrics().record_upsert_error());
+                    .inspect_err(|e| named.metrics().record_upsert_error_kind(e.category()));
                 if result.is_ok() {
                     self.after_named_kind_mutation(collection);
                 }
@@ -23,18 +23,23 @@ impl LocalVectorEngine {
             SpaceHandle::Kind(kind) => {
                 let result = kind
                     .upsert_batch(std::slice::from_ref(&point))
-                    .inspect_err(|_| kind.metrics().record_upsert_error());
+                    .inspect_err(|e| kind.metrics().record_upsert_error_kind(e.category()));
                 if result.is_ok() {
                     self.after_named_kind_mutation(collection);
                 }
                 result
             }
             SpaceHandle::Dense(store) => {
-                let result = store.apply_ops(&[WalRecord::Upsert {
-                    point: WalPoint::from_point(&point)?,
-                }]);
-                if result.is_err() {
-                    store.metrics().record_upsert_error();
+                let record = match WalPoint::from_point(&point) {
+                    Ok(point) => WalRecord::Upsert { point },
+                    Err(e) => {
+                        store.metrics().record_upsert_error_kind(e.category());
+                        return Err(e);
+                    }
+                };
+                let result = store.apply_ops(&[record]);
+                if let Err(e) = &result {
+                    store.metrics().record_upsert_error_kind(e.category());
                 }
                 result?;
                 self.after_mutation(collection, &store);
@@ -49,7 +54,7 @@ impl LocalVectorEngine {
             SpaceHandle::Named(named) => {
                 let result = named
                     .upsert_batch(points)
-                    .inspect_err(|_| named.metrics().record_upsert_error());
+                    .inspect_err(|e| named.metrics().record_upsert_error_kind(e.category()));
                 if result.is_ok() {
                     self.after_named_kind_mutation(collection);
                 }
@@ -58,7 +63,7 @@ impl LocalVectorEngine {
             SpaceHandle::Kind(kind) => {
                 let result = kind
                     .upsert_batch(points)
-                    .inspect_err(|_| kind.metrics().record_upsert_error());
+                    .inspect_err(|e| kind.metrics().record_upsert_error_kind(e.category()));
                 if result.is_ok() {
                     self.after_named_kind_mutation(collection);
                 }
@@ -76,13 +81,13 @@ impl LocalVectorEngine {
                 let ops = match ops {
                     Ok(ops) => ops,
                     Err(e) => {
-                        store.metrics().record_upsert_error();
+                        store.metrics().record_upsert_error_kind(e.category());
                         return Err(e);
                     }
                 };
                 let result = store.apply_ops(&ops);
-                if result.is_err() {
-                    store.metrics().record_upsert_error();
+                if let Err(e) = &result {
+                    store.metrics().record_upsert_error_kind(e.category());
                 }
                 result?;
                 self.after_mutation(collection, &store);
@@ -112,7 +117,7 @@ impl LocalVectorEngine {
             SpaceHandle::Named(named) => {
                 let result = named
                     .delete(point_id)
-                    .inspect_err(|_| named.metrics().record_delete_error());
+                    .inspect_err(|e| named.metrics().record_delete_error_kind(e.category()));
                 if result.is_ok() {
                     self.after_named_kind_mutation(collection);
                 }
@@ -121,7 +126,7 @@ impl LocalVectorEngine {
             SpaceHandle::Kind(kind) => {
                 let result = kind
                     .delete(point_id)
-                    .inspect_err(|_| kind.metrics().record_delete_error());
+                    .inspect_err(|e| kind.metrics().record_delete_error_kind(e.category()));
                 if result.is_ok() {
                     self.after_named_kind_mutation(collection);
                 }
@@ -131,8 +136,8 @@ impl LocalVectorEngine {
                 let result = store.apply_ops(&[WalRecord::Delete {
                     point_id: point_id.to_string(),
                 }]);
-                if result.is_err() {
-                    store.metrics().record_delete_error();
+                if let Err(e) = &result {
+                    store.metrics().record_delete_error_kind(e.category());
                 }
                 result?;
                 self.after_mutation(collection, &store);
@@ -147,7 +152,7 @@ impl LocalVectorEngine {
             SpaceHandle::Named(named) => {
                 let result = named
                     .delete_batch(point_ids)
-                    .inspect_err(|_| named.metrics().record_delete_error());
+                    .inspect_err(|e| named.metrics().record_delete_error_kind(e.category()));
                 if result.is_ok() {
                     self.after_named_kind_mutation(collection);
                 }
@@ -156,7 +161,7 @@ impl LocalVectorEngine {
             SpaceHandle::Kind(kind) => {
                 let result = kind
                     .delete_batch(point_ids)
-                    .inspect_err(|_| kind.metrics().record_delete_error());
+                    .inspect_err(|e| kind.metrics().record_delete_error_kind(e.category()));
                 if result.is_ok() {
                     self.after_named_kind_mutation(collection);
                 }
@@ -166,8 +171,8 @@ impl LocalVectorEngine {
                 let result = store.apply_ops(&[WalRecord::DeleteBatch {
                     point_ids: point_ids.iter().map(|id| id.to_string()).collect(),
                 }]);
-                if result.is_err() {
-                    store.metrics().record_delete_error();
+                if let Err(e) = &result {
+                    store.metrics().record_delete_error_kind(e.category());
                 }
                 result?;
                 self.after_mutation(collection, &store);
@@ -182,7 +187,7 @@ impl LocalVectorEngine {
             SpaceHandle::Named(named) => {
                 let result = named
                     .delete_by_filter(filter)
-                    .inspect_err(|_| named.metrics().record_delete_error());
+                    .inspect_err(|e| named.metrics().record_delete_error_kind(e.category()));
                 if result.is_ok() {
                     self.after_named_kind_mutation(collection);
                 }
@@ -191,7 +196,7 @@ impl LocalVectorEngine {
             SpaceHandle::Kind(kind) => {
                 let result = kind
                     .delete_by_filter(filter)
-                    .inspect_err(|_| kind.metrics().record_delete_error());
+                    .inspect_err(|e| kind.metrics().record_delete_error_kind(e.category()));
                 if result.is_ok() {
                     self.after_named_kind_mutation(collection);
                 }
@@ -201,7 +206,7 @@ impl LocalVectorEngine {
                 let deleted = match store.delete_by_filter(filter) {
                     Ok(deleted) => deleted,
                     Err(e) => {
-                        store.metrics().record_delete_error();
+                        store.metrics().record_delete_error_kind(e.category());
                         return Err(e);
                     }
                 };
@@ -219,16 +224,71 @@ impl LocalVectorEngine {
         match self.require_handle(collection)? {
             SpaceHandle::Named(named) => named
                 .search(query)
-                .inspect_err(|_| named.metrics().record_search_error()),
+                .inspect_err(|e| named.metrics().record_search_error_kind(e.category())),
             SpaceHandle::Kind(kind) => kind
                 .search(query)
-                .inspect_err(|_| kind.metrics().record_search_error()),
+                .inspect_err(|e| kind.metrics().record_search_error_kind(e.category())),
             SpaceHandle::Dense(store) => {
                 let results = store.search(query);
-                if results.is_err() {
-                    store.metrics().record_search_error();
+                if let Err(e) = &results {
+                    store.metrics().record_search_error_kind(e.category());
                 }
                 results
+            }
+        }
+    }
+
+    /// Run one search and report how it executed ([`SearchExecStats`]).
+    ///
+    /// The search runs to completion (it is the same work a normal `search`
+    /// does); the hits are counted and dropped, only the execution
+    /// statistics are returned. Dense collections report the serving path
+    /// plus HNSW probe counts; named/kind collections report the path their
+    /// metrics attribute the query to and leave probe counts `None`.
+    ///
+    /// [`SearchExecStats`]: crate::metrics::SearchExecStats
+    pub fn search_stats(
+        &self,
+        collection: &str,
+        query: &SearchQuery,
+    ) -> Result<crate::metrics::SearchExecStats> {
+        match self.require_handle(collection)? {
+            SpaceHandle::Named(named) => {
+                let (results, mut stats) = named
+                    .search_with_stats(query)
+                    .inspect_err(|e| named.metrics().record_search_error_kind(e.category()))?;
+                stats.results = results.len();
+                Ok(stats)
+            }
+            SpaceHandle::Kind(kind) => {
+                // Kind collections have no ANN tier: every query is an
+                // exact scan, so the stats are filled here.
+                let started = std::time::Instant::now();
+                let results = kind
+                    .search(query)
+                    .inspect_err(|e| kind.metrics().record_search_error_kind(e.category()))?;
+                Ok(crate::metrics::SearchExecStats {
+                    path: crate::metrics::SearchPath::Exact.as_str().to_string(),
+                    filtered: query.filter.is_some(),
+                    k: query.effective_limit(),
+                    results: results.len(),
+                    retries: 0,
+                    candidates_visited: None,
+                    candidates_decoded: None,
+                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                })
+            }
+            SpaceHandle::Dense(store) => {
+                match store.search_with_stats(query) {
+                    Ok((results, mut stats)) => {
+                        stats.results = results.len();
+                        Ok(stats)
+                    }
+                    Err(e) => {
+                        store.metrics().record_search_error_kind(e.category());
+                        Err(e)
+                    }
+                }
             }
         }
     }

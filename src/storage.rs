@@ -660,6 +660,7 @@ impl CollectionStore {
             healthy: error.is_none(),
             persisted_lsn: inner.min_persisted(inner.meta.last_applied_txn),
             wal_blob_bytes: self.wal.blob_bytes(),
+            wal_bytes: self.wal.appended_bytes(),
             gate_wait_ms: self.last_gate_wait_us.load(AtomicOrdering::Relaxed) / 1000,
             error,
             segments,

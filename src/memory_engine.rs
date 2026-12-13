@@ -86,6 +86,29 @@ struct MemoryCollection {
     config: CollectionConfig,
     points: HashMap<PointId, VectorPoint>,
     payload_indexes: Vec<(String, PayloadSchemaType)>,
+    /// Operational counters for this collection; mirrors the native
+    /// stores' `Metrics` so `collection_metrics` is honest on wasm too.
+    metrics: crate::metrics::Metrics,
+}
+
+/// Start timing one operation. On wasm32 (no `Instant::now`) this is a
+/// no-op and [`op_elapsed`] reports zero.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn op_start() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn op_start() {}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn op_elapsed(started: std::time::Instant) -> std::time::Duration {
+    started.elapsed()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn op_elapsed((): ()) -> std::time::Duration {
+    std::time::Duration::ZERO
 }
 
 /// One coordinated transaction operation for the memory form.

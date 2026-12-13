@@ -115,8 +115,12 @@ impl CollectionStore {
         self.metrics
             .record_search_exact_merge(merge_started.elapsed());
 
-        self.metrics
-            .record_search(SearchPath::Exact, filtered, started.elapsed());
+        self.metrics.record_search(
+            SearchPath::Exact,
+            filtered,
+            query.effective_limit(),
+            started.elapsed(),
+        );
         // `finish_scored` ignores the filter mask and the ANN segment
         // slices, so the shared snapshot is reused as is.
         let finish_started = Instant::now();

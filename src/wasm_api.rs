@@ -477,6 +477,44 @@ impl WasmEngine {
         serde_json::to_string(&snapshot).map_err(err_to_js)
     }
 
+    /// Zero a collection's operational metrics and restart its stats window.
+    pub fn reset_metrics(&self, collection: &str) -> Result<(), JsValue> {
+        self.inner
+            .reset_collection_metrics(collection)
+            .map_err(engine_err_to_js)
+    }
+
+    /// Engine-level process gauges. The memory form has no OS handles, so
+    /// page-fault and disk gauges are `null` and the window anchor is 0.
+    pub fn process_metrics(&self) -> Result<String, JsValue> {
+        let metrics = crate::types::ProcessMetrics::default();
+        serde_json::to_string(&metrics).map_err(err_to_js)
+    }
+
+    /// Run one query and return its execution stats. The memory form is
+    /// always an exact scan, so `path` is `exact` and probe counts are
+    /// `null`; `elapsed_ms` degrades to 0 where no monotonic clock exists.
+    pub fn search_stats(&self, collection: &str, query_json: &str) -> Result<String, JsValue> {
+        let query: SearchQuery = parse_input_json(query_json)?;
+        let started = crate::metrics::mono_now_ms();
+        let results = self
+            .inner
+            .search(collection, &query)
+            .map_err(engine_err_to_js)?;
+        let elapsed_ms = crate::metrics::mono_now_ms().saturating_sub(started) as f64;
+        let stats = crate::metrics::SearchExecStats {
+            path: "exact".to_string(),
+            filtered: query.filter.is_some(),
+            k: query.effective_limit(),
+            results: results.len(),
+            retries: 0,
+            candidates_visited: None,
+            candidates_decoded: None,
+            elapsed_ms,
+        };
+        serde_json::to_string(&stats).map_err(err_to_js)
+    }
+
     /// Monotonic revision advanced by every state-changing mutation.
     pub fn revision(&self) -> f64 {
         self.inner.revision() as f64

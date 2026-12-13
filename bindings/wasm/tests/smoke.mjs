@@ -51,6 +51,9 @@ test("wasm binding requires a wasm-pack build", async () => {
   engine.drainPending("docs");
   engine.runMaintenanceSweep();
   assert.ok(engine.collectionMetrics("docs"));
+  assert.ok(engine.processMetrics());
+  assert.ok(engine.searchStats("docs", { vector: [1, 0, 0, 0], limit: 2 }));
+  engine.resetMetrics("docs");
 
   const snapshot = engine.exportSnapshot();
   const restored = await Engine.create();

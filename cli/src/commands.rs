@@ -39,8 +39,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("indexes <collection>", "list payload field indexes"),
     ("search <collection> <query_json>", "run a vector query"),
     (
-        "explain <collection> <query_json>",
-        "describe how a search would run without executing it",
+        "explain <collection> <query_json> [--exec]",
+        "describe how a search would run; --exec runs it and appends execution stats",
     ),
     (
         "search_vector <collection> <query> [--space S] [--limit N] [--offset N] [--radius R] [--max-results N] [--threshold T] [--no-threshold] [--filter JSON] [--nprobe N] [--with-payload[=B]] [--with-vector[=B]] [--no-payload] [--no-vector]",
@@ -70,6 +70,11 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("drain_pending <collection>", "drain pending HNSW slots"),
     ("bulk_loading <collection> on|off", "open or close the bulk-load window"),
     ("metrics <collection>", "print the collection metrics snapshot"),
+    (
+        "reset_metrics <collection>",
+        "zero the collection metrics and restart its stats window",
+    ),
+    ("process_metrics", "print engine-level process metrics"),
     (
         "maintenance_status <collection>",
         "print per-segment durability and the last maintenance failure",
@@ -124,6 +129,7 @@ pub const WRITE_COMMANDS: &[&str] = &[
     "compact",
     "drain_pending",
     "bulk_loading",
+    "reset_metrics",
     "maintenance",
     "promote",
     "restore",
@@ -394,9 +400,26 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
             output.print_json(&engine.search(&args[0], &query)?)
         }
         "explain" => {
-            require(args, 2, 2, "explain <collection> <query_json>")?;
+            require(args, 2, 3, "explain <collection> <query_json> [--exec]")?;
             let query = dto::query(command, &args[1])?;
-            output.print_json(&explain_query(engine, &args[0], &query)?)
+            let mut plan = explain_query(engine, &args[0], &query)?;
+            match args.get(2).map(String::as_str) {
+                Some("--exec") => {
+                    let stats = engine.search_stats(&args[0], &query)?;
+                    if let Value::Object(map) = &mut plan {
+                        let value =
+                            serde_json::to_value(stats).map_err(|err| CliError::json(command, err))?;
+                        map.insert("execution".to_string(), value);
+                    }
+                }
+                Some(other) => {
+                    return Err(CliError::usage(format!(
+                        "{command}: unexpected argument {other:?}"
+                    )));
+                }
+                None => {}
+            }
+            output.print_json(&plan)
         }
         "search_vector" => {
             let (query, collection) = parse_search_vector(command, args)?;
@@ -732,6 +755,15 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
             require(args, 1, 1, "metrics <collection>")?;
             output.print_json(&engine.collection_metrics(&args[0])?)
         }
+        "reset_metrics" => {
+            require(args, 1, 1, "reset_metrics <collection>")?;
+            engine.reset_collection_metrics(&args[0])?;
+            output.print_json(&json!({ "reset": args[0] }))
+        }
+        "process_metrics" => {
+            require(args, 0, 0, "process_metrics")?;
+            output.print_json(&engine.process_metrics())
+        }
         "maintenance_status" => {
             require(args, 1, 1, "maintenance_status <collection>")?;
             output.print_json(&engine.maintenance_status(&args[0])?)
@@ -829,6 +861,8 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
 /// the collection config supplies the index picture, and nothing is read
 /// from the hot path. Named collections report per-space detail through
 /// `spaces`, so the plan keeps one summary row plus the target list.
+/// The `--exec` flag instead runs the search and appends the `execution`
+/// object with the real serving path and probe statistics.
 fn explain_query(
     engine: &LocalVectorEngine,
     collection: &str,

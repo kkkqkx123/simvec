@@ -165,6 +165,15 @@ const DEFINITIONS = {
     arguments: ["pointer", "string", "pointer"],
     return: "int32",
   },
+  simvec_process_metrics: { arguments: ["pointer", "pointer"], return: "int32" },
+  simvec_collection_reset_metrics: {
+    arguments: ["pointer", "string"],
+    return: "int32",
+  },
+  simvec_collection_search_stats: {
+    arguments: ["pointer", "string", "string", "pointer"],
+    return: "int32",
+  },
   simvec_run_maintenance_sweep: { arguments: ["pointer"], return: "int32" },
   simvec_promote_temp_collection: {
     arguments: ["pointer", "string", "string", "string"],

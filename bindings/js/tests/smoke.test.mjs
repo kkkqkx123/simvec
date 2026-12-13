@@ -72,6 +72,13 @@ describe("simvec js binding smoke", () => {
     assert.equal(info.vector_count, 2);
     assert.equal(engine.collectionConfig("docs").vector_size, 4);
     assert.equal(typeof engine.collectionMetrics("docs"), "object");
+    assert.equal(typeof engine.processMetrics(), "object");
+    assert.equal(
+      typeof engine.searchStats("docs", { vector: [1, 0, 0, 0], limit: 2 }),
+      "object",
+    );
+    engine.resetMetrics("docs");
+    assert.equal(engine.collectionMetrics("docs").search_total, 0);
 
     engine.createPayloadIndex("docs", "title", "keyword");
     assert.deepEqual(engine.listPayloadIndexes("docs"), [{ field: "title", schema: "keyword" }]);

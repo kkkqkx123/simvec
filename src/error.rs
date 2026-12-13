@@ -54,6 +54,54 @@ pub enum VectorSearchError {
     Internal(String),
 }
 
+/// Coarse error categories for operational error counters.
+///
+/// [`VectorSearchError::category`] maps the rich variant set onto these
+/// buckets so metrics stay low-cardinality while still separating user
+/// input errors from capacity, durability and IO failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorCategory {
+    /// Bad user input or configuration (rejected before touching data).
+    InvalidConfig,
+    /// Missing collection or collection layout.
+    NotFound,
+    /// Point-count capacity exceeded.
+    Capacity,
+    /// Byte quota refused growth.
+    InsufficientSpace,
+    /// Damaged on-disk data.
+    CorruptData,
+    /// Filesystem or serialization failures.
+    Io,
+    /// Everything else (conflicts, internal).
+    Other,
+}
+
+impl VectorSearchError {
+    /// Coarse category used by the operational error counters.
+    pub fn category(&self) -> ErrorCategory {
+        match self {
+            VectorSearchError::InvalidConfig(_)
+            | VectorSearchError::InvalidCollectionName(_)
+            | VectorSearchError::InvalidVectorDimension { .. }
+            | VectorSearchError::InvalidPointId(_)
+            | VectorSearchError::NonFiniteElement(_)
+            | VectorSearchError::UnsupportedMetric(_)
+            | VectorSearchError::Filter(_) => ErrorCategory::InvalidConfig,
+            VectorSearchError::CollectionNotFound(_)
+            | VectorSearchError::CollectionIncomplete { .. } => ErrorCategory::NotFound,
+            VectorSearchError::CapacityExceeded { .. } => ErrorCategory::Capacity,
+            VectorSearchError::InsufficientSpace { .. } => ErrorCategory::InsufficientSpace,
+            VectorSearchError::CorruptData(_) => ErrorCategory::CorruptData,
+            VectorSearchError::Io(_) => ErrorCategory::Io,
+            VectorSearchError::CollectionAlreadyExists(_)
+            | VectorSearchError::Serialization(_)
+            | VectorSearchError::Json(_)
+            | VectorSearchError::Internal(_) => ErrorCategory::Other,
+        }
+    }
+}
+
 impl From<VectorSearchError> for VectorEngineError {
     fn from(err: VectorSearchError) -> Self {
         VectorEngineError::Local(err.to_string())

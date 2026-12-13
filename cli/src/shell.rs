@@ -836,6 +836,6 @@ fn agent_help_text() -> String {
     text.push_str("  .max-width N caps table lines; .show (agent status), .tables [-v] (names or details)\n");
     text.push_str("  dot commands accept a `:` prefix and any case: `:tables`, `.TABLES` work\n");
     text.push_str("  search modes: KNN/Range/TopK via search_vector --radius/--threshold/--limit\n");
-    text.push_str("  explain <c> <query_json> shows the plan without running it\n");
+    text.push_str("  explain <c> <query_json> shows the plan; --exec runs it and reports execution stats\n");
     text
 }

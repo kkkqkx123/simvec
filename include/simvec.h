@@ -17,25 +17,25 @@
 #define DEFAULT_BLOCK_SIZE 128
 
 /**
- * Default page size: 32 MiB (256K blocks of 128 B each).
+ * Default page size: 4 MiB (32K blocks of 128 B each).
  */
-#define DEFAULT_PAGE_SIZE ((32 * 1024) * 1024)
+#define DEFAULT_PAGE_SIZE ((4 * 1024) * 1024)
 
 #define SNAPSHOT_FORMAT_VERSION 1
 
 /**
- * Segments kept as one transaction log; the bytes after which a new segment
- * is started. Default mirrors `StorageConfig::wal_segment_bytes`.
+ * Initial log capacity (and growth step). Not persisted: changing it
+ * applies to the next growth or compaction only. Small enough that an
+ * empty collection does not carry tens of megabytes of apparent size;
+ * large writes still grow on demand and checkpoint at the byte threshold.
  */
-#define DEFAULT_SEGMENT_BYTES ((64 * 1024) * 1024)
+#define DEFAULT_SEGMENT_BYTES ((4 * 1024) * 1024)
 
-#define DENSE_UPSERT 1
-
-#define VECTORS_UPSERT 2
-
-#define NAMED_PATCH 3
-
-#define PAYLOAD_SET 4
+/**
+ * Largest dense dimension accepted at creation. Oversized configs fail
+ * fast instead of allocating an unusable segment.
+ */
+#define MAX_VECTOR_SIZE 65536
 
 /**
  * Sparse dimensions are open `u32` ids. Configurations do not declare a
@@ -485,6 +485,26 @@ int simvec_run_maintenance_sweep(struct simvec_engine_t *engine);
 int simvec_maintenance_status(struct simvec_engine_t *engine, const char *collection, char **out);
 
 /**
+ * Engine-level process metrics as JSON: stats-window anchor, maintenance
+ * queue depth, page-fault counters and root-filesystem disk usage.
+ * `*out` is freed with `simvec_free_string`.
+ *
+ * # Safety
+ * - `engine` must be a valid handle.
+ * - `out` must be a valid out pointer.
+ */
+int simvec_process_metrics(struct simvec_engine_t *engine, char **out);
+
+/**
+ * Zero a collection's operational metrics and restart its stats window.
+ *
+ * # Safety
+ * - `engine` must be a valid handle.
+ * - `collection` must be a valid null-terminated UTF-8 string.
+ */
+int simvec_collection_reset_metrics(struct simvec_engine_t *engine, const char *collection);
+
+/**
  * Run a JSON `SearchQuery`; results come back as a JSON `SearchResult` array.
  *
  * `query_json` may set `search_mode` to any of three shapes:
@@ -671,6 +691,22 @@ int simvec_scroll_by_filter(struct simvec_engine_t *engine,
                             int with_payload,
                             int with_vector,
                             char **out);
+
+/**
+ * Execute one JSON `SearchQuery` and return its [`SearchExecStats`] as
+ * JSON: the serving path taken, effective top-K, result count, accuracy
+ * fallback retries and (dense HNSW) probe counts. Unlike `simvec_search`
+ * no result payload is built beyond counting.
+ *
+ * # Safety
+ * - `engine` must be a valid handle.
+ * - `collection` and `query_json` must be valid null-terminated UTF-8 strings.
+ * - `out` must be a valid out pointer freed with `simvec_free_string`.
+ */
+int simvec_collection_search_stats(struct simvec_engine_t *engine,
+                                   const char *collection,
+                                   const char *query_json,
+                                   char **out);
 
 /**
  * Copy a collection's serving generation and WAL into `dest`.

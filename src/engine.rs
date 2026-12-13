@@ -175,6 +175,9 @@ pub type StoreRegistry = Arc<RwLock<HashMap<String, SpaceHandle>>>;
 
 pub struct LocalVectorEngine {
     root_dir: PathBuf,
+    /// Unix millis when this engine instance was created; anchors the
+    /// process-metrics uptime window (0 on wasm32).
+    started_unix_ms: u64,
     /// Single registry of every opened collection, keyed by name.
     stores: StoreRegistry,
     /// Engine-level storage tuning applied to every collection this engine

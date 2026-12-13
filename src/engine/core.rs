@@ -213,6 +213,7 @@ impl LocalVectorEngine {
 
         Self {
             root_dir,
+            started_unix_ms: crate::metrics::unix_ms_now(),
             root_lock,
             stores,
             storage,

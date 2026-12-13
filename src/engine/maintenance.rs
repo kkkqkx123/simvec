@@ -103,6 +103,7 @@ impl LocalVectorEngine {
                 healthy: !named.is_poisoned(),
                 persisted_lsn: lsn,
                 wal_blob_bytes: named.wal_blob_bytes(),
+                wal_bytes: named.wal_bytes(),
                 gate_wait_ms: named.gate_wait_us() / 1000,
                 error: named.maintenance_error(),
                 segments: Vec::new(),
@@ -126,6 +127,7 @@ impl LocalVectorEngine {
                 healthy: !kind.is_poisoned(),
                 persisted_lsn: lsn,
                 wal_blob_bytes: kind.wal_blob_bytes(),
+                wal_bytes: kind.wal_bytes(),
                 gate_wait_ms: kind.gate_wait_us() / 1000,
                 error: kind.maintenance_error(),
                 segments: Vec::new(),
@@ -148,6 +150,37 @@ impl LocalVectorEngine {
             return Ok(kind.metrics().snapshot());
         }
         Ok(self.store(collection)?.metrics().snapshot())
+    }
+
+    /// Zero a collection's operational metrics and restart its stats window.
+    ///
+    /// The reset is not atomic as a group (see [`crate::metrics::Metrics`]);
+    /// a snapshot concurrent with it may mix old and new values.
+    pub fn reset_collection_metrics(&self, collection: &str) -> Result<()> {
+        if let Some(named) = self.named_store(collection)? {
+            named.metrics().reset();
+            return Ok(());
+        }
+        if let Some(kind) = self.kind_store(collection)? {
+            kind.metrics().reset();
+            return Ok(());
+        }
+        self.store(collection)?.metrics().reset();
+        Ok(())
+    }
+
+    /// Engine-level process metrics: stats-window anchor, maintenance
+    /// queue depth, OS page-fault gauges and root-filesystem disk usage.
+    pub fn process_metrics(&self) -> crate::types::ProcessMetrics {
+        let (page_faults_minor, page_faults_major) = read_process_faults();
+        crate::types::ProcessMetrics {
+            started_unix_ms: self.started_unix_ms,
+            uptime_ms: crate::metrics::unix_ms_now().saturating_sub(self.started_unix_ms),
+            maintenance_jobs_pending: self.in_flight.lock().len() as u64,
+            page_faults_minor,
+            page_faults_major,
+            disk: read_disk_usage(&self.root_dir),
+        }
     }
 
     /// Schedule a background compaction for `collection` once its tombstone
@@ -388,3 +421,102 @@ impl LocalVectorEngine {
 /// of running it, so gates that assumed the old single worker stay safe.
 #[cfg(test)]
 mod worker_tests;
+
+/// Process-wide page-fault counters from `/proc/self/stat` (Linux only).
+///
+/// Fields 10 (`minflt`) and 12 (`majflt`) of the stat line; the `comm`
+/// field may contain spaces and parentheses, so parsing starts after the
+/// last `)`. Returns `(None, None)` where the file is unavailable.
+fn read_process_faults() -> (Option<u64>, Option<u64>) {
+    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
+        return (None, None);
+    };
+    let Some(rest) = stat.rsplit(')').next() else {
+        return (None, None);
+    };
+    // After `comm)`: state ppid pgrp session tty_nr tpgid flags minflt
+    // cminflt majflt ... — indices 0..=9 here, so minflt=7, majflt=9.
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let minor = fields.get(7).and_then(|v| v.parse::<u64>().ok());
+    let major = fields.get(9).and_then(|v| v.parse::<u64>().ok());
+    (minor, major)
+}
+
+/// Soft watermark: cross it and writes still succeed, but plan for cleanup.
+const DISK_SOFT_RATIO: f64 = 0.85;
+/// Hard watermark: cross it and ENOSPC is imminent.
+const DISK_HARD_RATIO: f64 = 0.95;
+
+/// Classify a used ratio into a watermark state.
+fn classify_watermark(used_ratio: f64) -> crate::types::DiskWatermark {
+    use crate::types::DiskWatermark;
+    if used_ratio >= DISK_HARD_RATIO {
+        DiskWatermark::Hard
+    } else if used_ratio >= DISK_SOFT_RATIO {
+        DiskWatermark::Soft
+    } else {
+        DiskWatermark::Ok
+    }
+}
+
+/// Disk usage of the filesystem holding `root` (`statvfs`, unix only).
+///
+/// `avail_bytes` uses `f_bavail` (unprivileged-available), matching "how
+/// much more can the engine still write". Returns `None` where `statvfs`
+/// is unavailable (wasm, Windows) or on any error.
+#[cfg(unix)]
+fn read_disk_usage(root: &std::path::Path) -> Option<crate::types::DiskUsage> {
+    let c_root = std::ffi::CString::new(root.as_os_str().as_encoded_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_root.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let frsize = stat.f_frsize.max(1) as u64;
+    let total_bytes = stat.f_blocks.saturating_mul(frsize);
+    let avail_bytes = stat.f_bavail.saturating_mul(frsize);
+    let used_ratio = if total_bytes == 0 {
+        0.0
+    } else {
+        (1.0 - avail_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
+    };
+    Some(crate::types::DiskUsage {
+        total_bytes,
+        avail_bytes,
+        used_ratio,
+        watermark: classify_watermark(used_ratio),
+    })
+}
+
+#[cfg(not(unix))]
+fn read_disk_usage(_root: &std::path::Path) -> Option<crate::types::DiskUsage> {
+    None
+}
+
+#[cfg(test)]
+mod disk_tests {
+    use super::*;
+    use crate::types::DiskWatermark;
+
+    #[test]
+    fn watermark_thresholds() {
+        assert_eq!(classify_watermark(0.0), DiskWatermark::Ok);
+        assert_eq!(classify_watermark(0.84), DiskWatermark::Ok);
+        assert_eq!(classify_watermark(0.85), DiskWatermark::Soft);
+        assert_eq!(classify_watermark(0.94), DiskWatermark::Soft);
+        assert_eq!(classify_watermark(0.95), DiskWatermark::Hard);
+        assert_eq!(classify_watermark(1.0), DiskWatermark::Hard);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_usage_reads_root() {
+        let usage = read_disk_usage(std::path::Path::new(".")).expect("statvfs on cwd");
+        assert!(usage.total_bytes > 0);
+        assert!(usage.used_ratio >= 0.0 && usage.used_ratio <= 1.0);
+        assert_eq!(
+            usage.watermark,
+            classify_watermark(usage.used_ratio),
+            "reported watermark must match the classification"
+        );
+    }
+}

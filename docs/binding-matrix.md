@@ -1,12 +1,15 @@
 # 绑定功能矩阵：C API / Python / JavaScript / Go / Java / R / WASM
 
-统计口径：C 侧以 `include/simvec.h` 与 `src/c_api` 对照为准，两者一致，共 61 个导出函数
-（`grep -oE "simvec_[a-z_]+" include/simvec.h | sort -u` 得到 64 个标识符，其中 `simvec_engine_t`、
+统计口径：C 侧以 `include/simvec.h` 与 `src/c_api` 对照为准，两者一致，共 66 个导出函数
+（`grep -oE "simvec_[a-z_]+" include/simvec.h | sort -u` 得到 69 个标识符，其中 `simvec_engine_t`、
 `simvec_error_code_t` 与 `simvec_search_options_t` 是类型名，不计入函数数）。新增的
 `simvec_search_vector_ex` 与旧 `simvec_search_vector` 并存（后者委托前者，行为不变）。
 新增的 `simvec_upsert_batch_raw` 与旧 `simvec_upsert_batch` 并存（前者走连续浮点缓冲加标识数组，
 后者走 JSON 数组；无载荷批量走前者，需要载荷时走后者）。
 新增的 `simvec_set_bulk_loading` 控制批量装载窗口，默认关闭。
+新增的观测三符号 `simvec_process_metrics`（进程级指标 JSON）、
+`simvec_collection_reset_metrics`（重置集合指标）与 `simvec_collection_search_stats`
+（单查询执行统计 JSON）经 `include/simvec.h` 与六绑定全线暴露。
 Python 侧看 `bindings/python/simvec/engine.py` 的 `Engine` 方法与 `_native.py` 的签名声明。
 JavaScript 侧看 `bindings/js/src/engine.js` 的 `Engine` 方法与 `native.js` 的签名声明。
 Go 侧看 `bindings/go/engine.go` 的 `Engine` 方法。
@@ -114,6 +117,9 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 | 排空待处理队列 | `simvec_drain_pending` | `drain_pending` | `drainPending` | `DrainPending` | `drainPending` | `simvec_drain_pending` |
 | 批量装载窗口 | `simvec_set_bulk_loading` | `set_bulk_loading` | `setBulkLoading` | `SetBulkLoading` | `setBulkLoading` | `simvec_set_bulk_loading` |
 | 集合指标快照 | `simvec_collection_metrics` | `collection_metrics` | `collectionMetrics` | `CollectionMetrics` | `collectionMetrics` | `simvec_collection_metrics` |
+| 进程级指标（队列/缺页/磁盘） | `simvec_process_metrics` | `process_metrics` | `processMetrics` | `ProcessMetrics` | `processMetrics` | `simvec_process_metrics` |
+| 重置集合指标 | `simvec_collection_reset_metrics` | `reset_metrics` | `resetMetrics` | `ResetMetrics` | `resetMetrics` | `simvec_reset_metrics` |
+| 单查询执行统计 | `simvec_collection_search_stats` | `search_stats` | `searchStats` | `SearchStats` | `searchStats` | `simvec_search_stats` |
 | 维护状态（段级水位） | `simvec_maintenance_status` | `maintenance_status` | `maintenanceStatus` | `MaintenanceStatus` | `maintenanceStatus` | `simvec_maintenance_status` |
 | 全局维护扫描 | `simvec_run_maintenance_sweep` | `run_maintenance_sweep` | `runMaintenanceSweep` | `RunMaintenanceSweep` | `runMaintenanceSweep` | `simvec_run_maintenance_sweep` |
 
@@ -273,7 +279,10 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 | 丢弃已发布索引 | 空操作，缺失集合抛未找到 | 同上 |
 | 压缩回收 | 有，返回存活数 | 点位即时删除 |
 | 排空待处理队列 | 空操作 | 无后台队列 |
-| 集合指标快照 | 有，空快照 | 同形 |
+| 集合指标快照 | 有（内存引擎真实计数） | 同形，含 `search_window`/`apply_txn_window` |
+| 进程级指标（队列/缺页/磁盘） | 有，OS 字段为 null | wasm 无进程文件系统 |
+| 重置集合指标 | 有 | 同形 |
+| 单查询执行统计 | 有，`path` 恒为 exact，探测数 null | 内存精确扫描 |
 | 维护状态（段级水位） | 无（wasm 无文件段） | 不暴露 |
 | 全局维护扫描 | 空操作 | 无后台线程 |
 

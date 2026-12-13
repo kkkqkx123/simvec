@@ -99,6 +99,11 @@ pub struct MaintenanceStatus {
     /// observability surface stays stable.
     #[serde(default)]
     pub wal_blob_bytes: u64,
+    /// Valid data bytes currently held by the collection's WAL log. The
+    /// write amplification of a workload is derived by differencing this
+    /// against the logical bytes written.
+    #[serde(default)]
+    pub wal_bytes: u64,
     /// Milliseconds the last checkpoint held the queue gate.
     ///
     /// The gated section is publication only (tracker renames plus small
@@ -242,6 +247,70 @@ pub struct HealthStatus {
     pub engine_name: String,
     pub engine_version: String,
     pub message: Option<String>,
+}
+
+/// Disk-space watermark state derived from [`DiskUsage::used_ratio`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskWatermark {
+    /// Below the soft threshold (0.85): no action needed.
+    #[default]
+    Ok,
+    /// Soft threshold crossed: writes still succeed, plan for cleanup.
+    Soft,
+    /// Hard threshold crossed (0.95): writes are at imminent risk of ENOSPC.
+    Hard,
+}
+
+/// Disk usage of the filesystem holding the engine root directory.
+///
+/// Read on demand via `statvfs` (unix only). `avail_bytes` counts
+/// unprivileged-available blocks (`f_bavail`), matching "how much more can
+/// the engine still write".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiskUsage {
+    /// Filesystem total capacity, bytes.
+    #[serde(default)]
+    pub total_bytes: u64,
+    /// Bytes available to an unprivileged writer.
+    #[serde(default)]
+    pub avail_bytes: u64,
+    /// `1 - avail/total`, clamped to 0.0..=1.0.
+    #[serde(default)]
+    pub used_ratio: f64,
+    /// Watermark state derived from `used_ratio`.
+    #[serde(default)]
+    pub watermark: DiskWatermark,
+}
+
+/// Engine-level process metrics, complementing the per-collection
+/// [`crate::metrics::MetricsSnapshot`].
+///
+/// Returned by `LocalVectorEngine::process_metrics`. Page-fault counters
+/// are process-wide gauges read from the OS (Linux only; `None` elsewhere);
+/// `disk` follows the same `Option` pattern (unix only).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProcessMetrics {
+    /// Unix millis when this engine instance was created (0 on wasm32,
+    /// which has no wall clock).
+    #[serde(default)]
+    pub started_unix_ms: u64,
+    /// Milliseconds since `started_unix_ms` at collection time.
+    #[serde(default)]
+    pub uptime_ms: u64,
+    /// Maintenance jobs queued or running, deduplicated by job key.
+    #[serde(default)]
+    pub maintenance_jobs_pending: u64,
+    /// Minor (soft) page faults of this process over the OS lifetime.
+    #[serde(default)]
+    pub page_faults_minor: Option<u64>,
+    /// Major (hard) page faults of this process over the OS lifetime.
+    #[serde(default)]
+    pub page_faults_major: Option<u64>,
+    /// Disk usage of the engine root filesystem (unix only; `None`
+    /// elsewhere, incl. wasm and Windows).
+    #[serde(default)]
+    pub disk: Option<DiskUsage>,
 }
 
 impl HealthStatus {

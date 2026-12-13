@@ -8,7 +8,7 @@ use super::super::CollectionStore;
 use crate::error::Result;
 use crate::index::hnsw::{HnswProbeStats, HnswQuantCtx, HnswSearchContext};
 use crate::index::{IvfSearchContext, MmapVectorAccess};
-use crate::metrics::{SearchPath, SearchRetry};
+use crate::metrics::{SearchExecStats, SearchPath, SearchRetry};
 use crate::types::{SearchQuery, SearchResult};
 
 use super::SearchSnapshot;
@@ -60,6 +60,7 @@ impl CollectionStore {
         query: &SearchQuery,
         snap: &SearchSnapshot<'_>,
         pending: &[u32],
+        mut sink: Option<&mut SearchExecStats>,
     ) -> Result<Vec<SearchResult>> {
         let first = &snap.ivf_segments[0].index;
         let mut nprobe = first.clamp_nprobe(query.nprobe);
@@ -99,6 +100,9 @@ impl CollectionStore {
             }
             self.metrics
                 .record_search_retry(SearchRetry::NprobeDoubling);
+            if let Some(stats) = sink.as_deref_mut() {
+                stats.retries += 1;
+            }
             nprobe = (nprobe * 2).min(cap);
         }
     }
@@ -252,6 +256,7 @@ impl CollectionStore {
         snap: &SearchSnapshot<'_>,
         pending: &[u32],
         started: std::time::Instant,
+        mut sink: Option<&mut SearchExecStats>,
     ) -> Result<Vec<SearchResult>> {
         let mut ef = query
             .hnsw_ef()
@@ -296,6 +301,12 @@ impl CollectionStore {
         let segments = snap.hnsw_segments.len();
         let probe_started = profile.then(Instant::now);
         let (candidates, stats) = self.probe_segmented_hnsw(query, ef, snap, quant)?;
+        if let Some(s) = sink.as_deref_mut() {
+            s.candidates_visited = Some(s.candidates_visited.unwrap_or(0) + stats.visited as u64);
+            s.candidates_decoded = Some(s.candidates_decoded.unwrap_or(0) + stats.decoded as u64);
+        }
+        self.metrics
+            .record_probe_stats(stats.visited as u64, stats.decoded as u64);
         let probe_ms = probe_started.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         let merge_started = profile.then(Instant::now);
         let candidates = self.merge_pending(candidates, pending, query, snap);
@@ -325,15 +336,24 @@ impl CollectionStore {
             || ef >= snap.hnsw_segments[0].graph.node_count()
         {
             self.metrics
-                .record_search(SearchPath::Hnsw, true, started.elapsed());
+                .record_search(SearchPath::Hnsw, true, query.effective_limit(), started.elapsed());
             return Ok(results);
         }
         // Short filtered result: resume every segment from its discarded
         // candidates (pgvector-style iterative scan) before widening ef.
         self.metrics
             .record_search_retry(SearchRetry::IterativeExpansion);
+        if let Some(s) = sink.as_deref_mut() {
+            s.retries += 1;
+        }
         let probe_started = profile.then(Instant::now);
         let (candidates, stats) = self.probe_segmented_hnsw_iterative(query, ef, snap, quant)?;
+        if let Some(s) = sink.as_deref_mut() {
+            s.candidates_visited = Some(s.candidates_visited.unwrap_or(0) + stats.visited as u64);
+            s.candidates_decoded = Some(s.candidates_decoded.unwrap_or(0) + stats.decoded as u64);
+        }
+        self.metrics
+            .record_probe_stats(stats.visited as u64, stats.decoded as u64);
         let probe_ms = probe_started.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         let merge_started = profile.then(Instant::now);
         let candidates = self.merge_pending(candidates, pending, query, snap);
@@ -359,12 +379,18 @@ impl CollectionStore {
         }
         if results.len() >= wanted || ef >= snap.hnsw_segments[0].graph.node_count() {
             self.metrics
-                .record_search(SearchPath::Hnsw, true, started.elapsed());
+                .record_search(SearchPath::Hnsw, true, query.effective_limit(), started.elapsed());
             return Ok(results);
         }
         ef = (ef * 2).min(snap.hnsw_segments[0].graph.node_count().max(1));
         let probe_started = profile.then(Instant::now);
         let (candidates, stats) = self.probe_segmented_hnsw(query, ef, snap, quant)?;
+        if let Some(s) = sink.as_deref_mut() {
+            s.candidates_visited = Some(s.candidates_visited.unwrap_or(0) + stats.visited as u64);
+            s.candidates_decoded = Some(s.candidates_decoded.unwrap_or(0) + stats.decoded as u64);
+        }
+        self.metrics
+            .record_probe_stats(stats.visited as u64, stats.decoded as u64);
         let probe_ms = probe_started.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         let merge_started = profile.then(Instant::now);
         let candidates = self.merge_pending(candidates, pending, query, snap);
@@ -389,7 +415,7 @@ impl CollectionStore {
             );
         }
         self.metrics
-            .record_search(SearchPath::Hnsw, true, started.elapsed());
+            .record_search(SearchPath::Hnsw, true, query.effective_limit(), started.elapsed());
         Ok(results)
     }
 

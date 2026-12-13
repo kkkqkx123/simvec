@@ -126,11 +126,11 @@ simvec> search docs '{"vector":[1,0,0],"limit":5,"with_payload":true}'
 | 写入 | `upsert <c> <points_json>` · `delete <c> <ids_json>` · `delete_filter <c> <filter_json>` · `update_vectors <c> <id> <vectors_json>` |
 | Payload | `set_payload <c> <id> <payload_json>` · `merge_payload <c> <id> <fields_json>` · `set_field <c> <id> <key> <value_json>` · `delete_keys <c> <id> <keys_json>` |
 | 索引 | `index_create <c> <field> <schema>` · `index_drop <c> <field>` · `indexes <c>` |
-| 检索 | `search <c> <query_json>` · `explain <c> <query_json>` · `search_vector <c> <query> [flags]` · `get <c> <id>` · `count <c>` · `count_filter <c> <filter_json>` · `scroll <c> <limit> [after <id>] [with_payload] [with_vector]` · `scroll_filter <c> <filter_json> <limit> [after <id>] …` |
+| 检索 | `search <c> <query_json>` · `explain <c> <query_json> [--exec]` · `search_vector <c> <query> [flags]` · `get <c> <id>` · `count <c>` · `count_filter <c> <filter_json>` · `scroll <c> <limit> [after <id>] [with_payload] [with_vector]` · `scroll_filter <c> <filter_json> <limit> [after <id>] …` |
 | 导入导出 | `import <c> <path\|-> [--format auto\|json\|jsonl\|csv] …` · `export <c> <path\|-> [--format json\|jsonl\|csv] …` |
 | 事务 | `txn <ops_json>` |
 | 索引/量化 | `build_index` · `build_quant` · `has_index` · `has_quant` · `drop_index` · `drop_published` |
-| 维护 | `compact` · `drain_pending` · `bulk_loading <c> on\|off` · `metrics` · `maintenance_status` · `maintenance` |
+| 维护 | `compact` · `drain_pending` · `bulk_loading <c> on\|off` · `metrics` · `reset_metrics <c>` · `maintenance_status` · `process_metrics` · `maintenance` |
 | 快照 | `snapshot` · `snapshot_incremental` · `verify_snapshot` · `restore_snapshot` |
 | 预热/回滚 | `promote <live> <temp> <suffix>` · `restore <live>` · `temps` · `backups <live>` |
 | 引擎默认值 | `set_default_hnsw` / `get_default_hnsw` · `set_default_ivf` / `get_default_ivf` · `set_default_quant` / `get_default_quant` |
@@ -206,7 +206,8 @@ export <c> <path|-> [--format json|jsonl|csv] [--batch-size N] [--limit N]
  （含分隔符），超限时从最宽列开始收缩，下限 8 列；默认不限，保持历史布局不变。
 - `.tables` 默认仍是集合名数组，`.tables -v` 输出每集合一行详情（存活数、空间数、示例空间与索引信息），
   走统一输出器渲染，可重定向与切换模式。`explain <c> <query_json>` 只解析不执行，输出检索模式、
-  有效行数、分数界、过滤与探测参数，命名集合提示用 `spaces` 看分空间详情。
+  有效行数、分数界、过滤与探测参数，命名集合提示用 `spaces` 看分空间详情；带 `--exec` 则实际执行
+  一次检索并在计划上追加 `execution`（实际路径、重试次数、HNSW 探测候选数、耗时）。
 - 错误、帮助（除显式 `.help`）、计时与统计走 stderr，不跟随 `.output` 重定向。
 
 ## Agent 模式

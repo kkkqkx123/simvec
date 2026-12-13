@@ -429,6 +429,7 @@ impl KindStore {
         self.metrics.record_search(
             crate::metrics::SearchPath::Exact,
             query.filter.is_some(),
+            query.effective_limit(),
             started.elapsed(),
         );
         Ok(results)

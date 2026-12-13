@@ -128,7 +128,12 @@ impl CollectionStore {
         // If both heaps are empty, no candidate passed the filter.
         if quant_candidates.is_empty() && fallback.is_empty() {
             self.metrics
-                .record_search(SearchPath::Quantized, filtered, started.elapsed());
+                .record_search(
+                    SearchPath::Quantized,
+                    filtered,
+                    query.effective_limit(),
+                    started.elapsed(),
+                );
             return self.finish_scored(
                 Vec::new(),
                 query,
@@ -168,8 +173,12 @@ impl CollectionStore {
             reranked
         };
 
-        self.metrics
-            .record_search(SearchPath::Quantized, filtered, started.elapsed());
+        self.metrics.record_search(
+            SearchPath::Quantized,
+            filtered,
+            query.effective_limit(),
+            started.elapsed(),
+        );
         // Candidates already passed the full payload filter inside
         // `quant_scan_step`; re-filtering here would repeat every
         // key/payload read.

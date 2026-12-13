@@ -571,6 +571,30 @@ public final class Engine implements AutoCloseable {
         return readMap(out[0]);
     }
 
+    /** Engine-level process gauges: window anchor, queue depth, page faults
+     *  and root-filesystem disk usage (unix only). */
+    public synchronized Map<String, Object> processMetrics() {
+        long h = requireOpen();
+        byte[][] out = new byte[1][];
+        check(NativeLib.nProcessMetrics(h, out), h);
+        return readMap(out[0]);
+    }
+
+    /** Zero a collection's operational metrics and restart its stats window. */
+    public synchronized void resetMetrics(String collection) {
+        long h = requireOpen();
+        check(NativeLib.nResetMetrics(h, utf8(collection)), h);
+    }
+
+    /** Run one query and return its execution stats (serving path, probe
+     *  counts, retries) without building result payloads. */
+    public synchronized Map<String, Object> searchStats(String collection, Object query) {
+        long h = requireOpen();
+        byte[][] out = new byte[1][];
+        check(NativeLib.nSearchStats(h, utf8(collection), json(query), out), h);
+        return readMap(out[0]);
+    }
+
     public synchronized void runMaintenanceSweep() {
         long h = requireOpen();
         check(NativeLib.nRunMaintenanceSweep(h), h);

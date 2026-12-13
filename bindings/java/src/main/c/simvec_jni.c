@@ -731,6 +731,42 @@ JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nMaintenanceStatus(JNIEnv *env, 
     return rc;
 }
 
+JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nProcessMetrics(JNIEnv *env, jclass cls,
+                                                                 jlong handle,
+                                                                 jobjectArray out) {
+    (void)cls;
+    char *s = NULL;
+    int rc = simvec_process_metrics(to_engine(handle), &s);
+    emit_bytes(env, out, s);
+    return rc;
+}
+
+JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nResetMetrics(JNIEnv *env, jclass cls,
+                                                               jlong handle,
+                                                               jbyteArray collection) {
+    (void)cls;
+    ACQUIRE(c_collection, collection);
+    int rc = simvec_collection_reset_metrics(to_engine(handle), c_collection);
+    RELEASE(c_collection);
+    return rc;
+}
+
+JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nSearchStats(JNIEnv *env, jclass cls,
+                                                              jlong handle,
+                                                              jbyteArray collection,
+                                                              jbyteArray query,
+                                                              jobjectArray out) {
+    (void)cls;
+    ACQUIRE(c_collection, collection);
+    ACQUIRE(c_query, query);
+    char *s = NULL;
+    int rc = simvec_collection_search_stats(to_engine(handle), c_collection, c_query, &s);
+    RELEASE(c_query);
+    RELEASE(c_collection);
+    emit_bytes(env, out, s);
+    return rc;
+}
+
 JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nRunMaintenanceSweep(JNIEnv *env, jclass cls,
                                                                       jlong handle) {
     (void)env;

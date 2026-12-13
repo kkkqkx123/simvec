@@ -774,3 +774,55 @@ pub unsafe extern "C" fn simvec_scroll_by_filter(
         }
     })
 }
+
+/// Execute one JSON `SearchQuery` and return its [`SearchExecStats`] as
+/// JSON: the serving path taken, effective top-K, result count, accuracy
+/// fallback retries and (dense HNSW) probe counts. Unlike `simvec_search`
+/// no result payload is built beyond counting.
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `collection` and `query_json` must be valid null-terminated UTF-8 strings.
+/// - `out` must be a valid out pointer freed with `simvec_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_collection_search_stats(
+    engine: *mut simvec_engine_t,
+    collection: *const c_char,
+    query_json: *const c_char,
+    out: *mut *mut c_char,
+) -> c_int {
+    guard(engine, |handle| {
+        let collection = match input_str(collection) {
+            Ok(collection) => collection,
+            Err(code) => return handle.fail_code(code, "invalid collection name".to_string()),
+        };
+        let raw = match input_str(query_json) {
+            Ok(raw) => raw,
+            Err(code) => return handle.fail_code(code, "invalid query string".to_string()),
+        };
+        let query: SearchQuery = match parse_input_json::<QueryDto>(raw) {
+            Ok(query) => query.into_query(),
+            Err(code) => return handle.fail_code(code, "invalid query JSON".to_string()),
+        };
+        match handle.engine.search_stats(collection, &query) {
+            Ok(stats) => match serde_json::to_string(&stats) {
+                Ok(body) => {
+                    let emit = emit_json(out, &body);
+                    if emit == simvec_error_code_t::SIMVEC_OK as c_int {
+                        handle.ok()
+                    } else {
+                        handle.fail_code(
+                            simvec_error_code_t::SIMVEC_ERROR,
+                            "failed to hand out search stats".to_string(),
+                        )
+                    }
+                }
+                Err(err) => handle.fail_code(
+                    simvec_error_code_t::SIMVEC_INTERNAL,
+                    format!("failed to serialize search stats: {err}"),
+                ),
+            },
+            Err(err) => handle.fail(&err),
+        }
+    })
+}

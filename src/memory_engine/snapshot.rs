@@ -55,6 +55,7 @@ fn staged_collection(
             config: entry.config,
             points,
             payload_indexes: entry.payload_indexes,
+            metrics: crate::metrics::Metrics::default(),
         },
     ))
 }

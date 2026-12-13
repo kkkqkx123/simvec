@@ -57,6 +57,7 @@ impl MemoryEngine {
                 config,
                 points: HashMap::new(),
                 payload_indexes: Vec::new(),
+                metrics: crate::metrics::Metrics::default(),
             },
         );
         self.bump_revision();

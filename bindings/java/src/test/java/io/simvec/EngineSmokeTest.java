@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -93,6 +94,9 @@ class EngineSmokeTest {
             assertEquals(2L, numberOf(engine.collectionInfo("docs"), "vector_count"));
             assertEquals(4L, numberOf(engine.collectionConfig("docs"), "vector_size"));
             assertNotNull(engine.collectionMetrics("docs"));
+            assertNotNull(engine.processMetrics());
+            assertNotNull(engine.searchStats("docs", Map.of("vector", List.of(1, 0, 0, 0), "limit", 2)));
+            engine.resetMetrics("docs");
 
             assertFalse(engine.hasIndex("docs"));
             assertFalse(engine.hasQuantization("docs"));

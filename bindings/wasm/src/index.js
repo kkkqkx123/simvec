@@ -305,6 +305,26 @@ export class Engine {
     return parseWasmJson(() => handle.collection_metrics(String(collection)));
   }
 
+  /** Engine-level process gauges. Memory form: page faults and disk are null. */
+  processMetrics() {
+    const handle = this._requireOpen();
+    return parseWasmJson(() => handle.process_metrics());
+  }
+
+  /** Zero a collection's operational metrics and restart its window. */
+  resetMetrics(collection) {
+    const handle = this._requireOpen();
+    callWasm(() => handle.reset_metrics(String(collection)));
+  }
+
+  /** Run one query and return its execution stats (always an exact scan
+   *  in memory form). */
+  searchStats(collection, query) {
+    const handle = this._requireOpen();
+    const text = typeof query === "string" ? query : JSON.stringify(query);
+    return parseWasmJson(() => handle.search_stats(String(collection), text));
+  }
+
   runMaintenanceSweep() {
     const handle = this._requireOpen();
     callWasm(() => handle.run_maintenance_sweep());

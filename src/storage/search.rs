@@ -19,7 +19,7 @@ use super::segment_hnsw::SegmentHnsw;
 use super::segment_ivf;
 use super::{CollectionStore, SegmentPayloadStore, TombstoneBits};
 use crate::error::{Result, VectorSearchError};
-use crate::metrics::SearchPath;
+use crate::metrics::{SearchExecStats, SearchPath};
 use crate::types::{SearchQuery, SearchResult};
 
 mod ann;
@@ -56,6 +56,27 @@ impl CollectionStore {
     /// [`Self::finish_candidates`], so scores and semantics are
     /// path-independent.
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchResult>> {
+        self.search_inner(query, &mut None)
+    }
+
+    /// Like [`Self::search`], but also reports how the query executed
+    /// ([`SearchExecStats`]): serving path, accuracy-retry passes, HNSW
+    /// probe counts and the wall-clock split. The search runs to
+    /// completion; this is an introspection surface, not a dry run.
+    pub fn search_with_stats(
+        &self,
+        query: &SearchQuery,
+    ) -> Result<(Vec<SearchResult>, SearchExecStats)> {
+        let mut stats = Some(SearchExecStats::default());
+        let results = self.search_inner(query, &mut stats)?;
+        Ok((results, stats.unwrap_or_default()))
+    }
+
+    fn search_inner(
+        &self,
+        query: &SearchQuery,
+        sink: &mut Option<SearchExecStats>,
+    ) -> Result<Vec<SearchResult>> {
         query.validate_nonempty()?;
         query.validate_thresholds()?;
         let started = Instant::now();
@@ -165,17 +186,34 @@ impl CollectionStore {
                 .filter_mask
                 .as_ref()
                 .is_some_and(|m| m.count_ones() <= snap.hnsw_segments[0].graph.default_ef());
-            let results = if selective {
-                self.search_exact(query, &snap, metric, next_slot, filtered, started)
+            let (results, path) = if selective {
+                (
+                    self.search_exact(query, &snap, metric, next_slot, filtered, started)?,
+                    SearchPath::Exact,
+                )
             } else {
-                self.search_segmented_hnsw(query, &snap, &pending, started)
+                (
+                    self.search_segmented_hnsw(query, &snap, &pending, started, sink.as_mut())?,
+                    SearchPath::Hnsw,
+                )
             };
-            return results;
+            fill_exec_stats(sink, path, filtered, query.effective_limit(), results.len(), started);
+            return Ok(results);
         }
         if !snap.ivf_segments.is_empty() {
-            let results = self.search_segmented_ivf(query, &snap, &pending);
+            let results = self.search_segmented_ivf(query, &snap, &pending, sink.as_mut());
             self.metrics
-                .record_search(SearchPath::Ivf, filtered, started.elapsed());
+                .record_search(SearchPath::Ivf, filtered, query.effective_limit(), started.elapsed());
+            if let Ok(results) = &results {
+                fill_exec_stats(
+                    sink,
+                    SearchPath::Ivf,
+                    filtered,
+                    query.effective_limit(),
+                    results.len(),
+                    started,
+                );
+            }
             return results;
         }
 
@@ -191,12 +229,47 @@ impl CollectionStore {
             let quant_result =
                 self.search_quantized(query, &snap, metric, next_slot, filtered, started);
             if let Ok(results) = quant_result {
+                fill_exec_stats(
+                    sink,
+                    SearchPath::Quantized,
+                    filtered,
+                    query.effective_limit(),
+                    results.len(),
+                    started,
+                );
                 return Ok(results);
             }
             // Fall through to exact on error.
         }
 
-        self.search_exact(query, &snap, metric, next_slot, filtered, started)
+        let results = self.search_exact(query, &snap, metric, next_slot, filtered, started)?;
+        fill_exec_stats(
+            sink,
+            SearchPath::Exact,
+            filtered,
+            query.effective_limit(),
+            results.len(),
+            started,
+        );
+        Ok(results)
+    }
+}
+
+/// Fill the caller-visible execution stats after one search pass.
+fn fill_exec_stats(
+    sink: &mut Option<SearchExecStats>,
+    path: SearchPath,
+    filtered: bool,
+    k: usize,
+    results: usize,
+    started: Instant,
+) {
+    if let Some(stats) = sink.as_mut() {
+        stats.path = path.as_str().to_string();
+        stats.filtered = filtered;
+        stats.k = k;
+        stats.results = results;
+        stats.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     }
 }
 

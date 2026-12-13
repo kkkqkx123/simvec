@@ -47,6 +47,14 @@ impl MemoryEngine {
 
     /// Metrics snapshot. Memory form reports an empty snapshot.
     pub fn collection_metrics(&self, collection: &str) -> Result<MetricsSnapshot> {
-        self.with_collection(collection, |_| Ok(MetricsSnapshot::default()))
+        self.with_collection(collection, |c| Ok(c.metrics.snapshot()))
+    }
+
+    /// Zero a collection's operational metrics and restart its stats window.
+    pub fn reset_collection_metrics(&self, collection: &str) -> Result<()> {
+        self.with_collection(collection, |c| {
+            c.metrics.reset();
+            Ok(())
+        })
     }
 }

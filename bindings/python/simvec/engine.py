@@ -678,6 +678,35 @@ class Engine:
         )
         return _take_json(out)
 
+    def process_metrics(self):
+        """Engine-level process gauges: window anchor, queue depth, page
+        faults and root-filesystem disk usage (unix)."""
+        out = ctypes.c_void_p()
+        _check(_lib.simvec_process_metrics(self._handle, ctypes.byref(out)), self._handle)
+        return _take_json(out)
+
+    def reset_metrics(self, collection):
+        """Zero a collection's operational metrics and restart its window."""
+        _check(
+            _lib.simvec_collection_reset_metrics(self._handle, _encode_str(collection)),
+            self._handle,
+        )
+
+    def search_stats(self, collection, query):
+        """Run one query and return its execution stats (path, probe
+        counts, retries) without building result payloads."""
+        out = ctypes.c_void_p()
+        _check(
+            _lib.simvec_collection_search_stats(
+                self._handle,
+                _encode_str(collection),
+                _encode_json(query),
+                ctypes.byref(out),
+            ),
+            self._handle,
+        )
+        return _take_json(out)
+
     def run_maintenance_sweep(self):
         _check(_lib.simvec_run_maintenance_sweep(self._handle), self._handle)
 

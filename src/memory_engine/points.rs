@@ -2,11 +2,12 @@ use crate::distance::{distance, to_score};
 use crate::error::{Result, VectorSearchError};
 use crate::types::{PointId, SearchQuery, SearchResult, VectorFilter, VectorPoint};
 
-use super::{project_payload, validate_point, MemoryEngine};
+use super::{op_elapsed, op_start, project_payload, validate_point, MemoryEngine};
 
 impl MemoryEngine {
     /// Upsert a single point.
     pub fn upsert(&self, collection: &str, point: VectorPoint) -> Result<()> {
+        let started = op_start();
         self.with_collection_mut(collection, |c| {
             validate_point(&c.config, &point)?;
             if c.config.soft_bytes.is_some() || c.config.max_bytes.is_some() {
@@ -50,6 +51,8 @@ impl MemoryEngine {
                 }
             }
             c.points.insert(point.id.clone(), point);
+            c.metrics
+                .record_apply_txn(1, 0, op_elapsed(started));
             self.bump_revision();
             Ok(())
         })
@@ -65,32 +68,39 @@ impl MemoryEngine {
 
     /// Delete a point by id. Deleting a missing id is a no-op.
     pub fn delete(&self, collection: &str, point_id: &PointId) -> Result<()> {
+        let started = op_start();
         self.with_collection_mut(collection, |c| {
-            if c.points.remove(point_id).is_some() {
+            let removed = c.points.remove(point_id).is_some();
+            if removed {
                 self.bump_revision();
             }
+            c.metrics
+                .record_apply_txn(0, u64::from(removed), op_elapsed(started));
             Ok(())
         })
     }
 
     /// Delete a batch of points.
     pub fn delete_batch(&self, collection: &str, point_ids: &[PointId]) -> Result<()> {
+        let started = op_start();
         self.with_collection_mut(collection, |c| {
-            let mut removed = false;
+            let mut removed = 0u64;
             for id in point_ids {
                 if c.points.remove(id).is_some() {
-                    removed = true;
+                    removed += 1;
                 }
             }
-            if removed {
+            if removed > 0 {
                 self.bump_revision();
             }
+            c.metrics.record_apply_txn(0, removed, op_elapsed(started));
             Ok(())
         })
     }
 
     /// Delete every point matching the filter. Returns the number deleted.
     pub fn delete_by_filter(&self, collection: &str, filter: &VectorFilter) -> Result<u64> {
+        let started = op_start();
         self.with_collection_mut(collection, |c| {
             let mut doomed = Vec::new();
             for (id, point) in &c.points {
@@ -105,6 +115,7 @@ impl MemoryEngine {
             if count > 0 {
                 self.bump_revision();
             }
+            c.metrics.record_apply_txn(0, count, op_elapsed(started));
             Ok(count)
         })
     }
@@ -122,6 +133,7 @@ impl MemoryEngine {
                 "memory engine supports single-space dense queries only".to_string(),
             ));
         }
+        let started = op_start();
         self.with_collection(collection, |c| {
             if query.primary_vector().len() != c.config.vector_size {
                 return Err(VectorSearchError::InvalidVectorDimension {
@@ -164,7 +176,14 @@ impl MemoryEngine {
             });
             let offset = query.offset.unwrap_or(0);
             let limit = query.effective_limit();
-            Ok(scored.into_iter().skip(offset).take(limit).collect())
+            let results: Vec<SearchResult> = scored.into_iter().skip(offset).take(limit).collect();
+            c.metrics.record_search(
+                crate::metrics::SearchPath::Exact,
+                query.filter.is_some(),
+                limit,
+                op_elapsed(started),
+            );
+            Ok(results)
         })
     }
 

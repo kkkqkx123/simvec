@@ -172,6 +172,18 @@ func TestLifecycle(t *testing.T) {
 	if metrics == nil {
 		t.Fatal("expected collection metrics document")
 	}
+	if proc, err := engine.ProcessMetrics(); err != nil || proc == nil {
+		t.Fatalf("expected process metrics document: %v", err)
+	}
+	if stats, err := engine.SearchStats("docs", map[string]any{
+		"vector": []float32{1, 0, 0, 0}, "limit": 2,
+	}); err != nil || stats == nil {
+		t.Fatalf("expected search stats document: %v", err)
+	}
+	must(t, engine.ResetMetrics("docs"))
+	if after, err := engine.CollectionMetrics("docs"); err != nil || after["search_total"] != float64(0) {
+		t.Fatalf("expected zeroed metrics after reset: %v %v", after, err)
+	}
 
 	indexed, err := engine.HasIndex("docs")
 	must(t, err)

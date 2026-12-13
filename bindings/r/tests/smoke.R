@@ -85,6 +85,10 @@ expect_equal(length(tail$points), 0, "scroll tail is empty")
 expect_equal(simvec_collection_info(engine, "docs")$vector_count, 2, "collection info count")
 expect_equal(simvec_collection_config(engine, "docs")$vector_size, 4, "collection config size")
 expect_true(!is.null(simvec_collection_metrics(engine, "docs")), "metrics document")
+expect_true(!is.null(simvec_process_metrics(engine)), "process metrics document")
+expect_true(!is.null(simvec_search_stats(engine, "docs",
+  list(vector = c(1, 0, 0, 0), limit = 2))), "search stats document")
+simvec_reset_metrics(engine, "docs")
 
 expect_false(simvec_has_index(engine, "docs"), "no index before build")
 expect_false(simvec_has_quantization(engine, "docs"), "no quantization before build")

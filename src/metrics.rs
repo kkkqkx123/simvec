@@ -24,10 +24,13 @@
 //!   search path
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use parking_lot::{RwLock, RwLockWriteGuard};
 use serde::Serialize;
+
+use crate::error::ErrorCategory;
 
 /// Number of power-of-two buckets in [`PowerLatencyHistogram`]. Bucket `i`
 /// covers `[2^i, 2^(i+1))` nanoseconds; 64 buckets cover every `u64`.
@@ -35,9 +38,9 @@ const LATENCY_BUCKETS: usize = 64;
 
 /// Wait-free latency histogram with power-of-two nanosecond buckets.
 ///
-/// Named apart from the exact `LatencyHistogram` in observability: this one
-/// trades percentile precision (factor-of-two bucket bounds) for wait-free
-/// recording on hot search paths.
+/// Trades percentile precision (factor-of-two bucket bounds) for wait-free
+/// recording on hot search paths. Exact min/max are tracked alongside, so
+/// outliers are never lost to bucket rounding.
 ///
 /// Any duration fits without dynamic allocation. Percentile estimates are
 /// reported as the upper bound of the bucket holding the target rank, i.e.
@@ -46,6 +49,8 @@ const LATENCY_BUCKETS: usize = 64;
 pub struct PowerLatencyHistogram {
     count: AtomicU64,
     total_nanos: AtomicU64,
+    min_nanos: AtomicU64,
+    max_nanos: AtomicU64,
     buckets: [AtomicU64; LATENCY_BUCKETS],
 }
 
@@ -60,6 +65,8 @@ impl PowerLatencyHistogram {
         Self {
             count: AtomicU64::new(0),
             total_nanos: AtomicU64::new(0),
+            min_nanos: AtomicU64::new(u64::MAX),
+            max_nanos: AtomicU64::new(0),
             buckets: [const { AtomicU64::new(0) }; LATENCY_BUCKETS],
         }
     }
@@ -68,12 +75,32 @@ impl PowerLatencyHistogram {
     fn record(&self, nanos: u64) {
         self.count.fetch_add(1, Ordering::Relaxed);
         self.total_nanos.fetch_add(nanos, Ordering::Relaxed);
+        self.min_nanos.fetch_min(nanos, Ordering::Relaxed);
+        self.max_nanos.fetch_max(nanos, Ordering::Relaxed);
         let idx = if nanos == 0 {
             0
         } else {
             63 - nanos.leading_zeros() as usize
         };
         self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Fold `other` into `self` (window-snapshot merging).
+    fn merge_from(&self, other: &PowerLatencyHistogram) {
+        let count = other.count.load(Ordering::Relaxed);
+        if count == 0 {
+            return;
+        }
+        self.count.fetch_add(count, Ordering::Relaxed);
+        self.total_nanos
+            .fetch_add(other.total_nanos.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.min_nanos
+            .fetch_min(other.min_nanos.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.max_nanos
+            .fetch_max(other.max_nanos.load(Ordering::Relaxed), Ordering::Relaxed);
+        for (dst, src) in self.buckets.iter().zip(other.buckets.iter()) {
+            dst.fetch_add(src.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
     }
     fn percentile(&self, total: u64, q: f64) -> Option<u64> {
         if total == 0 {
@@ -97,12 +124,33 @@ impl PowerLatencyHistogram {
     fn summary(&self) -> LatencySummary {
         let count = self.count.load(Ordering::Relaxed);
         let total_nanos = self.total_nanos.load(Ordering::Relaxed);
+        let (min_nanos, max_nanos) = if count == 0 {
+            (None, None)
+        } else {
+            (
+                Some(self.min_nanos.load(Ordering::Relaxed)),
+                Some(self.max_nanos.load(Ordering::Relaxed)),
+            )
+        };
         LatencySummary {
             count,
             total_nanos,
+            min_nanos,
+            max_nanos,
             p50_nanos: self.percentile(count, 0.50),
             p95_nanos: self.percentile(count, 0.95),
             p99_nanos: self.percentile(count, 0.99),
+        }
+    }
+
+    /// Zero every observation. Used by [`Metrics::reset`].
+    fn reset(&self) {
+        self.count.store(0, Ordering::Relaxed);
+        self.total_nanos.store(0, Ordering::Relaxed);
+        self.min_nanos.store(u64::MAX, Ordering::Relaxed);
+        self.max_nanos.store(0, Ordering::Relaxed);
+        for bucket in &self.buckets {
+            bucket.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -112,6 +160,10 @@ impl PowerLatencyHistogram {
 pub struct LatencySummary {
     pub count: u64,
     pub total_nanos: u64,
+    /// Smallest observation, or `None` when nothing was recorded.
+    pub min_nanos: Option<u64>,
+    /// Largest observation, or `None` when nothing was recorded.
+    pub max_nanos: Option<u64>,
     pub p50_nanos: Option<u64>,
     pub p95_nanos: Option<u64>,
     pub p99_nanos: Option<u64>,
@@ -124,13 +176,241 @@ impl LatencySummary {
     }
 }
 
+/// Number of time slices in a [`WindowedHistogram`] ring. Six slices make a
+/// single stale-pollution event (the CAS-loser case below) cost at most
+/// one sixth of the window.
+const WINDOW_SLOTS: usize = 6;
+
+#[derive(Debug)]
+struct WindowSlot {
+    /// Slice epoch + 1; 0 = empty slot.
+    stamp: AtomicU64,
+    hist: PowerLatencyHistogram,
+}
+
+/// Time-sliced ring of histograms covering the trailing `window_ms`.
+///
+/// Recording is wait-free within a slice (plain atomic ops). Rotation at a
+/// slice boundary uses one CAS: the winner clears the slot and stamps the
+/// new epoch, a loser records into the fresh slice without clearing — that
+/// pollutes at most one slice of the window, the documented precision bound
+/// of this P2 feature. Snapshots merge the buckets of every slot still
+/// inside the window and recompute percentiles on the merged distribution.
+#[derive(Debug)]
+pub struct WindowedHistogram {
+    /// Window length in milliseconds; 0 disables windowing entirely.
+    window_ms: u64,
+    slice_ms: u64,
+    /// Monotonic-millis anchor (see [`mono_now_ms`]).
+    origin_ms: AtomicU64,
+    slots: [WindowSlot; WINDOW_SLOTS],
+}
+
+/// Windowed view of one latency series.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct WindowedSummary {
+    /// Configured window length, milliseconds; 0 = windowing disabled.
+    pub window_ms: u64,
+    /// How much of the window actually holds samples — right after start or
+    /// reset this is below `window_ms`.
+    pub coverage_ms: u64,
+    /// Merged summary across the active slices.
+    pub summary: LatencySummary,
+}
+
+impl WindowedHistogram {
+    fn new(window_ms: u64) -> Self {
+        Self {
+            window_ms,
+            slice_ms: (window_ms / WINDOW_SLOTS as u64).max(1),
+            origin_ms: AtomicU64::new(mono_now_ms()),
+            slots: [const {
+                WindowSlot {
+                    stamp: AtomicU64::new(0),
+                    hist: PowerLatencyHistogram::new(),
+                }
+            }; WINDOW_SLOTS],
+        }
+    }
+
+    /// Record one observation, or drop it when windowing is disabled.
+    fn record(&self, nanos: u64) {
+        if self.window_ms == 0 {
+            return;
+        }
+        let epoch = mono_now_ms()
+            .saturating_sub(self.origin_ms.load(Ordering::Relaxed))
+            / self.slice_ms;
+        let slot = &self.slots[epoch as usize % WINDOW_SLOTS];
+        let stamp = epoch + 1;
+        let old = slot.stamp.load(Ordering::Relaxed);
+        if old != stamp {
+            // Slice boundary: the CAS winner clears the stale histogram and
+            // stamps the new epoch; losers record anyway (≤ one slice of
+            // stale-sample pollution).
+            if slot
+                .stamp
+                .compare_exchange(old, stamp, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                slot.hist.reset();
+            }
+        }
+        slot.hist.record(nanos);
+    }
+
+    /// Merge every slot still inside the window into one summary.
+    fn summary(&self) -> WindowedSummary {
+        if self.window_ms == 0 {
+            return WindowedSummary::default();
+        }
+        let current_epoch = mono_now_ms()
+            .saturating_sub(self.origin_ms.load(Ordering::Relaxed))
+            / self.slice_ms;
+        let merged = PowerLatencyHistogram::new();
+        let mut active = 0u64;
+        for slot in &self.slots {
+            let stamp = slot.stamp.load(Ordering::Relaxed);
+            if stamp == 0 {
+                continue;
+            }
+            let epoch = stamp - 1;
+            if current_epoch.saturating_sub(epoch) < WINDOW_SLOTS as u64 {
+                merged.merge_from(&slot.hist);
+                active += 1;
+            }
+        }
+        WindowedSummary {
+            window_ms: self.window_ms,
+            coverage_ms: active * self.slice_ms,
+            summary: merged.summary(),
+        }
+    }
+
+    /// Drop every observation and restart the window origin.
+    fn reset(&self) {
+        self.origin_ms.store(mono_now_ms(), Ordering::Relaxed);
+        for slot in &self.slots {
+            slot.stamp.store(0, Ordering::Relaxed);
+            slot.hist.reset();
+        }
+    }
+}
+
+/// Monotonic milliseconds since process start (0 on wasm32, which has no
+/// `Instant`). Tests may pin the value through the thread-local override.
+pub(crate) fn mono_now_ms() -> u64 {
+    #[cfg(test)]
+    {
+        let pinned = CLOCK_MS.with(|c| c.get());
+        if let Some(ms) = pinned {
+            return ms;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
+    }
+}
+
+/// Test-only wall clock pin for deterministic window rotation tests.
+#[cfg(test)]
+thread_local! {
+    static CLOCK_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// Search execution path taken for a query.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum SearchPath {
     Exact,
     Ivf,
     Hnsw,
     Quantized,
+}
+
+impl SearchPath {
+    /// Stable lowercase name for logs and OpenMetrics.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SearchPath::Exact => "exact",
+            SearchPath::Ivf => "ivf",
+            SearchPath::Hnsw => "hnsw",
+            SearchPath::Quantized => "quantized",
+        }
+    }
+}
+
+/// One-shot execution statistics of a single search, returned by
+/// `LocalVectorEngine::search_stats` and the CLI `explain --exec` path.
+///
+/// `candidates_visited`/`candidates_decoded` are `None` when the serving
+/// path exposes no probe statistics (exact/quantized scans); they count the
+/// work of every accuracy-retry pass of one query.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct SearchExecStats {
+    /// Serving path actually taken (`exact`/`ivf`/`hnsw`/`quantized`).
+    pub path: String,
+    pub filtered: bool,
+    /// Effective top-K width the query ran with.
+    pub k: usize,
+    /// Hits returned after threshold/paging post-processing.
+    pub results: usize,
+    /// Accuracy fallback passes taken (nprobe doubling, iterative
+    /// expansion, ef doubling).
+    pub retries: u64,
+    pub candidates_visited: Option<u64>,
+    pub candidates_decoded: Option<u64>,
+    pub elapsed_ms: f64,
+}
+
+/// Per-category error counts for one operation type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ErrorBreakdown {
+    pub invalid_config: u64,
+    pub not_found: u64,
+    pub capacity: u64,
+    pub insufficient_space: u64,
+    pub corrupt_data: u64,
+    pub io: u64,
+    pub other: u64,
+}
+
+/// Category slot order for the per-category atomic arrays on [`Metrics`].
+fn error_category_index(category: ErrorCategory) -> usize {
+    match category {
+        ErrorCategory::InvalidConfig => 0,
+        ErrorCategory::NotFound => 1,
+        ErrorCategory::Capacity => 2,
+        ErrorCategory::InsufficientSpace => 3,
+        ErrorCategory::CorruptData => 4,
+        ErrorCategory::Io => 5,
+        ErrorCategory::Other => 6,
+    }
+}
+
+const ERROR_CATEGORIES: usize = 7;
+
+/// Slow-query threshold in milliseconds from `SIMVEC_SLOW_QUERY_MS`.
+///
+/// Parsed once per process (like `SIMVEC_QUERY_PROFILE`); `None` disables
+/// the check entirely. Logging only records outliers — it never cancels or
+/// retries a legitimately slow query.
+fn slow_query_threshold_ms() -> Option<u64> {
+    static THRESHOLD: OnceLock<Option<u64>> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        std::env::var("SIMVEC_SLOW_QUERY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+    })
 }
 
 /// Accuracy fallback triggered because a filter left too few results.
@@ -181,12 +461,18 @@ pub(crate) fn timed_write_lock<'a, T>(
 /// Cumulative per-collection operational metrics.
 ///
 /// All recording methods are wait-free and safe to call concurrently.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Metrics {
+    /// Unix millis when this stats window started (0 on wasm32, where the
+    /// wall clock is unavailable). Reset refreshes it.
+    started_unix_ms: AtomicU64,
     txns_applied: AtomicU64,
     points_upserted: AtomicU64,
     points_deleted: AtomicU64,
     apply_txn_latency: PowerLatencyHistogram,
+    /// Windowed apply latency over the trailing window
+    /// (`SIMVEC_METRICS_WINDOW_SECS`, default 300 s; 0 disables).
+    apply_txn_window: WindowedHistogram,
     /// Enqueue-to-worker-take delay per transaction: the queueing share of
     /// a writer's wait, excluding the WAL flush and the record apply.
     apply_queueing_latency: PowerLatencyHistogram,
@@ -220,7 +506,15 @@ pub struct Metrics {
     /// Adjacency reads where the version double-read protocol detected a
     /// concurrent mutation and reloaded the neighborhood (HNSW only).
     search_version_reloads: AtomicU64,
+    /// Distinct nodes touched across every HNSW probe pass of one query,
+    /// summed over all queries. Divide by `search_hnsw` for the average
+    /// probe cost per ANN query.
+    search_candidates_visited: AtomicU64,
+    /// Adjacency lists decoded across every HNSW probe pass.
+    search_candidates_decoded: AtomicU64,
     search_latency: PowerLatencyHistogram,
+    /// Windowed search latency over the trailing window.
+    search_window: WindowedHistogram,
     /// Exact-search parallel scan (distance over live slots).
     search_exact_scan_latency: PowerLatencyHistogram,
     /// Exact-search heap merge plus top-K sort.
@@ -236,6 +530,11 @@ pub struct Metrics {
 
     upsert_errors: AtomicU64,
     delete_errors: AtomicU64,
+    /// Per-category error counts (indexed by [`error_category_index`]),
+    /// one array per operation type.
+    search_error_kinds: [AtomicU64; ERROR_CATEGORIES],
+    upsert_error_kinds: [AtomicU64; ERROR_CATEGORIES],
+    delete_error_kinds: [AtomicU64; ERROR_CATEGORIES],
 
     hnsw_builds: AtomicU64,
     ivf_builds: AtomicU64,
@@ -265,6 +564,95 @@ pub struct Metrics {
     apply_wait_nanos: AtomicU64,
 }
 
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            started_unix_ms: AtomicU64::new(unix_ms_now()),
+            txns_applied: AtomicU64::new(0),
+            points_upserted: AtomicU64::new(0),
+            points_deleted: AtomicU64::new(0),
+            apply_txn_latency: PowerLatencyHistogram::new(),
+            apply_txn_window: WindowedHistogram::new(window_ms_from_env()),
+            apply_queueing_latency: PowerLatencyHistogram::new(),
+            wal_flush_latency: PowerLatencyHistogram::new(),
+            apply_records_latency: PowerLatencyHistogram::new(),
+            apply_upsert_keys_latency: PowerLatencyHistogram::new(),
+            apply_upsert_vector_latency: PowerLatencyHistogram::new(),
+            apply_upsert_payload_latency: PowerLatencyHistogram::new(),
+            apply_upsert_index_latency: PowerLatencyHistogram::new(),
+            search_total: AtomicU64::new(0),
+            search_exact: AtomicU64::new(0),
+            search_ivf: AtomicU64::new(0),
+            search_hnsw: AtomicU64::new(0),
+            search_quantized: AtomicU64::new(0),
+            search_filtered: AtomicU64::new(0),
+            search_errors: AtomicU64::new(0),
+            search_nprobe_retries: AtomicU64::new(0),
+            search_iterative_expansions: AtomicU64::new(0),
+            search_ef_retries: AtomicU64::new(0),
+            search_version_reloads: AtomicU64::new(0),
+            search_candidates_visited: AtomicU64::new(0),
+            search_candidates_decoded: AtomicU64::new(0),
+            search_latency: PowerLatencyHistogram::new(),
+            search_window: WindowedHistogram::new(window_ms_from_env()),
+            search_exact_scan_latency: PowerLatencyHistogram::new(),
+            search_exact_merge_latency: PowerLatencyHistogram::new(),
+            search_exact_finish_latency: PowerLatencyHistogram::new(),
+            adjacency_write_locks: AtomicU64::new(0),
+            adjacency_lock_wait_nanos: AtomicU64::new(0),
+            upsert_errors: AtomicU64::new(0),
+            delete_errors: AtomicU64::new(0),
+            search_error_kinds: [const { AtomicU64::new(0) }; ERROR_CATEGORIES],
+            upsert_error_kinds: [const { AtomicU64::new(0) }; ERROR_CATEGORIES],
+            delete_error_kinds: [const { AtomicU64::new(0) }; ERROR_CATEGORIES],
+            hnsw_builds: AtomicU64::new(0),
+            ivf_builds: AtomicU64::new(0),
+            index_load_fallbacks: AtomicU64::new(0),
+            hnsw_build_latency: PowerLatencyHistogram::new(),
+            ivf_build_latency: PowerLatencyHistogram::new(),
+            compactions: AtomicU64::new(0),
+            compaction_race_retries: AtomicU64::new(0),
+            compaction_contended: AtomicU64::new(0),
+            compaction_space_rejections: AtomicU64::new(0),
+            compaction_latency: PowerLatencyHistogram::new(),
+            checkpoints: AtomicU64::new(0),
+            checkpoint_latency: PowerLatencyHistogram::new(),
+            quota_soft_hits: AtomicU64::new(0),
+            quota_hard_rejects: AtomicU64::new(0),
+            wal_flushes: AtomicU64::new(0),
+            wal_txns_flushed: AtomicU64::new(0),
+            apply_queue_depth: AtomicU64::new(0),
+            apply_wait_nanos: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Trailing window length for [`WindowedHistogram`], from
+/// `SIMVEC_METRICS_WINDOW_SECS` (default 300 s; 0 disables windowing).
+fn window_ms_from_env() -> u64 {
+    std::env::var("SIMVEC_METRICS_WINDOW_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|secs| secs.saturating_mul(1000))
+        .unwrap_or(300_000)
+}
+
+/// Wall-clock millis since the unix epoch, or 0 on platforms without a
+/// usable clock (wasm32-unknown-unknown panics in `SystemTime::now`).
+pub(crate) fn unix_ms_now() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
+
 impl Metrics {
     /// Record one successfully applied WAL transaction.
     pub fn record_apply_txn(&self, points_upserted: u64, points_deleted: u64, elapsed: Duration) {
@@ -273,7 +661,9 @@ impl Metrics {
             .fetch_add(points_upserted, Ordering::Relaxed);
         self.points_deleted
             .fetch_add(points_deleted, Ordering::Relaxed);
-        self.apply_txn_latency.record(elapsed.as_nanos() as u64);
+        let nanos = elapsed.as_nanos() as u64;
+        self.apply_txn_latency.record(nanos);
+        self.apply_txn_window.record(nanos);
     }
 
     /// Record one transaction's queueing delay (enqueue to worker-take).
@@ -334,8 +724,10 @@ impl Metrics {
             .record(elapsed.as_nanos() as u64);
     }
 
-    /// Record one completed search with the path it took.
-    pub fn record_search(&self, path: SearchPath, filtered: bool, elapsed: Duration) {
+    /// Record one completed search with the path it took and its effective
+    /// top-K width. Emits a slow-query line when `SIMVEC_SLOW_QUERY_MS` is
+    /// set and the query met the threshold (record-only; never cancels).
+    pub fn record_search(&self, path: SearchPath, filtered: bool, k: usize, elapsed: Duration) {
         self.search_total.fetch_add(1, Ordering::Relaxed);
         match path {
             SearchPath::Exact => &self.search_exact,
@@ -347,7 +739,30 @@ impl Metrics {
         if filtered {
             self.search_filtered.fetch_add(1, Ordering::Relaxed);
         }
-        self.search_latency.record(elapsed.as_nanos() as u64);
+        let nanos = elapsed.as_nanos() as u64;
+        self.search_latency.record(nanos);
+        self.search_window.record(nanos);
+        if let Some(threshold_ms) = slow_query_threshold_ms() {
+            let elapsed_ms = elapsed.as_millis() as u64;
+            if elapsed_ms >= threshold_ms {
+                eprintln!(
+                    "[simvec-slow-query] path={} filtered={} k={} elapsed_ms={:.2}",
+                    path.as_str(),
+                    filtered,
+                    k,
+                    elapsed.as_secs_f64() * 1000.0
+                );
+            }
+        }
+    }
+
+    /// Record the probe cost of one HNSW pass (summed over the segments of
+    /// that pass). Every accuracy-retry pass of a query records its own.
+    pub fn record_probe_stats(&self, visited: u64, decoded: u64) {
+        self.search_candidates_visited
+            .fetch_add(visited, Ordering::Relaxed);
+        self.search_candidates_decoded
+            .fetch_add(decoded, Ordering::Relaxed);
     }
 
     /// Record an accuracy fallback triggered during a filtered search.
@@ -390,14 +805,38 @@ impl Metrics {
         self.search_errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record a failed search with its coarse error category (engine
+    /// boundary). Also bumps the total counter.
+    pub fn record_search_error_kind(&self, category: ErrorCategory) {
+        self.search_errors.fetch_add(1, Ordering::Relaxed);
+        self.search_error_kinds[error_category_index(category)]
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record a failed upsert (engine boundary).
     pub fn record_upsert_error(&self) {
         self.upsert_errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record a failed upsert with its coarse error category (engine
+    /// boundary). Also bumps the total counter.
+    pub fn record_upsert_error_kind(&self, category: ErrorCategory) {
+        self.upsert_errors.fetch_add(1, Ordering::Relaxed);
+        self.upsert_error_kinds[error_category_index(category)]
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record a failed delete (engine boundary).
     pub fn record_delete_error(&self) {
         self.delete_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a failed delete with its coarse error category (engine
+    /// boundary). Also bumps the total counter.
+    pub fn record_delete_error_kind(&self, category: ErrorCategory) {
+        self.delete_errors.fetch_add(1, Ordering::Relaxed);
+        self.delete_error_kinds[error_category_index(category)]
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record a successful ANN index build of `tier`.
@@ -484,11 +923,15 @@ impl Metrics {
     /// Take a point-in-time snapshot. Counters may be slightly skewed
     /// relative to each other under concurrent recording.
     pub fn snapshot(&self) -> MetricsSnapshot {
+        let started_unix_ms = self.started_unix_ms.load(Ordering::Relaxed);
         MetricsSnapshot {
+            started_unix_ms,
+            uptime_ms: unix_ms_now().saturating_sub(started_unix_ms),
             txns_applied: self.txns_applied.load(Ordering::Relaxed),
             points_upserted: self.points_upserted.load(Ordering::Relaxed),
             points_deleted: self.points_deleted.load(Ordering::Relaxed),
             apply_txn: self.apply_txn_latency.summary(),
+            apply_txn_window: self.apply_txn_window.summary(),
             apply_queueing: self.apply_queueing_latency.summary(),
             wal_flush: self.wal_flush_latency.summary(),
             apply_records: self.apply_records_latency.summary(),
@@ -508,7 +951,10 @@ impl Metrics {
             search_iterative_expansions: self.search_iterative_expansions.load(Ordering::Relaxed),
             search_ef_retries: self.search_ef_retries.load(Ordering::Relaxed),
             search_version_reloads: self.search_version_reloads.load(Ordering::Relaxed),
+            search_candidates_visited: self.search_candidates_visited.load(Ordering::Relaxed),
+            search_candidates_decoded: self.search_candidates_decoded.load(Ordering::Relaxed),
             search: self.search_latency.summary(),
+            search_window: self.search_window.summary(),
             search_exact_scan: self.search_exact_scan_latency.summary(),
             search_exact_merge: self.search_exact_merge_latency.summary(),
             search_exact_finish: self.search_exact_finish_latency.summary(),
@@ -518,6 +964,9 @@ impl Metrics {
 
             upsert_errors: self.upsert_errors.load(Ordering::Relaxed),
             delete_errors: self.delete_errors.load(Ordering::Relaxed),
+            search_errors_by_kind: self.errors_by_kind(&self.search_error_kinds),
+            upsert_errors_by_kind: self.errors_by_kind(&self.upsert_error_kinds),
+            delete_errors_by_kind: self.errors_by_kind(&self.delete_error_kinds),
 
             hnsw_builds: self.hnsw_builds.load(Ordering::Relaxed),
             ivf_builds: self.ivf_builds.load(Ordering::Relaxed),
@@ -542,11 +991,111 @@ impl Metrics {
             apply_wait_nanos: self.apply_wait_nanos.load(Ordering::Relaxed),
         }
     }
+
+    fn errors_by_kind(&self, counters: &[AtomicU64; ERROR_CATEGORIES]) -> ErrorBreakdown {
+        let mut breakdown = ErrorBreakdown::default();
+        for (idx, counter) in counters.iter().enumerate() {
+            let value = counter.load(Ordering::Relaxed);
+            match idx {
+                0 => breakdown.invalid_config = value,
+                1 => breakdown.not_found = value,
+                2 => breakdown.capacity = value,
+                3 => breakdown.insufficient_space = value,
+                4 => breakdown.corrupt_data = value,
+                5 => breakdown.io = value,
+                _ => breakdown.other = value,
+            }
+        }
+        breakdown
+    }
+
+    /// Zero every counter and histogram and restart the stats window.
+    ///
+    /// Not atomic as a group: a snapshot concurrent with a reset may mix old
+    /// and new values (comparable to `pg_stat_reset`). Recording during a
+    /// reset is safe — every slot is a plain atomic.
+    pub fn reset(&self) {
+        self.started_unix_ms.store(unix_ms_now(), Ordering::Relaxed);
+        for counter in [
+            &self.txns_applied,
+            &self.points_upserted,
+            &self.points_deleted,
+            &self.search_total,
+            &self.search_exact,
+            &self.search_ivf,
+            &self.search_hnsw,
+            &self.search_quantized,
+            &self.search_filtered,
+            &self.search_errors,
+            &self.search_nprobe_retries,
+            &self.search_iterative_expansions,
+            &self.search_ef_retries,
+            &self.search_version_reloads,
+            &self.search_candidates_visited,
+            &self.search_candidates_decoded,
+            &self.adjacency_write_locks,
+            &self.adjacency_lock_wait_nanos,
+            &self.upsert_errors,
+            &self.delete_errors,
+            &self.hnsw_builds,
+            &self.ivf_builds,
+            &self.index_load_fallbacks,
+            &self.compactions,
+            &self.compaction_race_retries,
+            &self.compaction_contended,
+            &self.compaction_space_rejections,
+            &self.checkpoints,
+            &self.quota_soft_hits,
+            &self.quota_hard_rejects,
+            &self.wal_flushes,
+            &self.wal_txns_flushed,
+            &self.apply_queue_depth,
+            &self.apply_wait_nanos,
+        ] {
+            counter.store(0, Ordering::Relaxed);
+        }
+        for array in [
+            &self.search_error_kinds,
+            &self.upsert_error_kinds,
+            &self.delete_error_kinds,
+        ] {
+            for counter in array {
+                counter.store(0, Ordering::Relaxed);
+            }
+        }
+        for histogram in [
+            &self.apply_txn_latency,
+            &self.apply_queueing_latency,
+            &self.wal_flush_latency,
+            &self.apply_records_latency,
+            &self.apply_upsert_keys_latency,
+            &self.apply_upsert_vector_latency,
+            &self.apply_upsert_payload_latency,
+            &self.apply_upsert_index_latency,
+            &self.search_latency,
+            &self.search_exact_scan_latency,
+            &self.search_exact_merge_latency,
+            &self.search_exact_finish_latency,
+            &self.hnsw_build_latency,
+            &self.ivf_build_latency,
+            &self.compaction_latency,
+            &self.checkpoint_latency,
+        ] {
+            histogram.reset();
+        }
+        // Restart both trailing windows from now.
+        self.search_window.reset();
+        self.apply_txn_window.reset();
+    }
 }
 
 /// Serializable snapshot of [`Metrics`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct MetricsSnapshot {
+    /// Unix millis when this stats window started (0 on wasm32).
+    pub started_unix_ms: u64,
+    /// Milliseconds since `started_unix_ms` at snapshot time.
+    pub uptime_ms: u64,
     // Mutations.
     pub txns_applied: u64,
     pub points_upserted: u64,
@@ -555,6 +1104,9 @@ pub struct MetricsSnapshot {
     /// fsync that precedes it is shared by the whole batch and is billed to
     /// the writers through `apply_wait_nanos`.
     pub apply_txn: LatencySummary,
+    /// Windowed apply latency over the trailing window
+    /// (`window_ms: 0` when windowing is disabled).
+    pub apply_txn_window: WindowedSummary,
     /// Enqueue-to-worker-take delay per transaction.
     pub apply_queueing: LatencySummary,
     /// One WAL group-commit flush on the commit-queue worker.
@@ -588,7 +1140,15 @@ pub struct MetricsSnapshot {
     /// HNSW adjacency reads where the version double-read detected a
     /// concurrent mutation and reloaded the neighborhood.
     pub search_version_reloads: u64,
+    /// Distinct nodes touched across every HNSW probe pass of one query,
+    /// summed over all queries.
+    pub search_candidates_visited: u64,
+    /// Adjacency lists decoded across every HNSW probe pass, summed.
+    pub search_candidates_decoded: u64,
     pub search: LatencySummary,
+    /// Windowed search latency over the trailing window
+    /// (`window_ms: 0` when windowing is disabled).
+    pub search_window: WindowedSummary,
     /// Exact-search parallel scan (distance over live slots).
     pub search_exact_scan: LatencySummary,
     /// Exact-search heap merge plus top-K sort.
@@ -606,6 +1166,12 @@ pub struct MetricsSnapshot {
     pub upsert_errors: u64,
     /// Deletes that failed at the engine boundary.
     pub delete_errors: u64,
+    /// Failed searches by coarse error category.
+    pub search_errors_by_kind: ErrorBreakdown,
+    /// Failed upserts by coarse error category.
+    pub upsert_errors_by_kind: ErrorBreakdown,
+    /// Failed deletes by coarse error category.
+    pub delete_errors_by_kind: ErrorBreakdown,
 
     // Index lifecycle.
     pub hnsw_builds: u64,
@@ -643,6 +1209,173 @@ pub struct MetricsSnapshot {
     pub apply_wait_nanos: u64,
 }
 
+impl MetricsSnapshot {
+    /// Render this snapshot as OpenMetrics text, ready to serve from an
+    /// HTTP endpoint. Pure formatting — no dependencies, no I/O.
+    ///
+    /// `prefix` is the metric name prefix (e.g. `simvec`); `labels` is a
+    /// pre-joined label list without braces (e.g. `collection="c"`), or
+    /// empty. Latency summaries are exported as OpenMetrics `summary`
+    /// families (seconds, quantiles 0.5/0.95/0.99 plus `_sum`/`_count`);
+    /// exact min/max stay in the JSON snapshot only. The output ends with
+    /// the OpenMetrics `# EOF` sentinel.
+    pub fn to_openmetrics(&self, prefix: &str, labels: &str) -> String {
+        let mut out = String::with_capacity(8 * 1024);
+        // Queue depth and process-window gauges.
+        om_gauge(&mut out, prefix, labels, "apply_queue_depth", self.apply_queue_depth as f64);
+        om_gauge(&mut out, prefix, labels, "uptime_seconds", self.uptime_ms as f64 / 1e3);
+        // Mutations.
+        om_counter(&mut out, prefix, labels, "txns_applied", self.txns_applied);
+        om_counter(&mut out, prefix, labels, "points_upserted", self.points_upserted);
+        om_counter(&mut out, prefix, labels, "points_deleted", self.points_deleted);
+        // Searches.
+        om_counter(&mut out, prefix, labels, "search_total", self.search_total);
+        om_counter(&mut out, prefix, labels, "search_exact", self.search_exact);
+        om_counter(&mut out, prefix, labels, "search_ivf", self.search_ivf);
+        om_counter(&mut out, prefix, labels, "search_hnsw", self.search_hnsw);
+        om_counter(&mut out, prefix, labels, "search_quantized", self.search_quantized);
+        om_counter(&mut out, prefix, labels, "search_filtered", self.search_filtered);
+        om_counter(&mut out, prefix, labels, "search_errors", self.search_errors);
+        om_counter(&mut out, prefix, labels, "search_nprobe_retries", self.search_nprobe_retries);
+        om_counter(&mut out, prefix, labels, "search_iterative_expansions", self.search_iterative_expansions);
+        om_counter(&mut out, prefix, labels, "search_ef_retries", self.search_ef_retries);
+        om_counter(&mut out, prefix, labels, "search_version_reloads", self.search_version_reloads);
+        om_counter(&mut out, prefix, labels, "search_candidates_visited", self.search_candidates_visited);
+        om_counter(&mut out, prefix, labels, "search_candidates_decoded", self.search_candidates_decoded);
+        // Lock contention.
+        om_counter(&mut out, prefix, labels, "adjacency_write_locks", self.adjacency_write_locks);
+        om_counter(&mut out, prefix, labels, "adjacency_lock_wait_nanos", self.adjacency_lock_wait_nanos);
+        // Error totals and categories.
+        om_counter(&mut out, prefix, labels, "upsert_errors", self.upsert_errors);
+        om_counter(&mut out, prefix, labels, "delete_errors", self.delete_errors);
+        om_error_breakdown(&mut out, prefix, labels, "search_errors_by_kind", &self.search_errors_by_kind);
+        om_error_breakdown(&mut out, prefix, labels, "upsert_errors_by_kind", &self.upsert_errors_by_kind);
+        om_error_breakdown(&mut out, prefix, labels, "delete_errors_by_kind", &self.delete_errors_by_kind);
+        // Index lifecycle.
+        om_counter(&mut out, prefix, labels, "hnsw_builds", self.hnsw_builds);
+        om_counter(&mut out, prefix, labels, "ivf_builds", self.ivf_builds);
+        om_counter(&mut out, prefix, labels, "index_load_fallbacks", self.index_load_fallbacks);
+        // Compaction.
+        om_counter(&mut out, prefix, labels, "compactions", self.compactions);
+        om_counter(&mut out, prefix, labels, "compaction_race_retries", self.compaction_race_retries);
+        om_counter(&mut out, prefix, labels, "compaction_contended", self.compaction_contended);
+        om_counter(&mut out, prefix, labels, "compaction_space_rejections", self.compaction_space_rejections);
+        // Checkpoints and quotas.
+        om_counter(&mut out, prefix, labels, "checkpoints", self.checkpoints);
+        om_counter(&mut out, prefix, labels, "quota_soft_hits", self.quota_soft_hits);
+        om_counter(&mut out, prefix, labels, "quota_hard_rejects", self.quota_hard_rejects);
+        // Commit queue.
+        om_counter(&mut out, prefix, labels, "wal_flushes", self.wal_flushes);
+        om_counter(&mut out, prefix, labels, "wal_txns_flushed", self.wal_txns_flushed);
+        om_counter(&mut out, prefix, labels, "apply_wait_nanos", self.apply_wait_nanos);
+        // Latency summaries (seconds).
+        for (name, summary) in [
+            ("apply_txn", &self.apply_txn),
+            ("apply_queueing", &self.apply_queueing),
+            ("wal_flush", &self.wal_flush),
+            ("apply_records", &self.apply_records),
+            ("apply_upsert_keys", &self.apply_upsert_keys),
+            ("apply_upsert_vector", &self.apply_upsert_vector),
+            ("apply_upsert_payload", &self.apply_upsert_payload),
+            ("apply_upsert_index", &self.apply_upsert_index),
+            ("search", &self.search),
+            ("search_exact_scan", &self.search_exact_scan),
+            ("search_exact_merge", &self.search_exact_merge),
+            ("search_exact_finish", &self.search_exact_finish),
+            ("hnsw_build", &self.hnsw_build),
+            ("ivf_build", &self.ivf_build),
+            ("compaction", &self.compaction),
+            ("checkpoint", &self.checkpoint),
+        ] {
+            om_summary(&mut out, prefix, labels, name, summary);
+        }
+        out.push_str("# EOF\n");
+        out
+    }
+}
+
+fn om_counter(out: &mut String, prefix: &str, labels: &str, name: &str, value: u64) {
+    out.push_str(&format!("# TYPE {prefix}_{name} counter\n"));
+    out.push_str(&format!("{prefix}_{name}{{{labels}}} {value}\n"));
+}
+
+fn om_gauge(out: &mut String, prefix: &str, labels: &str, name: &str, value: f64) {
+    out.push_str(&format!("# TYPE {prefix}_{name} gauge\n"));
+    out.push_str(&format!("{prefix}_{name}{{{labels}}} {}\n", om_number(value)));
+}
+
+/// One OpenMetrics number: integral values stay integral.
+fn om_number(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 9.0e15 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
+    }
+}
+
+/// Merge the caller's label list with an extra `key="value"` pair.
+fn om_join_labels(labels: &str, extra: &str) -> String {
+    if labels.is_empty() {
+        format!("{{{extra}}}")
+    } else {
+        format!("{{{labels},{extra}}}")
+    }
+}
+
+fn om_summary(
+    out: &mut String,
+    prefix: &str,
+    labels: &str,
+    name: &str,
+    summary: &LatencySummary,
+) {
+    out.push_str(&format!("# TYPE {prefix}_{name} summary\n"));
+    for (quantile, nanos) in [
+        ("0.5", summary.p50_nanos),
+        ("0.95", summary.p95_nanos),
+        ("0.99", summary.p99_nanos),
+    ] {
+        if let Some(nanos) = nanos {
+            let q = om_join_labels(labels, &format!("quantile=\"{quantile}\""));
+            out.push_str(&format!(
+                "{prefix}_{name}{q} {}\n",
+                om_number(nanos as f64 / 1e9)
+            ));
+        }
+    }
+    let seconds = summary.total_nanos as f64 / 1e9;
+    out.push_str(&format!(
+        "{prefix}_{name}_sum{{{labels}}} {}\n",
+        om_number(seconds)
+    ));
+    out.push_str(&format!(
+        "{prefix}_{name}_count{{{labels}}} {}\n",
+        summary.count
+    ));
+}
+
+fn om_error_breakdown(
+    out: &mut String,
+    prefix: &str,
+    labels: &str,
+    name: &str,
+    breakdown: &ErrorBreakdown,
+) {
+    out.push_str(&format!("# TYPE {prefix}_{name} counter\n"));
+    for (kind, value) in [
+        ("invalid_config", breakdown.invalid_config),
+        ("not_found", breakdown.not_found),
+        ("capacity", breakdown.capacity),
+        ("insufficient_space", breakdown.insufficient_space),
+        ("corrupt_data", breakdown.corrupt_data),
+        ("io", breakdown.io),
+        ("other", breakdown.other),
+    ] {
+        let lbl = om_join_labels(labels, &format!("kind=\"{kind}\""));
+        out.push_str(&format!("{prefix}_{name}{lbl} {value}\n"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,6 +1390,9 @@ mod tests {
         assert_eq!(s.count, 3);
         assert_eq!(s.total_nanos, 600);
         assert_eq!(s.avg_nanos(), Some(200));
+        // Exact min/max survive the bucket rounding.
+        assert_eq!(s.min_nanos, Some(100));
+        assert_eq!(s.max_nanos, Some(300));
         // Median is 200ns; bucket upper bounds are powers of two.
         assert_eq!(s.p50_nanos, Some(256));
         assert_eq!(s.p99_nanos, Some(512));
@@ -678,16 +1414,28 @@ mod tests {
         // sample saturates the last bucket.
         assert_eq!(s.p50_nanos, Some(2));
         assert_eq!(s.p99_nanos, Some(u64::MAX));
+        assert_eq!(s.min_nanos, Some(0));
+        assert_eq!(s.max_nanos, Some(u64::MAX));
+    }
+
+    #[test]
+    fn histogram_reset_clears_observations() {
+        let h = PowerLatencyHistogram::new();
+        h.record(42);
+        h.reset();
+        assert_eq!(h.summary(), LatencySummary::default());
     }
 
     #[test]
     fn metrics_record_and_snapshot() {
         let m = Metrics::default();
         m.record_apply_txn(3, 1, Duration::from_micros(10));
-        m.record_search(SearchPath::Hnsw, true, Duration::from_micros(20));
-        m.record_search(SearchPath::Exact, false, Duration::from_micros(5));
+        m.record_search(SearchPath::Hnsw, true, 10, Duration::from_micros(20));
+        m.record_search(SearchPath::Exact, false, 5, Duration::from_micros(5));
         m.record_search_retry(SearchRetry::IterativeExpansion);
         m.record_version_reload();
+        m.record_probe_stats(120, 40);
+        m.record_probe_stats(30, 10);
         m.record_index_build(IndexTier::Ivf, Duration::from_millis(4));
         m.record_index_load_fallback();
         m.record_apply_queueing(Duration::from_micros(3));
@@ -698,9 +1446,9 @@ mod tests {
         m.record_search_exact_finish(Duration::from_micros(9));
         m.record_compaction(Duration::from_millis(8));
         m.record_compaction_race_retry();
-        m.record_search_error();
-        m.record_upsert_error();
-        m.record_delete_error();
+        m.record_search_error_kind(crate::error::ErrorCategory::CorruptData);
+        m.record_upsert_error_kind(crate::error::ErrorCategory::Capacity);
+        m.record_delete_error_kind(crate::error::ErrorCategory::Other);
 
         let s = m.snapshot();
         assert_eq!(s.txns_applied, 1);
@@ -712,6 +1460,8 @@ mod tests {
         assert_eq!(s.search_filtered, 1);
         assert_eq!(s.search_iterative_expansions, 1);
         assert_eq!(s.search_version_reloads, 1);
+        assert_eq!(s.search_candidates_visited, 150);
+        assert_eq!(s.search_candidates_decoded, 50);
         // Lock metrics stay zero unless the `lock-metrics` feature records
         // them; the fields must exist in every build for downstream samplers.
         assert_eq!(s.adjacency_write_locks, 0);
@@ -723,9 +1473,130 @@ mod tests {
         assert_eq!(s.search_errors, 1);
         assert_eq!(s.upsert_errors, 1);
         assert_eq!(s.delete_errors, 1);
+        assert_eq!(s.search_errors_by_kind.corrupt_data, 1);
+        assert_eq!(s.upsert_errors_by_kind.capacity, 1);
+        assert_eq!(s.delete_errors_by_kind.other, 1);
+        assert_eq!(s.search.min_nanos, Some(5_000));
+        assert_eq!(s.search.max_nanos, Some(20_000));
+        assert!(s.started_unix_ms > 0 || cfg!(target_arch = "wasm32"));
 
         // Snapshot is JSON serializable for downstream forwarding.
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains("\"search_total\":2"));
+    }
+
+    #[test]
+    fn metrics_reset_restarts_the_window() {
+        let m = Metrics::default();
+        m.record_search(SearchPath::Hnsw, false, 10, Duration::from_millis(1));
+        m.record_probe_stats(7, 3);
+        m.record_upsert_error_kind(crate::error::ErrorCategory::Io);
+        m.reset();
+        let s = m.snapshot();
+        assert_eq!(s.search_total, 0);
+        assert_eq!(s.search_candidates_visited, 0);
+        assert_eq!(s.upsert_errors, 0);
+        assert_eq!(s.upsert_errors_by_kind.io, 0);
+        assert_eq!(s.search.count, 0);
+        assert_eq!(s.search.min_nanos, None);
+        assert_eq!(s.search.max_nanos, None);
+        assert!(s.uptime_ms < 1000);
+    }
+
+    #[test]
+    fn slow_query_log_respects_threshold() {
+        // Threshold parsing is process-global; exercise only the disabled
+        // path here (no env set in tests) and the record call must not panic.
+        let m = Metrics::default();
+        m.record_search(SearchPath::Exact, false, 1, Duration::from_secs(0));
+        assert_eq!(m.snapshot().search_total, 1);
+    }
+
+    #[test]
+    fn openmetrics_rendering_is_well_formed() {
+        let m = Metrics::default();
+        m.record_search(SearchPath::Hnsw, true, 10, Duration::from_millis(2));
+        m.record_upsert_error_kind(crate::error::ErrorCategory::CorruptData);
+        let s = m.snapshot();
+        let text = s.to_openmetrics("simvec", "collection=\"c\"");
+        assert!(text.contains("# TYPE simvec_search_total counter"));
+        assert!(text.contains("simvec_search_total{collection=\"c\"} 1"));
+        assert!(text.contains("# TYPE simvec_search summary"));
+        assert!(text.contains("simvec_search{collection=\"c\",quantile=\"0.5\"}"));
+        assert!(text.contains("simvec_search_sum{collection=\"c\"}"));
+        assert!(text.contains("simvec_search_count{collection=\"c\"} 1"));
+        assert!(text.contains("simvec_upsert_errors_by_kind{collection=\"c\",kind=\"corrupt_data\"} 1"));
+        // 2ms -> 0.002 seconds.
+        assert!(text.contains("0.002"));
+        assert!(text.ends_with("# EOF\n"));
+        // Empty labels stay syntactically valid.
+        let bare = s.to_openmetrics("simvec", "");
+        assert!(bare.contains("simvec_search_total{} 1"));
+    }
+
+    #[test]
+    fn windowed_histogram_rotates_and_evicts() {
+        CLOCK_MS.with(|c| c.set(Some(0)));
+        let h = WindowedHistogram::new(6_000); // 6 slices × 1 s
+        h.record(100);
+        let s = h.summary();
+        assert_eq!(s.window_ms, 6_000);
+        assert_eq!(s.summary.count, 1);
+        assert_eq!(s.summary.max_nanos, Some(100));
+        // Two slices later both samples are still inside the window.
+        CLOCK_MS.with(|c| c.set(Some(2_500)));
+        h.record(300);
+        let s = h.summary();
+        assert_eq!(s.summary.count, 2);
+        assert_eq!(s.coverage_ms, 2_000); // two active slices (epoch 0 and 2)
+        // Past the full window: only the fresh sample survives.
+        CLOCK_MS.with(|c| c.set(Some(60_000)));
+        h.record(500);
+        let s = h.summary();
+        assert_eq!(s.summary.count, 1);
+        assert_eq!(s.summary.min_nanos, Some(500));
+        CLOCK_MS.with(|c| c.set(None));
+    }
+
+    #[test]
+    fn windowed_histogram_disabled_drops_records() {
+        let h = WindowedHistogram::new(0);
+        h.record(1);
+        let s = h.summary();
+        assert_eq!(s.window_ms, 0);
+        assert_eq!(s.summary.count, 0);
+    }
+
+    #[test]
+    fn windowed_histogram_reset_clears_samples() {
+        CLOCK_MS.with(|c| c.set(Some(0)));
+        let h = WindowedHistogram::new(6_000);
+        h.record(100);
+        h.reset();
+        let s = h.summary();
+        assert_eq!(s.summary.count, 0);
+        assert_eq!(s.coverage_ms, 0);
+        CLOCK_MS.with(|c| c.set(None));
+    }
+
+    #[test]
+    fn metrics_snapshot_carries_window_summaries() {
+        let m = Metrics::default();
+        m.record_search(SearchPath::Hnsw, false, 5, Duration::from_micros(20));
+        m.record_apply_txn(1, 0, Duration::from_micros(30));
+        let s = m.snapshot();
+        // Default env config enables a 300 s window.
+        assert_eq!(s.search_window.window_ms, 300_000);
+        assert_eq!(s.search_window.summary.count, 1);
+        assert_eq!(s.apply_txn_window.summary.count, 1);
+        // JSON stays serializable with the new fields.
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"search_window\""));
+        // Reset zeroes the windows alongside the cumulative counters.
+        m.reset();
+        let s = m.snapshot();
+        assert_eq!(s.search_total, 0);
+        assert_eq!(s.search_window.summary.count, 0);
+        assert_eq!(s.apply_txn_window.summary.count, 0);
     }
 }

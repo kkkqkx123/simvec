@@ -816,6 +816,54 @@ SEXP C_simvec_maintenance_status(SEXP r_handle, SEXP r_collection) {
     RETURN3(0, json_payload(text), NULL);
 }
 
+SEXP C_simvec_process_metrics(SEXP r_handle) {
+    engine_t *handle = engine_ptr(r_handle);
+    if (!handle) {
+        RETURN3(20, R_NilValue, "engine is closed");
+    }
+    char *text = NULL;
+    int rc = simvec_process_metrics(handle, &text);
+    if (rc) {
+        if (text) {
+            simvec_free_string(text);
+        }
+        FAIL_WITH_MESSAGE(handle, rc);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
+SEXP C_simvec_collection_reset_metrics(SEXP r_handle, SEXP r_collection) {
+    engine_t *handle = engine_ptr(r_handle);
+    if (!handle) {
+        RETURN3(20, R_NilValue, "engine is closed");
+    }
+    NEED_STR(collection, r_collection);
+    int rc = simvec_collection_reset_metrics(handle, collection);
+    if (rc) {
+        FAIL_WITH_MESSAGE(handle, rc);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_simvec_collection_search_stats(SEXP r_handle, SEXP r_collection,
+                                      SEXP r_query) {
+    engine_t *handle = engine_ptr(r_handle);
+    if (!handle) {
+        RETURN3(20, R_NilValue, "engine is closed");
+    }
+    NEED_STR(collection, r_collection);
+    NEED_STR(query, r_query);
+    char *text = NULL;
+    int rc = simvec_collection_search_stats(handle, collection, query, &text);
+    if (rc) {
+        if (text) {
+            simvec_free_string(text);
+        }
+        FAIL_WITH_MESSAGE(handle, rc);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
 SEXP C_simvec_run_maintenance_sweep(SEXP r_handle) {
     engine_t *handle = engine_ptr(r_handle);
     if (!handle) {

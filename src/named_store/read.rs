@@ -292,6 +292,28 @@ impl NamedStore {
     /// Exact-scan search. A query with multiple named targets fuses their
     /// per-space rankings with reciprocal rank fusion.
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchResult>> {
+        self.search_impl(query, &mut None)
+    }
+
+    /// Like [`Self::search`], but also reports how the query executed.
+    /// The dense-space ANN probe leaves `candidates_visited`/`decoded`
+    /// `None` (the per-space graph probe does not expose per-query probe
+    /// counts); `path` reflects the attribution fix — `hnsw` when a trained
+    /// ANN actually served the query, `exact` otherwise.
+    pub fn search_with_stats(
+        &self,
+        query: &SearchQuery,
+    ) -> Result<(Vec<SearchResult>, crate::metrics::SearchExecStats)> {
+        let mut stats = Some(crate::metrics::SearchExecStats::default());
+        let results = self.search_impl(query, &mut stats)?;
+        Ok((results, stats.unwrap_or_default()))
+    }
+
+    fn search_impl(
+        &self,
+        query: &SearchQuery,
+        sink: &mut Option<crate::metrics::SearchExecStats>,
+    ) -> Result<Vec<SearchResult>> {
         query.validate_nonempty()?;
         query.validate_thresholds()?;
         if query.vectors.len() > 1 {
@@ -432,6 +454,9 @@ impl NamedStore {
                 candidates = Vec::new();
             }
         }
+        // Whether a trained dense ANN actually served this query; drives
+        // the metrics path attribution at the exit below.
+        let mut used_ann = false;
         if full_scan || !matches!(owned, VectorData::Sparse { .. }) {
             // Dense spaces with a trained ANN probe the graph for candidates;
             // untrained/absent graphs fall back to a full exact scan. A
@@ -440,7 +465,6 @@ impl NamedStore {
             // times and, if that is still not enough, fall back to a full exact
             // scan. Final scores are always recomputed from the authoritative
             // blob below, so widening/fallback never changes a result's score.
-            let mut used_ann = false;
             if let crate::types::VectorData::Dense(values) = &owned {
                 let ann_guard = self.ann.load();
                 let ann = ann_guard.get(target).filter(|index| index.is_trained());
@@ -507,6 +531,9 @@ impl NamedStore {
                     if rounds > 0 {
                         self.metrics
                             .record_search_retry(crate::metrics::SearchRetry::EfDoubling);
+                        if let Some(s) = sink.as_mut() {
+                            s.retries += 1;
+                        }
                     }
                     if kept >= target_n {
                         candidates = hits.into_iter().map(|(_score, slot)| (slot, 0.0)).collect();
@@ -653,11 +680,25 @@ impl NamedStore {
                 Some(result)
             })
             .collect();
+        let path = if used_ann {
+            crate::metrics::SearchPath::Hnsw
+        } else {
+            crate::metrics::SearchPath::Exact
+        };
+        let elapsed = started.elapsed();
         self.metrics.record_search(
-            crate::metrics::SearchPath::Exact,
+            path,
             query.filter.is_some(),
-            started.elapsed(),
+            query.effective_limit(),
+            elapsed,
         );
+        if let Some(s) = sink.as_mut() {
+            s.path = path.as_str().to_string();
+            s.filtered = query.filter.is_some();
+            s.k = query.effective_limit();
+            s.results = results.len();
+            s.elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+        }
         Ok(results)
     }
 
@@ -692,6 +733,7 @@ impl NamedStore {
         self.metrics.record_search(
             crate::metrics::SearchPath::Exact,
             query.filter.is_some(),
+            query.effective_limit(),
             started.elapsed(),
         );
         Ok(results)

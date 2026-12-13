@@ -17,6 +17,7 @@ mod lifecycle;
 mod maintenance_status;
 mod misuse;
 mod named;
+mod observability;
 mod search;
 mod snapshot;
 

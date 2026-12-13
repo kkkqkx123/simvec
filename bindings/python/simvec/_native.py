@@ -216,6 +216,16 @@ _lib.simvec_collection_metrics.argtypes = [_engine_p, _c_str, _c_out_str]
 _lib.simvec_collection_metrics.restype = ctypes.c_int
 _lib.simvec_maintenance_status.argtypes = [_engine_p, _c_str, _c_out_str]
 _lib.simvec_maintenance_status.restype = ctypes.c_int
+try:
+    _lib.simvec_process_metrics.argtypes = [_engine_p, _c_out_str]
+    _lib.simvec_process_metrics.restype = ctypes.c_int
+    _lib.simvec_collection_reset_metrics.argtypes = [_engine_p, _c_str]
+    _lib.simvec_collection_reset_metrics.restype = ctypes.c_int
+    _lib.simvec_collection_search_stats.argtypes = [_engine_p, _c_str, _c_str, _c_out_str]
+    _lib.simvec_collection_search_stats.restype = ctypes.c_int
+except AttributeError:
+    # Older shared library without the observability extensions.
+    pass
 _lib.simvec_run_maintenance_sweep.argtypes = [_engine_p]
 _lib.simvec_run_maintenance_sweep.restype = ctypes.c_int
 _lib.simvec_promote_temp_collection.argtypes = [_engine_p, _c_str, _c_str, _c_str]

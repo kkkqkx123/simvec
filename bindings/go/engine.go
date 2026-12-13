@@ -1329,6 +1329,66 @@ func (e *Engine) MaintenanceStatus(collection string) (map[string]any, error) {
 	return status, nil
 }
 
+// ProcessMetrics returns the engine-level process gauges: stats-window
+// anchor, maintenance queue depth, page faults and root-filesystem disk
+// usage (unix only).
+func (e *Engine) ProcessMetrics() (map[string]any, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.handle == nil {
+		return nil, newError(CodeMisuse, "engine is closed")
+	}
+	var out *C.char
+	if err := e.fail(C.simvec_process_metrics(e.handle, &out)); err != nil {
+		return nil, err
+	}
+	var metrics map[string]any
+	if err := decodeText(out, &metrics); err != nil {
+		return nil, err
+	}
+	return metrics, nil
+}
+
+// ResetMetrics zeroes a collection's operational metrics and restarts its
+// stats window.
+func (e *Engine) ResetMetrics(collection string) error {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.handle == nil {
+		return newError(CodeMisuse, "engine is closed")
+	}
+	cCollection := cString(collection)
+	defer C.free(unsafe.Pointer(cCollection))
+	return e.fail(C.simvec_collection_reset_metrics(e.handle, cCollection))
+}
+
+// SearchStats runs one query and returns its execution stats (serving
+// path, probe counts, retries) without building result payloads.
+func (e *Engine) SearchStats(collection string, query any) (map[string]any, error) {
+	raw, err := jsonBytes(query)
+	if err != nil {
+		return nil, err
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.handle == nil {
+		return nil, newError(CodeMisuse, "engine is closed")
+	}
+	cCollection := cString(collection)
+	defer C.free(unsafe.Pointer(cCollection))
+	cQuery := cString(string(raw))
+	defer C.free(unsafe.Pointer(cQuery))
+	var out *C.char
+	if err := e.fail(C.simvec_collection_search_stats(e.handle, cCollection, cQuery, &out)); err != nil {
+		return nil, err
+	}
+	var stats map[string]any
+	if err := decodeText(out, &stats); err != nil {
+		return nil, err
+	}
+	return stats, nil
+}
+
 // RunMaintenanceSweep runs a global maintenance sweep.
 func (e *Engine) RunMaintenanceSweep() error {
 	e.mu.RLock()

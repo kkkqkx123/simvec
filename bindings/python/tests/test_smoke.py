@@ -87,6 +87,13 @@ class BindingSmokeTest(unittest.TestCase):
                 self.assertEqual(info["vector_count"], 2)
                 self.assertEqual(engine.collection_config("docs")["vector_size"], 4)
                 self.assertIsInstance(engine.collection_metrics("docs"), dict)
+                self.assertIsInstance(engine.process_metrics(), dict)
+                self.assertIsInstance(
+                    engine.search_stats("docs", {"vector": [1, 0, 0, 0], "limit": 2}),
+                    dict,
+                )
+                engine.reset_metrics("docs")
+                self.assertEqual(engine.collection_metrics("docs")["search_total"], 0)
 
                 self.assertFalse(engine.has_index("docs"))
                 self.assertFalse(engine.has_quantization("docs"))
