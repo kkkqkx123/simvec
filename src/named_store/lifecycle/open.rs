@@ -1,6 +1,7 @@
 //! Split out of the named-store lifecycle.
 
 use super::*;
+use parking_lot::RwLock;
 
 impl NamedStore {
     pub fn create(
@@ -106,7 +107,7 @@ impl NamedStore {
             _dir_lock: dir_lock,
             generation_poisoned: AtomicBool::new(false),
             name: name.to_string(),
-            spaces: meta.spaces,
+            spaces: RwLock::new(meta.spaces),
             space_order,
             max_points,
             soft_bytes: quotas.soft_bytes,
@@ -254,7 +255,7 @@ impl NamedStore {
             _dir_lock: dir_lock,
             generation_poisoned: AtomicBool::new(false),
             name: meta.collection.clone(),
-            spaces: meta.spaces,
+            spaces: RwLock::new(meta.spaces),
             space_order,
             max_points: meta.max_points,
             soft_bytes: meta.soft_bytes,
@@ -352,6 +353,7 @@ impl NamedStore {
         snapshot: NamedSnapshot,
         rebuild_postings: bool,
     ) -> Result<()> {
+        let spaces = self.spaces.read();
         let mut inner = self.inner.lock();
         let capacity = snapshot.points.iter().map(|p| p.slot).max().unwrap_or(0) + 1;
         inner.points.resize(capacity as usize, None);
@@ -370,7 +372,7 @@ impl NamedStore {
                         point.slot
                     ))
                 })?;
-                if let (Some(map), Some(meta)) = (multi_maps.get(space), self.spaces.get(space)) {
+                if let (Some(map), Some(meta)) = (multi_maps.get(space), spaces.get(space)) {
                     // Multi space: the blob points into the arena, not the
                     // column. Structural check only — contents were validated
                     // on write. An old snapshot without an arena slot is a

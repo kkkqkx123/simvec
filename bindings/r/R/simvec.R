@@ -135,6 +135,14 @@ simvec_collection_config <- function(engine, name) {
 }
 
 #' @export
+simvec_update_index_and_quantization <- function(engine, collection, config) {
+  check_engine(engine)
+  res <- .Call(C_simvec_update_index_and_quantization, engine$ptr,
+    tostring(collection, "collection"), to_json_or_null(config))
+  raise_if_failed(res)
+}
+
+#' @export
 simvec_upsert <- function(engine, collection, id, vector, payload = NULL) {
   check_engine(engine)
   res <- .Call(C_simvec_upsert, engine$ptr,

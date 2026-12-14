@@ -331,6 +331,21 @@ SEXP C_simvec_collection_config(SEXP r_handle, SEXP r_name) {
     RETURN3(0, json_payload(text), NULL);
 }
 
+SEXP C_simvec_update_index_and_quantization(SEXP r_handle, SEXP r_collection,
+                                            SEXP r_config) {
+    engine_t *handle = engine_ptr(r_handle);
+    if (!handle) {
+        RETURN3(20, R_NilValue, "engine is closed");
+    }
+    NEED_STR(collection, r_collection);
+    NEED_STR(config, r_config);
+    int rc = simvec_update_index_and_quantization(handle, collection, config);
+    if (rc) {
+        FAIL_WITH_MESSAGE(handle, rc);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
 SEXP C_simvec_upsert(SEXP r_handle, SEXP r_collection, SEXP r_id, SEXP r_vector,
                      SEXP r_payload) {
     engine_t *handle = engine_ptr(r_handle);

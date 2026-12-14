@@ -88,7 +88,7 @@ impl NamedStore {
         space: &str,
     ) -> Option<(u16, usize, VectorDataType, QuantParams)> {
         let space_idx = self.order_of(space)?;
-        let dim = self.spaces.get(space).map(|m| m.vector_size)?;
+        let dim = self.space_meta(space).map(|m| m.vector_size)?;
         let (dtype, dtype_params) = self
             .dtype_map
             .get(space)

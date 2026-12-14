@@ -13,6 +13,8 @@ SEXP C_simvec_collection_exists(SEXP r_handle, SEXP r_name);
 SEXP C_simvec_list_collections(SEXP r_handle);
 SEXP C_simvec_collection_info(SEXP r_handle, SEXP r_name);
 SEXP C_simvec_collection_config(SEXP r_handle, SEXP r_name);
+SEXP C_simvec_update_index_and_quantization(SEXP r_handle, SEXP r_collection,
+                                            SEXP r_config);
 SEXP C_simvec_upsert(SEXP r_handle, SEXP r_collection, SEXP r_id, SEXP r_vector,
                      SEXP r_payload);
 SEXP C_simvec_upsert_batch(SEXP r_handle, SEXP r_collection, SEXP r_points);
@@ -97,6 +99,7 @@ static const R_CallMethodDef call_defs[] = {
     {"C_simvec_list_collections", (DL_FUNC)&C_simvec_list_collections, 1},
     {"C_simvec_collection_info", (DL_FUNC)&C_simvec_collection_info, 2},
     {"C_simvec_collection_config", (DL_FUNC)&C_simvec_collection_config, 2},
+    {"C_simvec_update_index_and_quantization", (DL_FUNC)&C_simvec_update_index_and_quantization, 3},
     {"C_simvec_upsert", (DL_FUNC)&C_simvec_upsert, 5},
     {"C_simvec_upsert_batch", (DL_FUNC)&C_simvec_upsert_batch, 3},
     {"C_simvec_delete", (DL_FUNC)&C_simvec_delete, 3},

@@ -92,6 +92,9 @@ simvec_reset_metrics(engine, "docs")
 
 expect_false(simvec_has_index(engine, "docs"), "no index before build")
 expect_false(simvec_has_quantization(engine, "docs"), "no quantization before build")
+cfg <- simvec_collection_config(engine, "docs")
+cfg$index <- "Flat"
+invisible(simvec_update_index_and_quantization(engine, "docs", cfg))
 invisible(simvec_build_index(engine, "docs"))
 invisible(simvec_build_quantization(engine, "docs"))
 simvec_drain_pending(engine, "docs")

@@ -346,3 +346,104 @@ fn test_ivf_lists_zero_rejected() {
     });
     assert!(cfg.validate_kind().is_err());
 }
+
+#[test]
+fn test_tier_update_accepts_dense_index_and_quant_changes() {
+    let current = CollectionConfig::new(8, DistanceMetric::Cosine);
+    // Flat -> HNSW.
+    let new = CollectionConfig::new(8, DistanceMetric::Cosine)
+        .with_hnsw(HnswConfig::new(16, 100));
+    assert!(new.validate_tier_update(&current).is_ok());
+    // Adding quantization.
+    let new = CollectionConfig::new(8, DistanceMetric::Cosine)
+        .with_quantization(QuantizationConfig::scalar(0.99));
+    assert!(new.validate_tier_update(&current).is_ok());
+    // Identical declarations are a no-op success.
+    assert!(current.validate_tier_update(&current).is_ok());
+}
+
+#[test]
+fn test_tier_update_rejects_illegal_and_out_of_scope_changes() {
+    let current = CollectionConfig::new(8, DistanceMetric::Cosine);
+    // Illegal graph parameters share the creation-time entry point.
+    let bad = CollectionConfig::new(8, DistanceMetric::Cosine)
+        .with_hnsw(HnswConfig::new(16, 20));
+    assert!(bad.validate_tier_update(&current).is_err());
+    // Illegal quantization parameters.
+    let bad = CollectionConfig::new(8, DistanceMetric::Cosine)
+        .with_quantization(QuantizationConfig::scalar(0.1));
+    assert!(bad.validate_tier_update(&current).is_err());
+    // Dimension, distance and quota changes are out of scope.
+    let mut bad = current.clone();
+    bad.vector_size = 16;
+    bad.vectors = std::collections::BTreeMap::from([(
+        DEFAULT_VECTOR_NAME.to_string(),
+        VectorSpaceConfig::dense(16, DistanceMetric::Cosine),
+    )]);
+    assert!(bad.validate_tier_update(&current).is_err());
+    let mut bad = current.clone();
+    bad.distance = DistanceMetric::Dot;
+    assert!(bad.validate_tier_update(&current).is_err());
+    let mut bad = current.clone();
+    bad.max_points = Some(10);
+    assert!(bad.validate_tier_update(&current).is_err());
+    // Per-space tiers on a single-space collection must stay at the
+    // collection level.
+    let mut bad = current.clone();
+    bad.vectors = std::collections::BTreeMap::from([(
+        DEFAULT_VECTOR_NAME.to_string(),
+        VectorSpaceConfig::dense(8, DistanceMetric::Cosine)
+            .with_index(IndexConfig::Hnsw(HnswConfig::default())),
+    )]);
+    assert!(bad.validate_tier_update(&current).is_err());
+}
+
+#[test]
+fn test_tier_update_rejects_sparse_multi_and_named_misuse() {
+    // Sparse single-type collections reject any tier change.
+    let current = CollectionConfig::with_sparse(DistanceMetric::Dot);
+    assert!(current.validate_tier_update(&current).is_ok());
+    let mut bad = current.clone();
+    bad.index = IndexConfig::Hnsw(HnswConfig::default());
+    assert!(bad.validate_tier_update(&current).is_err());
+    // Named layouts: dense per-space tiers may change, everything else must
+    // stay identical.
+    let spaces = || {
+        std::collections::BTreeMap::from([
+            (
+                "d".to_string(),
+                VectorSpaceConfig::dense(8, DistanceMetric::Cosine),
+            ),
+            (
+                "s".to_string(),
+                VectorSpaceConfig::sparse(DistanceMetric::Dot),
+            ),
+        ])
+    };
+    let current = CollectionConfig::with_named(spaces());
+    let mut new = CollectionConfig::with_named(spaces());
+    new.vectors.get_mut("d").map(|space| {
+        *space = VectorSpaceConfig::dense(8, DistanceMetric::Cosine)
+            .with_index(IndexConfig::Hnsw(HnswConfig::new(16, 100)))
+            .with_quantization(QuantizationConfig::scalar(0.99));
+    });
+    assert!(new.validate_tier_update(&current).is_ok());
+    // Touching the sparse space is misuse.
+    let mut bad = CollectionConfig::with_named(spaces());
+    bad.vectors.get_mut("s").map(|space| {
+        *space = VectorSpaceConfig::sparse(DistanceMetric::Dot)
+            .with_sparse_full_scan_threshold(10);
+    });
+    assert!(bad.validate_tier_update(&current).is_err());
+    // Collection-level tiers stay Flat for named layouts.
+    let mut bad = new.clone();
+    bad.index = IndexConfig::Hnsw(HnswConfig::default());
+    assert!(bad.validate_tier_update(&current).is_err());
+    // Adding or removing a space is out of scope.
+    let mut bad = new.clone();
+    bad.vectors.insert(
+        "extra".to_string(),
+        VectorSpaceConfig::dense(8, DistanceMetric::Cosine),
+    );
+    assert!(bad.validate_tier_update(&current).is_err());
+}

@@ -251,6 +251,14 @@ export class Engine {
     return takeJson(readPointer(out));
   }
 
+  updateIndexAndQuantization(collection, config) {
+    const handle = this._requireOpen();
+    check(
+      functions.simvec_update_index_and_quantization(handle, String(collection), encodeJson(config)),
+      handle,
+    );
+  }
+
   upsert(collection, id, vector, payload = null) {
     const handle = this._requireOpen();
     const data = toFloat32(vector);

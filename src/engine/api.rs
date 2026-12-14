@@ -72,6 +72,17 @@ pub trait VectorEngine: Send + Sync + std::fmt::Debug {
     /// Drop a collection and its persisted data.
     async fn delete_collection(&self, name: &str) -> EngineResult<()>;
 
+    /// Replace the ANN tier and quantization declarations of a collection.
+    /// Only dense index/quantization tiers may change; every other field must
+    /// match the published config. See
+    /// [`LocalVectorEngine::update_index_and_quantization`] for the transition
+    /// semantics.
+    async fn update_index_and_quantization(
+        &self,
+        collection: &str,
+        config: &CollectionConfig,
+    ) -> EngineResult<()>;
+
     /// Whether a collection with this name exists.
     fn collection_exists(&self, name: &str) -> bool;
 
@@ -312,6 +323,19 @@ impl VectorEngine for LocalVectorEngine {
         let name = name.to_string();
         tokio::task::block_in_place(|| self.delete_collection(&name))
             .map_err(VectorEngineError::from)
+    }
+
+    async fn update_index_and_quantization(
+        &self,
+        collection: &str,
+        config: &CollectionConfig,
+    ) -> EngineResult<()> {
+        let collection = collection.to_string();
+        let config = config.clone();
+        tokio::task::block_in_place(|| {
+            self.update_index_and_quantization(&collection, &config)
+        })
+        .map_err(VectorEngineError::from)
     }
 
     fn collection_exists(&self, name: &str) -> bool {

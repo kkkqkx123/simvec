@@ -97,6 +97,9 @@ class BindingSmokeTest(unittest.TestCase):
 
                 self.assertFalse(engine.has_index("docs"))
                 self.assertFalse(engine.has_quantization("docs"))
+                config = engine.collection_config("docs")
+                config["index"] = "Flat"
+                engine.update_index_and_quantization("docs", config)
                 engine.build_index("docs")
                 engine.build_quantization("docs")
                 engine.drain_pending("docs")

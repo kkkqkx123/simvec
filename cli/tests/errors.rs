@@ -79,6 +79,11 @@ fn rejected_values_exit_five() {
     // Dimension mismatch is invalid data.
     create_dense(root, "docs", 2);
     simvec(root, "upsert docs '[{\"id\":\"a\",\"vector\":[1,0,0]}]'").fails(5);
+    simvec(
+        root,
+        "update_index docs '{\"vector_size\":3,\"distance\":\"Cosine\",\"index\":\"Flat\"}'",
+    )
+    .fails(5);
 }
 
 #[test]

@@ -289,6 +289,24 @@ func (e *Engine) CollectionConfig(name string) (map[string]any, error) {
 	return config, nil
 }
 
+// UpdateIndexAndQuantization replaces index and quantization declarations.
+func (e *Engine) UpdateIndexAndQuantization(collection string, config any) error {
+	raw, err := jsonBytes(config)
+	if err != nil {
+		return err
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.handle == nil {
+		return newError(CodeMisuse, "engine is closed")
+	}
+	cCollection := cString(collection)
+	defer C.free(unsafe.Pointer(cCollection))
+	cConfig := C.CString(string(raw))
+	defer C.free(unsafe.Pointer(cConfig))
+	return e.fail(C.simvec_update_index_and_quantization(e.handle, cCollection, cConfig))
+}
+
 // PromoteTempCollection promotes a temp rebuild collection over a live name.
 func (e *Engine) PromoteTempCollection(live, temp, backupSuffix string) error {
 	e.mu.RLock()

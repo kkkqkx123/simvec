@@ -87,6 +87,7 @@ describe("simvec js binding smoke", () => {
 
     assert.equal(engine.hasIndex("docs"), false);
     assert.equal(engine.hasQuantization("docs"), false);
+    engine.updateIndexAndQuantization("docs", { ...engine.collectionConfig("docs"), index: "Flat" });
     engine.buildIndex("docs");
     engine.buildQuantization("docs");
     engine.drainPending("docs");

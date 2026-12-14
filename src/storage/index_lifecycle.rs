@@ -28,7 +28,9 @@ use super::segment_ivf;
 use super::segments;
 use super::CollectionStore;
 use crate::error::Result;
-use crate::types::{HnswConfig, IndexConfig, IndexInfo, IndexKind, IvfConfig};
+use crate::types::{
+    HnswConfig, IndexConfig, IndexInfo, IndexKind, IvfConfig, QuantizationConfig,
+};
 
 mod hnsw;
 mod ivf;
@@ -302,8 +304,17 @@ impl CollectionStore {
 
     /// Drop the published index and return to exact scan.
     pub fn drop_index(&self) -> Result<()> {
-        let files = self.data_arc();
         let _guard = self.compact_mutex.lock();
+        self.discard_derived_locked()
+    }
+
+    /// Clear published graphs/codes from memory and delete their files.
+    ///
+    /// Caller must hold `compact_mutex`: builds, checkpoints and compactions
+    /// all take it, so no derived file for the old declaration can appear
+    /// while a new one is being published.
+    fn discard_derived_locked(&self) -> Result<()> {
+        let files = self.data_arc();
         files.hnsw_segments.store(Arc::new(Vec::new()));
         files.ivf_segments.store(Arc::new(Vec::new()));
         for dir in segments::segment_dirs(files.dir()) {
@@ -331,6 +342,98 @@ impl CollectionStore {
         self.pending.lock().clear();
         self.building.store(false, AtomicOrdering::Relaxed);
         self.needs_rebuild.store(false, AtomicOrdering::Relaxed);
+        Ok(())
+    }
+
+    /// Replace the ANN tier and quantization declarations of a dense collection.
+    ///
+    /// Pure declaration swap: authoritative vectors and payloads are untouched,
+    /// only the space's index and quantization declarations change. Derived
+    /// graphs and codes are discarded first (in memory and on disk), so a crash
+    /// at any point leaves either the old or the new declaration paired with
+    /// no derived files — exact scan in both cases, never a new declaration
+    /// served by graphs built for the old one. The single atomic `meta.bin`
+    /// write publishes the declaration and the in-memory swap happens last, so
+    /// there is no poison window: a failed publish keeps the old declaration
+    /// on disk and restores its derived files through the rebuild marker below.
+    ///
+    /// The maintenance sweep picks the collection back up through the existing
+    /// rebuild marker and republishes fresh graphs on the bulk queue; until
+    /// then queries fall back to exact scan while `collection_info` already
+    /// reports the new declaration. A declaration identical to the published
+    /// one is a no-op success.
+    pub fn update_index_and_quantization(
+        &self,
+        index: IndexConfig,
+        quantization: Option<QuantizationConfig>,
+    ) -> Result<()> {
+        self.ensure_not_poisoned()?;
+        match &index {
+            IndexConfig::Hnsw(hnsw) => hnsw.validate()?,
+            IndexConfig::Ivf(Some(ivf)) => ivf.validate()?,
+            IndexConfig::Ivf(None) | IndexConfig::Flat => {}
+        }
+        let dim = self.inner.read().meta.vector_size;
+        if let Some(qc) = &quantization {
+            qc.validate(dim)?;
+        }
+        {
+            let inner = self.inner.read();
+            if inner.meta.index == index && inner.meta.quantization_config == quantization {
+                return Ok(());
+            }
+        }
+        // Serialize with checkpoint/compaction/builds: no derived file for the
+        // old declaration may be written once the new one is published.
+        let _guard = self.compact_mutex.lock();
+        // Re-check under the lock so two concurrent updates cannot discard twice.
+        {
+            let inner = self.inner.read();
+            if inner.meta.index == index && inner.meta.quantization_config == quantization {
+                return Ok(());
+            }
+        }
+        self.discard_derived_locked()?;
+        // Drop the top-level code files the tier sweep above keeps (per-segment
+        // codes went with it). The in-memory store is cleared with them so a crash
+        // before the manifest below reopens with no codes either way.
+        {
+            let files = self.data_arc();
+            *files.quant.write() = None;
+            let dir = files.dir().to_path_buf();
+            for name in ["quant.bin", "quant_meta.bin"] {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+        }
+        let data_dir = self.data_dir();
+        let (meta, ivf_config) = {
+            let inner = self.inner.read();
+            let mut meta = inner.meta.clone();
+            meta.index = index;
+            meta.quantization_config = quantization;
+            let ivf = match &meta.index {
+                IndexConfig::Ivf(opt) => opt.clone(),
+                _ => None,
+            };
+            (meta, ivf)
+        };
+        if let Err(err) = meta.save(&data_dir) {
+            // The old declaration is still on disk with no derived files; let
+            // the background sweep restore them instead of stranding exact scan.
+            self.needs_rebuild.store(true, AtomicOrdering::Relaxed);
+            return Err(err);
+        }
+        {
+            let mut inner = self.inner.write();
+            inner.meta = meta;
+            inner.ivf_config = ivf_config;
+            inner.last_drift_ratio = None;
+        }
+        self.hnsw_tombstones_pending
+            .store(0, AtomicOrdering::Relaxed);
+        // The sweep treats this like a post-compaction invalidation: same bulk
+        // queue, same dedup key, same rebuild path.
+        self.needs_rebuild.store(true, AtomicOrdering::Relaxed);
         Ok(())
     }
 

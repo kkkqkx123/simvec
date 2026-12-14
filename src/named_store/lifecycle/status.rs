@@ -1,6 +1,10 @@
 //! Split out of the named-store lifecycle.
 
 use super::*;
+use crate::storage::space_ann::SpaceAnn;
+use crate::storage::space_quant::SpaceQuant;
+use crate::types::IndexConfig;
+use std::sync::Arc;
 
 impl NamedStore {
     pub fn checkpoint(&self) -> Result<()> {
@@ -95,8 +99,20 @@ impl NamedStore {
         generation: u64,
         lsn: u64,
     ) -> Result<()> {
-        let spaces = self
-            .spaces
+        let spaces = self.spaces.read();
+        self.write_spaces_manifest_from(gen_dir, generation, lsn, &spaces)
+    }
+
+    /// Manifest writer over an explicit space map, so the tier update can
+    /// publish declarations it has not installed in memory yet.
+    pub(super) fn write_spaces_manifest_from(
+        &self,
+        gen_dir: &Path,
+        generation: u64,
+        lsn: u64,
+        spaces: &BTreeMap<String, NamedSpaceMeta>,
+    ) -> Result<()> {
+        let spaces = spaces
             .iter()
             .map(|(name, space)| {
                 (
@@ -207,12 +223,13 @@ impl NamedStore {
                         payload: point.payload_blob,
                         norms: self
                             .sparse_spaces()
+                            .iter()
                             .filter_map(|(space, index)| {
                                 inner
                                     .norms
                                     .get(space)
                                     .and_then(|norms| norms.get(&(slot as u32)))
-                                    .map(|norm| (index, *norm))
+                                    .map(|norm| (*index, *norm))
                             })
                             .collect(),
                     })
@@ -230,6 +247,140 @@ impl NamedStore {
         inner.payload_indexes.save(&gen_dir, generation_id, lsn)?;
         self.generation.write().set_lsn(lsn)?;
         self.wal.truncate_through(lsn)?;
+        Ok(())
+    }
+
+    /// Replace the ANN tier and quantization declarations of the dense spaces.
+    ///
+    /// Pure declaration swap: authoritative columns, arenas, postings and
+    /// payloads are untouched, only the per-space index and quantization
+    /// declarations change, resolved exactly like creation (a per-space
+    /// override wins, otherwise the collection tier applies). Derived graphs
+    /// and codes of the changed spaces are discarded first (on disk), so a
+    /// crash at any point leaves either the old or the new declaration paired
+    /// with no derived files — exact scan in both cases, never a new
+    /// declaration served by graphs built for the old one. The single atomic
+    /// `spaces.json` write publishes the declaration; the in-memory maps swap
+    /// last, with the ANN map first so a concurrent reader can only fall back
+    /// to exact scan, never to a stale graph.
+    ///
+    /// The next checkpoint rebuilds the changed spaces from the authoritative
+    /// columns and persists the fresh graphs; until then queries fall back to
+    /// exact scan while `spaces()` and `collection_info` already report the
+    /// new declaration. A declaration identical to the published one is a
+    /// no-op success.
+    pub fn update_index_and_quantization(&self, new_config: &CollectionConfig) -> Result<()> {
+        self.ensure_not_poisoned()?;
+        let resolve = |current: &BTreeMap<String, NamedSpaceMeta>| -> Result<BTreeMap<String, NamedSpaceMeta>> {
+            let mut updated = current.clone();
+            for (name, space_cfg) in &new_config.vectors {
+                let Some(meta) = updated.get_mut(name) else {
+                    return Err(VectorSearchError::InvalidConfig(format!(
+                        "unknown named-vector space {name}"
+                    )));
+                };
+                if meta.kind != VectorKind::Dense {
+                    continue;
+                }
+                meta.index = space_cfg
+                    .index()
+                    .cloned()
+                    .unwrap_or_else(|| new_config.index.clone());
+                meta.quantization = space_cfg.quantization().cloned();
+            }
+            for (name, meta) in &updated {
+                if meta.kind != VectorKind::Dense {
+                    continue;
+                }
+                match &meta.index {
+                    IndexConfig::Hnsw(hnsw) => hnsw.validate().map_err(|err| {
+                        VectorSearchError::InvalidConfig(format!("space {name:?}: {err}"))
+                    })?,
+                    IndexConfig::Ivf(Some(ivf)) => ivf.validate().map_err(|err| {
+                        VectorSearchError::InvalidConfig(format!("space {name:?}: {err}"))
+                    })?,
+                    IndexConfig::Ivf(None) | IndexConfig::Flat => {}
+                }
+                if let Some(qc) = &meta.quantization {
+                    qc.validate(meta.vector_size).map_err(|err| {
+                        VectorSearchError::InvalidConfig(format!("space {name:?}: {err}"))
+                    })?;
+                }
+            }
+            Ok(updated)
+        };
+        let changed = |current: &BTreeMap<String, NamedSpaceMeta>, updated: &BTreeMap<String, NamedSpaceMeta>| {
+            updated
+                .iter()
+                .filter(|(name, meta)| {
+                    current.get(*name).is_none_or(|old| {
+                        old.index != meta.index || old.quantization != meta.quantization
+                    })
+                })
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        };
+        if changed(&self.spaces.read(), &resolve(&self.spaces.read())?).is_empty() {
+            return Ok(());
+        }
+        // Serialize with checkpoint/compaction/writes: no derived file for the
+        // old declaration may be written once the new one is published.
+        let _gate = self.gate.lock();
+        let updated = resolve(&self.spaces.read())?;
+        let current = self.spaces.read().clone();
+        let changed = changed(&current, &updated);
+        if changed.is_empty() {
+            return Ok(());
+        }
+        // Discard derived files of the changed spaces before publishing, so a
+        // crash leaves the old manifest with missing (rebuilt) files rather
+        // than the new manifest with stale graphs. The trained in-memory
+        // graphs keep serving until the swap below.
+        let generation = self.generation.read();
+        let gen_dir = generation.path();
+        let gen_id = generation.id();
+        let gen_lsn = generation.lsn();
+        drop(generation);
+        for name in &changed {
+            for dir in [
+                SpaceAnn::ann_dir(&gen_dir, name),
+                SpaceQuant::quant_dir(&gen_dir, name),
+            ] {
+                if dir.exists() {
+                    std::fs::remove_dir_all(&dir)?;
+                }
+            }
+        }
+        // The manifest stays bound to the published generation lsn: the tier
+        // declarations apply to any data, so no lsn advance is needed and the
+        // generation file remains the single commit point.
+        self.write_spaces_manifest_from(&gen_dir, gen_id, gen_lsn, &updated)?;
+        // Fresh untrained instances: the next checkpoint rebuilds them from
+        // the authoritative columns. The map swaps before the space metas so
+        // a concurrent reader sees no graph rather than a stale one.
+        {
+            let mut ann_map = (*self.ann.load_full()).clone();
+            for name in &changed {
+                let meta = &updated[name];
+                if let Some(hnsw) = SpaceAnn::hnsw_config(&meta.index) {
+                    ann_map.insert(
+                        name.clone(),
+                        Arc::new(SpaceAnn::create(
+                            &gen_dir,
+                            name,
+                            meta.vector_size,
+                            meta.distance,
+                            hnsw,
+                            meta.quantization.as_ref(),
+                        )?),
+                    );
+                } else {
+                    ann_map.remove(name);
+                }
+            }
+            self.ann.store(Arc::new(ann_map));
+        }
+        *self.spaces.write() = updated;
         Ok(())
     }
 }

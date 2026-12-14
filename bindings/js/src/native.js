@@ -32,6 +32,7 @@ const DEFINITIONS = {
   simvec_list_collections: { arguments: ["pointer", "pointer"], return: "int32" },
   simvec_collection_info: { arguments: ["pointer", "string", "pointer"], return: "int32" },
   simvec_collection_config: { arguments: ["pointer", "string", "pointer"], return: "int32" },
+  simvec_update_index_and_quantization: { arguments: ["pointer", "string", "string"], return: "int32" },
   simvec_upsert: {
     arguments: ["pointer", "string", "string", "pointer", "uint64", "string"],
     return: "int32",

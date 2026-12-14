@@ -65,6 +65,15 @@ fn invalid_json_reports_misuse() {
             MISUSE
         );
         assert!(out.is_null());
+        let bad_tier = cstr("{not json");
+        assert_eq!(
+            collections::simvec_update_index_and_quantization(
+                handle,
+                name.as_ptr(),
+                bad_tier.as_ptr()
+            ),
+            MISUSE
+        );
         close_engine(handle);
     }
 }

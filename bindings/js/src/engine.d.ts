@@ -30,6 +30,7 @@ export declare class Engine {
   listCollections(): string[];
   collectionInfo(name: string): JsonObject;
   collectionConfig(name: string): JsonObject;
+  updateIndexAndQuantization(collection: string, config: CollectionConfig): void;
   upsert(collection: string, id: string | number, vector: number[] | Float32Array, payload?: JsonObject | null): void;
   upsertBatch(collection: string, points: JsonObject[]): void;
   upsertBatchRaw(collection: string, ids: Array<string | number>, vectors: number[] | Float32Array | number[][], dim?: number): void;

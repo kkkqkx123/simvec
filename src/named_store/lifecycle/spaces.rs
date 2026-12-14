@@ -46,7 +46,7 @@ impl NamedStore {
         slot_hint: Option<u32>,
     ) -> Result<(BlobRef, Option<u32>)> {
         if let VectorData::Multi(multi) = data {
-            let meta = self.spaces.get(space).ok_or_else(|| {
+            let meta = self.space_meta(space).ok_or_else(|| {
                 VectorSearchError::InvalidConfig(format!("unknown named-vector space {space}"))
             })?;
             let arena = self.multi_of(space).ok_or_else(|| {
@@ -250,7 +250,7 @@ impl NamedStore {
         vectors: &BTreeMap<String, VectorData>,
     ) -> Result<()> {
         for (name, data) in vectors {
-            let Some(space) = self.spaces.get(name) else {
+            let Some(space) = self.space_meta(name) else {
                 return Err(VectorSearchError::InvalidConfig(format!(
                     "unknown named-vector space {name}"
                 )));
@@ -275,15 +275,16 @@ impl NamedStore {
         &self,
         vectors: &BTreeMap<String, VectorData>,
     ) -> Result<()> {
-        if vectors.len() != self.spaces.len() {
+        let spaces = self.spaces.read();
+        if vectors.len() != spaces.len() {
             return Err(VectorSearchError::InvalidConfig(format!(
                 "named point carries {} spaces but the collection declares {}",
                 vectors.len(),
-                self.spaces.len()
+                spaces.len()
             )));
         }
         for (name, data) in vectors {
-            let Some(space) = self.spaces.get(name) else {
+            let Some(space) = spaces.get(name) else {
                 return Err(VectorSearchError::InvalidConfig(format!(
                     "unknown named-vector space {name}"
                 )));
@@ -310,7 +311,7 @@ impl NamedStore {
         data: &crate::types::VectorView<'_>,
     ) -> Result<()> {
         use crate::types::VectorView;
-        let Some(meta) = self.spaces.get(space) else {
+        let Some(meta) = self.space_meta(space) else {
             return Err(VectorSearchError::CorruptData(format!(
                 "stored payload references unknown space {space}"
             )));

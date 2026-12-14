@@ -111,6 +111,15 @@ fn advanced_paths_round_trip() {
             maintenance::simvec_has_index(handle, name.as_ptr(), &mut flag),
             OK
         );
+        let tier = cstr(r#"{"vector_size":4,"distance":"Cosine","index":{"Hnsw":{"m":8,"ef_construct":32}}}"#);
+        assert_eq!(
+            collections::simvec_update_index_and_quantization(
+                handle,
+                name.as_ptr(),
+                tier.as_ptr()
+            ),
+            OK
+        );
         assert_eq!(
             maintenance::simvec_build_index(handle, name.as_ptr(), &mut flag),
             OK

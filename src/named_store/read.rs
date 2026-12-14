@@ -15,7 +15,8 @@ use super::{score_pair_with_norm, sparse_scores, truncate_topk, NamedStore};
 impl NamedStore {
     /// Declared named-vector spaces.
     pub fn spaces(&self) -> BTreeMap<String, VectorSpaceConfig> {
-        self.spaces
+        let spaces = self.spaces.read();
+        spaces
             .iter()
             .map(|(name, meta)| {
                 let mut space = match meta.kind {
@@ -115,7 +116,7 @@ impl NamedStore {
     /// directory and payload overhead; sparse postings only grow it.
     pub(crate) fn quota_per_point_bytes(&self) -> u64 {
         let mut total: u64 = 512;
-        for meta in self.spaces.values() {
+        for meta in self.spaces.read().values() {
             total = total.saturating_add(meta.vector_size as u64 * 4);
         }
         total.max(1024)
@@ -257,7 +258,7 @@ impl NamedStore {
         blob: crate::storage::point_blobs::BlobRef,
         arena_maps: &std::collections::HashMap<String, Arc<memmap2::Mmap>>,
     ) -> Option<crate::types::VectorData> {
-        if let (Some(map), Some(meta)) = (arena_maps.get(space), self.spaces.get(space)) {
+        if let (Some(map), Some(meta)) = (arena_maps.get(space), self.space_meta(space)) {
             let flat =
                 crate::storage::multi_arena::multi_slice(map, blob, meta.vector_size)?.to_vec();
             return Some(crate::types::VectorData::Multi(crate::types::MultiVector {
@@ -321,7 +322,7 @@ impl NamedStore {
         }
         let started = std::time::Instant::now();
         let (target, data) = query.single_target()?;
-        let space = self.spaces.get(target).ok_or_else(|| {
+        let space = self.space_meta(target).ok_or_else(|| {
             VectorSearchError::InvalidConfig(format!("unknown named-vector space {target}"))
         })?;
         if data.kind() != space.kind {

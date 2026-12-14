@@ -29,7 +29,7 @@ Method names follow Go exported camel case and map one-to-one onto the C API:
 
 | Go | C API |
 |---|---|
-| `CreateCollection` / `DeleteCollection` / `CollectionExists` / `ListCollections` / `CollectionInfo` / `CollectionConfig` | `simvec_create_collection` et al |
+| `CreateCollection` / `DeleteCollection` / `CollectionExists` / `ListCollections` / `CollectionInfo` / `CollectionConfig` / `UpdateIndexAndQuantization` | `simvec_create_collection` et al |
 | `Upsert` / `UpsertBatch` / `UpsertBatchRaw` / `Delete` / `DeleteBatch` / `DeleteByFilter` | `simvec_upsert` et al |
 | `SetPayload` / `MergePayload` / `SetPayloadField` / `UpdateNamedVectors` / `ApplyTxn` / `DeletePayloadKeys` | `simvec_set_payload` et al |
 | `CreatePayloadIndex` / `DeletePayloadIndex` / `ListPayloadIndexes` | `simvec_create_payload_index` et al |

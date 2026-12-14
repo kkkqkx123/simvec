@@ -275,6 +275,109 @@ impl CollectionConfig {
         Ok(())
     }
 
+    /// Check that `self` is a legal online tier update over `current`.
+    ///
+    /// Only the ANN tier and quantization declarations of plain dense spaces
+    /// (plus the collection tier for single-space dense collections) may
+    /// differ. Dimensions, distances, dtypes, multi configs, memory
+    /// placements, sparse settings, the space set, admission caps and byte
+    /// quotas must be identical; any difference is rejected instead of being
+    /// silently ignored, so a misspelled field can never pass as a no-op.
+    /// Runs the creation-time [`CollectionConfig::validate_kind`] and
+    /// [`CollectionConfig::validate_quota`] on the new declaration, so an
+    /// illegal graph or quantization parameter is rejected before anything
+    /// is persisted and the serving graphs keep working.
+    pub fn validate_tier_update(&self, current: &CollectionConfig) -> Result<()> {
+        let mut new = self.clone();
+        new.normalize();
+        let mut cur = current.clone();
+        cur.normalize();
+        new.validate_kind()?;
+        new.validate_quota()?;
+        if new.vectors.len() != cur.vectors.len()
+            || new.vectors.keys().ne(cur.vectors.keys())
+        {
+            return Err(VectorSearchError::InvalidConfig(
+                "tier update must not add or remove vector spaces".to_string(),
+            ));
+        }
+        for (name, nspace) in &new.vectors {
+            let cspace = cur.vectors.get(name).ok_or_else(|| {
+                VectorSearchError::InvalidConfig(format!(
+                    "tier update must not add or remove vector spaces (unknown space {name:?})"
+                ))
+            })?;
+            if nspace.kind() != cspace.kind() {
+                return Err(VectorSearchError::InvalidConfig(format!(
+                    "space {name:?} kind may not change in a tier update"
+                )));
+            }
+            let plain_dense =
+                nspace.kind() == VectorKind::Dense && nspace.multi_config().is_none();
+            if plain_dense {
+                if nspace.vector_size() != cspace.vector_size()
+                    || nspace.distance() != cspace.distance()
+                    || nspace.dtype() != cspace.dtype()
+                    || nspace.memory() != cspace.memory()
+                {
+                    return Err(VectorSearchError::InvalidConfig(format!(
+                        "space {name:?}: only the index and quantization declarations may change in a tier update"
+                    )));
+                }
+            } else if nspace != cspace {
+                return Err(VectorSearchError::InvalidConfig(format!(
+                    "space {name:?} is {}: only plain dense spaces accept index or quantization updates",
+                    nspace.kind().as_name()
+                )));
+            }
+        }
+        if new.vector_size != cur.vector_size
+            || new.distance != cur.distance
+            || new.kind != cur.kind
+            || new.multi_config != cur.multi_config
+        {
+            return Err(VectorSearchError::InvalidConfig(
+                "tier update must not change dimension, distance, kind or multi config".to_string(),
+            ));
+        }
+        if new.max_points != cur.max_points
+            || new.soft_bytes != cur.soft_bytes
+            || new.max_bytes != cur.max_bytes
+        {
+            return Err(VectorSearchError::InvalidConfig(
+                "tier update must not change admission or quota limits".to_string(),
+            ));
+        }
+        if new.is_named_layout() {
+            // Named layouts carry the tiers per space; the collection tier is
+            // only a creation-time default and stays Flat afterwards.
+            if new.index != cur.index || new.quantization_config != cur.quantization_config {
+                return Err(VectorSearchError::InvalidConfig(
+                    "named layouts carry tiers per space; the collection tier must stay unchanged"
+                        .to_string(),
+                ));
+            }
+        } else if cur.kind == VectorKind::Dense {
+            // The dense store persists only the collection tier; a per-space
+            // override would be validated and then dropped, so reject it and
+            // point the caller at the collection level.
+            if let Some(nspace) = new.default_space() {
+                if nspace.index().is_some() || nspace.quantization().is_some() {
+                    return Err(VectorSearchError::InvalidConfig(
+                        "single-space collections carry the tier at the collection level, not per space"
+                            .to_string(),
+                    ));
+                }
+            }
+        } else if new.index != cur.index || new.quantization_config != cur.quantization_config
+        {
+            return Err(VectorSearchError::InvalidConfig(
+                "sparse and multi collections do not support ANN indexes or quantization".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn with_ivf(mut self, ivf_config: IvfConfig) -> Self {
         self.index = IndexConfig::Ivf(Some(ivf_config));
         self

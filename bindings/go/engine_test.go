@@ -195,6 +195,10 @@ func TestLifecycle(t *testing.T) {
 	if quantized {
 		t.Fatal("quantization should not exist before building")
 	}
+	config, err := engine.CollectionConfig("docs")
+	must(t, err)
+	config["index"] = "Flat"
+	must(t, engine.UpdateIndexAndQuantization("docs", config))
 	if _, err := engine.BuildIndex("docs"); err != nil {
 		t.Fatalf("build index failed: %v", err)
 	}

@@ -61,10 +61,11 @@ impl NamedStore {
             staged_state.arena_lens.iter().cloned().collect();
         let staged_arena_slots: HashMap<String, u64> =
             staged_state.arena_slots.iter().cloned().collect();
-        let staged_blobs = open_space_blobs(staged.path(), &self.spaces, &staged_lens)?;
+        let spaces = self.spaces.read();
+        let staged_blobs = open_space_blobs(staged.path(), &spaces, &staged_lens)?;
         let staged_multi = open_multi_arenas(
             staged.path(),
-            &self.spaces,
+            &spaces,
             &staged_arena_lens,
             &staged_arena_slots,
         )?;
@@ -74,7 +75,7 @@ impl NamedStore {
             DEFAULT_SEGMENT_BYTES,
             staged_state.payloads_len,
         )?;
-        let postings = open_postings(staged.path(), &self.spaces, Some(lsn))?;
+        let postings = open_postings(staged.path(), &spaces, Some(lsn))?;
         drop((staged_blobs, staged_multi, payloads, postings));
         // Publish: re-take `inner` for the O(1) switch. `gate` excluded every
         // writer for the whole call, so the staged plan must still describe the
@@ -98,12 +99,12 @@ impl NamedStore {
         let data_dir = next_generation.path();
         self.blobs.store(Arc::new(open_space_blobs(
             &data_dir,
-            &self.spaces,
+            &spaces,
             &staged_lens,
         )?));
         self.multi.store(Arc::new(open_multi_arenas(
             &data_dir,
-            &self.spaces,
+            &spaces,
             &staged_arena_lens,
             &staged_arena_slots,
         )?));
@@ -114,13 +115,21 @@ impl NamedStore {
             staged_state.payloads_len,
         )?));
         self.postings
-            .store(Arc::new(open_postings(&data_dir, &self.spaces, Some(lsn))?));
+            .store(Arc::new(open_postings(&data_dir, &spaces, Some(lsn))?));
+        // The space map cannot change under the gate: compaction is the only
+        // writer excluded here besides the tier update, which also takes it.
+        // Drop the guard before the rebuild below so the ANN pass sees the
+        // same declarations through its own short locks.
+        drop(spaces);
         *self.generation.write() = next_generation;
         inner.points = staged_state.points;
         inner.reverse = staged_state.reverse;
         inner.norms = staged_state.norms;
         let slot_capacity = inner.points.len() as u64;
-        let new_ann = build_ann_map_open(&data_dir, &self.spaces, slot_capacity)?;
+        let new_ann = {
+            let spaces = self.spaces.read();
+            build_ann_map_open(&data_dir, &spaces, slot_capacity)?
+        };
         // Adopt the graphs migrated during staging *before* publishing the map,
         // so `rebuild_ann` below sees a graph that already covers the new rows
         // and only has to refresh quantized codes. A failure here is not fatal:
@@ -172,11 +181,13 @@ impl NamedStore {
         lsn: u64,
     ) -> Result<StagedNamedState> {
         let dir = staged.path();
-        let staging_blobs = create_space_blobs(dir, &self.spaces)?;
-        let staging_multi = create_multi_arenas(dir, &self.spaces)?;
+        let spaces = self.spaces.read();
+        let staging_blobs = create_space_blobs(dir, &spaces)?;
+        let staging_multi = create_multi_arenas(dir, &spaces)?;
         let staging_payloads =
             SegmentedBlobs::create(&payload_root(dir), PAYLOADS_FILE, DEFAULT_SEGMENT_BYTES)?;
-        let postings = open_postings(dir, &self.spaces, None)?;
+        let postings = open_postings(dir, &spaces, None)?;
+        drop(spaces);
         let old_blobs = self.blobs.load_full();
         // One mapping per Multi space, held for the whole compaction pass.
         let old_multi_maps = self.multi_maps();
@@ -235,7 +246,7 @@ impl NamedStore {
                 })?;
                 if let (Some(map), Some(meta), Some(arena)) = (
                     old_multi_maps.get(space),
-                    self.spaces.get(space),
+                    self.space_meta(space),
                     staging_multi.get(space),
                 ) {
                     // Multi space: read the flattened sub-vectors from the old
@@ -366,11 +377,12 @@ impl NamedStore {
                         payload: point.payload_blob,
                         norms: self
                             .sparse_spaces()
+                            .iter()
                             .filter_map(|(space, index)| {
                                 norms
                                     .get(space)
                                     .and_then(|space_norms| space_norms.get(&(slot as u32)))
-                                    .map(|norm| (index, *norm))
+                                    .map(|norm| (*index, *norm))
                             })
                             .collect(),
                     })

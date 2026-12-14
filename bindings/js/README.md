@@ -25,7 +25,7 @@ Method names follow JavaScript camelCase and map one-to-one onto the C API:
 
 | JavaScript | C API |
 |---|---|
-| `createCollection` / `deleteCollection` / `collectionExists` / `listCollections` / `collectionInfo` / `collectionConfig` | `simvec_create_collection` et al |
+| `createCollection` / `deleteCollection` / `collectionExists` / `listCollections` / `collectionInfo` / `collectionConfig` / `updateIndexAndQuantization` | `simvec_create_collection` et al |
 | `upsert` / `upsertBatch` / `upsertBatchRaw` / `delete` / `deleteBatch` / `deleteByFilter` | `simvec_upsert` et al |
 | `setPayload` / `mergePayload` / `setPayloadField` / `updateNamedVectors` / `applyTxn` / `deletePayloadKeys` | `simvec_set_payload` et al |
 | `createPayloadIndex` / `deletePayloadIndex` / `listPayloadIndexes` | `simvec_create_payload_index` et al |

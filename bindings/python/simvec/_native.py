@@ -62,6 +62,8 @@ _lib.simvec_collection_info.argtypes = [_engine_p, _c_str, _c_out_str]
 _lib.simvec_collection_info.restype = ctypes.c_int
 _lib.simvec_collection_config.argtypes = [_engine_p, _c_str, _c_out_str]
 _lib.simvec_collection_config.restype = ctypes.c_int
+_lib.simvec_update_index_and_quantization.argtypes = [_engine_p, _c_str, _c_str]
+_lib.simvec_update_index_and_quantization.restype = ctypes.c_int
 
 _lib.simvec_upsert.argtypes = [
     _engine_p,

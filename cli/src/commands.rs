@@ -62,6 +62,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("txn <ops_json>", "commit a coordinated upsert/delete transaction"),
     ("build_index <collection>", "build and publish an index"),
     ("build_quant <collection>", "build quantized storage"),
+    ("update_index <collection> <config_json>", "replace index and quantization declarations from a full config"),
     ("has_index <collection>", "print whether an index is published"),
     ("has_quant <collection>", "print whether quantization is ready"),
     ("drop_index <collection>", "discard the published index"),
@@ -124,6 +125,7 @@ pub const WRITE_COMMANDS: &[&str] = &[
     "txn",
     "build_index",
     "build_quant",
+    "update_index",
     "drop_index",
     "drop_published",
     "compact",
@@ -717,6 +719,12 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
             require(args, 1, 1, "build_quant <collection>")?;
             let ready = engine.build_quantization(&args[0])?;
             output.print_bool(ready)
+        }
+        "update_index" => {
+            require(args, 2, 2, "update_index <collection> <config_json>")?;
+            let config = dto::config(command, args.get(1).map(String::as_str))?;
+            engine.update_index_and_quantization(&args[0], &config)?;
+            output.print_json(&json!({ "updated": args[0] }))
         }
         "has_index" => {
             require(args, 1, 1, "has_index <collection>")?;

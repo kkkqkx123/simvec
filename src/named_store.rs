@@ -180,7 +180,10 @@ pub struct NamedStore {
     _dir_lock: CollectionLock,
     generation_poisoned: AtomicBool,
     name: String,
-    spaces: BTreeMap<String, NamedSpaceMeta>,
+    /// Declared spaces. Behind a lock because an online tier update rewrites
+    /// only the per-space index/quantization declarations while every other
+    /// space parameter stays immutable; readers take the lock for one lookup.
+    spaces: RwLock<BTreeMap<String, NamedSpaceMeta>>,
     /// Stable space index, the key a point blob uses for each space. Derived
     /// from the declaration order, which `BTreeMap` keeps across restarts.
     space_order: BTreeMap<String, u16>,
@@ -255,7 +258,8 @@ impl NamedStore {
         let ann = self.ann.load();
         let postings = self.postings.load();
         let multi = self.multi.load();
-        for (name, meta) in &self.spaces {
+        let spaces = self.spaces.read();
+        for (name, meta) in spaces.iter() {
             let index = ann.get(name);
             let ann_trained = index.map(|index| index.is_trained()).unwrap_or(false);
             let (ann_needs_rebuild, ann_dirty) = match index {
@@ -342,7 +346,7 @@ impl std::fmt::Debug for NamedStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NamedStore")
             .field("dir", &self.dir)
-            .field("spaces", &self.spaces.keys().collect::<Vec<_>>())
+            .field("spaces", &self.spaces.read().keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -353,6 +357,13 @@ impl NamedStore {
         self.space_order.get(space).copied()
     }
 
+    /// Clone one space's metadata under a short lock. Tier updates swap whole
+    /// entries, so a clone is never torn between an old index and a new
+    /// quantization.
+    fn space_meta(&self, space: &str) -> Option<NamedSpaceMeta> {
+        self.spaces.read().get(space).cloned()
+    }
+
     /// Name of a space index stored in a blob.
     fn space_at(&self, index: u16) -> Option<&str> {
         self.space_order
@@ -360,12 +371,15 @@ impl NamedStore {
             .find_map(|(name, slot)| (*slot == index).then_some(name.as_str()))
     }
 
-    /// Sparse spaces in declaration order, with their indices.
-    fn sparse_spaces(&self) -> impl Iterator<Item = (&str, u16)> {
-        self.spaces
+    /// Sparse spaces in declaration order, with their indices. Owned because
+    /// the space map sits behind a lock; the caller only needs names.
+    fn sparse_spaces(&self) -> Vec<(String, u16)> {
+        let spaces = self.spaces.read();
+        spaces
             .iter()
             .filter(|&(_, meta)| meta.kind == VectorKind::Sparse)
-            .map(|(name, _)| (name.as_str(), self.order_of(name).unwrap_or(0)))
+            .map(|(name, _)| (name.clone(), self.order_of(name).unwrap_or(0)))
+            .collect()
     }
 
     /// Postings of one space, if it is sparse.

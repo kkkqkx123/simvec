@@ -388,6 +388,68 @@ impl LocalVectorEngine {
         Ok(())
     }
 
+    /// Replace the ANN tier and quantization declarations of a collection.
+    ///
+    /// Online counterpart of the creation-time tier validation: the caller
+    /// reads [`LocalVectorEngine::collection_config`] (or `collection_info`),
+    /// edits the index/quantization declarations, and submits the whole
+    /// config. Only dense index/quantization tiers may change — dimensions,
+    /// distances, dtypes, the space set, payload indexes, admission caps and
+    /// byte quotas must match the published config and are rejected instead
+    /// of being silently ignored.
+    ///
+    /// The stores publish through their original paths (dense via the segment
+    /// generation publish, named via its space-config publish) with the
+    /// single generation file as the commit point. Derived graphs and codes
+    /// are discarded before the publish, so queries fall back to exact scan
+    /// until the background maintenance worker rebuilds them on its existing
+    /// queues with unchanged priority and dedup semantics: the dense bulk
+    /// queue via the post-compaction rebuild marker, named via a checkpoint.
+    /// `collection_info` reports the new declaration while `maintenance_status`
+    /// reports the rebuild progress; the two disagreeing is a transition, not
+    /// an error. Sparse and multi collections accept only an identical config
+    /// as a no-op; any effective change is rejected and the serving graphs
+    /// keep working.
+    ///
+    /// The CLI and native bindings do not expose this yet; they follow once
+    /// the engine behavior is stable.
+    pub fn update_index_and_quantization(
+        &self,
+        collection: &str,
+        config: &CollectionConfig,
+    ) -> Result<()> {
+        let handle = self.require_handle(collection)?;
+        let current = self.collection_config(collection)?.ok_or_else(|| {
+            VectorSearchError::CollectionNotFound(collection.to_string())
+        })?;
+        let mut new_config = config.clone();
+        new_config.normalize();
+        new_config.validate_tier_update(&current)?;
+        match &handle {
+            SpaceHandle::Dense(store) => {
+                store.update_index_and_quantization(
+                    new_config.index.clone(),
+                    new_config.quantization_config.clone(),
+                )?;
+                // The store raised the post-compaction rebuild marker; the
+                // periodic sweep schedules the bulk build from it.
+            }
+            SpaceHandle::Named(store) => {
+                store.update_index_and_quantization(&new_config)?;
+                // Named ANN graphs rebuild inside a checkpoint, so the update
+                // schedules one on the existing priority queue with its dedup key.
+                if let Some(priority) = self.jobs_priority.as_ref() {
+                    Self::schedule_checkpoint(collection, priority, &self.in_flight);
+                }
+            }
+            SpaceHandle::Kind(_) => {
+                // Validation above already rejected any effective change, so
+                // an identical config is a no-op success.
+            }
+        }
+        Ok(())
+    }
+
     /// Block until background maintenance jobs already queued for `name`
     /// finish, so directory teardown never races derived-file writes.
     /// Bounded: a stuck worker only delays the removal, and any residual

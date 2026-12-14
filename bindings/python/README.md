@@ -22,7 +22,7 @@ Method names map one-to-one onto the C API:
 
 | Python | C API |
 |---|---|
-| `create_collection` / `delete_collection` / `collection_exists` / `list_collections` / `collection_info` / `collection_config` | `simvec_create_collection` et al |
+| `create_collection` / `delete_collection` / `collection_exists` / `list_collections` / `collection_info` / `collection_config` / `update_index_and_quantization` | `simvec_create_collection` et al |
 | `upsert` / `upsert_batch` / `upsert_batch_raw` / `delete` / `delete_batch` / `delete_by_filter` | `simvec_upsert` et al |
 | `set_payload` / `merge_payload` / `set_payload_field` / `update_named_vectors` / `apply_txn` / `delete_payload_keys` | `simvec_set_payload` et al |
 | `create_payload_index` / `delete_payload_index` / `list_payload_indexes` | `simvec_create_payload_index` et al |

@@ -194,6 +194,9 @@ fn maintenance_commands_report_state() {
 
     simvec(root, "build_index docs").ok();
     simvec(root, "has_index docs").ok();
+    simvec(root, "update_index docs '{\"vector_size\":2,\"distance\":\"Cosine\",\"index\":\"Flat\"}'")
+        .ok()
+        .out_has("\"updated\":\"docs\"");
     simvec(root, "build_quant docs").ok();
     simvec(root, "has_quant docs").ok().out_has("0");
     simvec(root, "drop_index docs")

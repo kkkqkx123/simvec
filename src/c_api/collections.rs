@@ -356,3 +356,42 @@ pub unsafe extern "C" fn simvec_list_old_backups(
         }
     })
 }
+
+/// Replace the ANN tier and quantization declarations from a full config JSON.
+///
+/// Only dense index and quantization tiers may change; every other field must
+/// match the published config. Callers read the config first, edit the tier
+/// fields, then submit the whole document.
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `collection` must be a valid null-terminated UTF-8 string.
+/// - `config_json` must be a valid null-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_update_index_and_quantization(
+    engine: *mut simvec_engine_t,
+    collection: *const c_char,
+    config_json: *const c_char,
+) -> c_int {
+    guard(engine, |handle| {
+        let collection = match input_str(collection) {
+            Ok(collection) => collection,
+            Err(code) => return handle.fail_code(code, "invalid collection name".to_string()),
+        };
+        let raw = match input_str(config_json) {
+            Ok(raw) => raw,
+            Err(code) => return handle.fail_code(code, "invalid config string".to_string()),
+        };
+        let config: CollectionConfig = match parse_input_json(raw) {
+            Ok(config) => config,
+            Err(code) => return handle.fail_code(code, "invalid config JSON".to_string()),
+        };
+        match handle
+            .engine
+            .update_index_and_quantization(collection, &config)
+        {
+            Ok(()) => handle.ok(),
+            Err(err) => handle.fail(&err),
+        }
+    })
+}

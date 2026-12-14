@@ -1,7 +1,7 @@
 # 绑定功能矩阵：C API / Python / JavaScript / Go / Java / R / WASM
 
-统计口径：C 侧以 `include/simvec.h` 与 `src/c_api` 对照为准，两者一致，共 66 个导出函数
-（`grep -oE "simvec_[a-z_]+" include/simvec.h | sort -u` 得到 69 个标识符，其中 `simvec_engine_t`、
+统计口径：C 侧以 `include/simvec.h` 与 `src/c_api` 对照为准，两者一致，共 67 个导出函数
+（`grep -oE "simvec_[a-z_]+" include/simvec.h | sort -u` 得到 70 个标识符，其中 `simvec_engine_t`、
 `simvec_error_code_t` 与 `simvec_search_options_t` 是类型名，不计入函数数）。新增的
 `simvec_search_vector_ex` 与旧 `simvec_search_vector` 并存（后者委托前者，行为不变）。
 新增的 `simvec_upsert_batch_raw` 与旧 `simvec_upsert_batch` 并存（前者走连续浮点缓冲加标识数组，
@@ -42,6 +42,7 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 | 列出集合 | `simvec_list_collections` | `list_collections` | `listCollections` | `ListCollections` | `listCollections` | `simvec_list_collections` |
 | 集合信息 | `simvec_collection_info` | `collection_info` | `collectionInfo` | `CollectionInfo` | `collectionInfo` | `simvec_collection_info` |
 | 集合配置 | `simvec_collection_config` | `collection_config` | `collectionConfig` | `CollectionConfig` | `collectionConfig` | `simvec_collection_config` |
+| 图与量化在线更新 | `simvec_update_index_and_quantization` | `update_index_and_quantization` | `updateIndexAndQuantization` | `UpdateIndexAndQuantization` | `updateIndexAndQuantization` | `simvec_update_index_and_quantization` |
 | 提升临时集合 | `simvec_promote_temp_collection` | `promote_temp_collection` | `promoteTempCollection` | `PromoteTempCollection` | `promoteTempCollection` | `simvec_promote_temp_collection` |
 | 恢复提升备份 | `simvec_restore_promote_backup` | `restore_promote_backup`，返回备份名 | `restorePromoteBackup`，返回备份名 | `RestorePromoteBackup`，返回备份名 | `restorePromoteBackup`，返回备份名 | `simvec_restore_promote_backup`，返回备份名 |
 | 列出临时集合 | `simvec_list_temp_collections` | `list_temp_collections` | `listTempCollections` | `ListTempCollections` | `listTempCollections` | `simvec_list_temp_collections` |
@@ -321,7 +322,7 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 
 ## Go 绑定对照
 
-Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 59 个导出函数，逐一映射，
+Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 60 个导出函数，逐一映射，
 方法命名按 Go 首字母大写驼峰改写，语义与 Python 和 JavaScript 两绑定一致：
 存在性查询返回布尔值，删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
 过滤删除与压缩返回计数，查询与读取返回解析后的通用结构，默认配置未设置时返回空。
@@ -341,7 +342,7 @@ Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 59 个导出函数，�
 
 ## Java 绑定对照
 
-Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 59 个导出函数，
+Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 60 个导出函数，
 方法命名按 Java 首字母小写驼峰改写，语义与 Python、JavaScript、Go 绑定一致：
 存在性查询返回布尔值，删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
 过滤删除与压缩返回计数，查询与读取返回解析后的通用结构，默认配置未设置时返回空。
@@ -364,7 +365,7 @@ Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 59 个导出函数�
 
 ## R 绑定对照
 
-R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖全部 59 个导出函数，
+R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖全部 60 个导出函数，
 函数命名按 R 小写下划线风格改写为 `simvec_*`，
 语义与 Python、JavaScript、Go、Java 绑定一致：存在性查询返回逻辑值，
 删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，

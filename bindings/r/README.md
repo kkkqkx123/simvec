@@ -28,7 +28,7 @@ Function names are snake case and map one-to-one onto the C API:
 
 | R | C API |
 |---|---|
-| `simvec_create_collection` / `simvec_delete_collection` / `simvec_collection_exists` / `simvec_list_collections` / `simvec_collection_info` / `simvec_collection_config` | `simvec_create_collection` et al |
+| `simvec_create_collection` / `simvec_delete_collection` / `simvec_collection_exists` / `simvec_list_collections` / `simvec_collection_info` / `simvec_collection_config` / `simvec_update_index_and_quantization` | `simvec_create_collection` et al |
 | `simvec_upsert` / `simvec_upsert_batch` / `simvec_upsert_batch_raw` / `simvec_delete` / `simvec_delete_batch` / `simvec_delete_by_filter` | `simvec_upsert` et al |
 | `simvec_set_payload` / `simvec_merge_payload` / `simvec_set_payload_field` / `simvec_update_named_vectors` / `simvec_apply_txn` / `simvec_delete_payload_keys` | `simvec_set_payload` et al |
 | `simvec_create_payload_index` / `simvec_delete_payload_index` / `simvec_list_payload_indexes` | `simvec_create_payload_index` et al |

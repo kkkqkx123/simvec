@@ -241,6 +241,17 @@ JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nCollectionConfig(JNIEnv *env, j
     return rc;
 }
 
+JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nUpdateIndexAndQuantization(
+    JNIEnv *env, jclass cls, jlong handle, jbyteArray collection, jbyteArray config) {
+    (void)cls;
+    ACQUIRE(c_collection, collection);
+    ACQUIRE(c_config, config);
+    int rc = simvec_update_index_and_quantization(to_engine(handle), c_collection, c_config);
+    RELEASE(c_collection);
+    RELEASE(c_config);
+    return rc;
+}
+
 JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nUpsert(JNIEnv *env, jclass cls,
                                                         jlong handle, jbyteArray collection,
                                                         jbyteArray id, jfloatArray vector,

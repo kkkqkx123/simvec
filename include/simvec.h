@@ -238,6 +238,22 @@ int simvec_list_temp_collections(struct simvec_engine_t *engine, char **out);
 int simvec_list_old_backups(struct simvec_engine_t *engine, const char *live, char **out);
 
 /**
+ * Replace the ANN tier and quantization declarations from a full config JSON.
+ *
+ * Only dense index and quantization tiers may change; every other field must
+ * match the published config. Callers read the config first, edit the tier
+ * fields, then submit the whole document.
+ *
+ * # Safety
+ * - `engine` must be a valid handle.
+ * - `collection` must be a valid null-terminated UTF-8 string.
+ * - `config_json` must be a valid null-terminated UTF-8 string.
+ */
+int simvec_update_index_and_quantization(struct simvec_engine_t *engine,
+                                         const char *collection,
+                                         const char *config_json);
+
+/**
  * Open (or create) the engine rooted at `path`.
  *
  * # Safety

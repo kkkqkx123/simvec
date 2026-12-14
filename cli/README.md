@@ -129,7 +129,7 @@ simvec> search docs '{"vector":[1,0,0],"limit":5,"with_payload":true}'
 | 检索 | `search <c> <query_json>` · `explain <c> <query_json> [--exec]` · `search_vector <c> <query> [flags]` · `get <c> <id>` · `count <c>` · `count_filter <c> <filter_json>` · `scroll <c> <limit> [after <id>] [with_payload] [with_vector]` · `scroll_filter <c> <filter_json> <limit> [after <id>] …` |
 | 导入导出 | `import <c> <path\|-> [--format auto\|json\|jsonl\|csv] …` · `export <c> <path\|-> [--format json\|jsonl\|csv] …` |
 | 事务 | `txn <ops_json>` |
-| 索引/量化 | `build_index` · `build_quant` · `has_index` · `has_quant` · `drop_index` · `drop_published` |
+| 索引/量化 | `build_index` · `build_quant` · `update_index <c> <config_json>` · `has_index` · `has_quant` · `drop_index` · `drop_published` |
 | 维护 | `compact` · `drain_pending` · `bulk_loading <c> on\|off` · `metrics` · `reset_metrics <c>` · `maintenance_status` · `process_metrics` · `maintenance` |
 | 快照 | `snapshot` · `snapshot_incremental` · `verify_snapshot` · `restore_snapshot` |
 | 预热/回滚 | `promote <live> <temp> <suffix>` · `restore <live>` · `temps` · `backups <live>` |

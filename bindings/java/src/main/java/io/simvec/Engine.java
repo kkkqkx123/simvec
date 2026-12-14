@@ -154,6 +154,11 @@ public final class Engine implements AutoCloseable {
         return readMap(out[0]);
     }
 
+    public synchronized void updateIndexAndQuantization(String collection, Object config) {
+        long h = requireOpen();
+        check(NativeLib.nUpdateIndexAndQuantization(h, utf8(collection), utf8(json(config))), h);
+    }
+
     public synchronized void promoteTempCollection(String live, String temp, String backupSuffix) {
         long h = requireOpen();
         check(NativeLib.nPromoteTempCollection(h, utf8(live), utf8(temp), utf8(backupSuffix)), h);

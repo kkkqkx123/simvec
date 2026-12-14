@@ -129,7 +129,10 @@ impl SpaceAnn {
         }
     }
 
-    fn ann_dir(gen_dir: &Path, space: &str) -> PathBuf {
+    /// Directory holding one space's graph files. Shared with the tier
+    /// update path, which discards these files before publishing a new
+    /// declaration.
+    pub(crate) fn ann_dir(gen_dir: &Path, space: &str) -> PathBuf {
         spaces_meta::segment_dir(gen_dir, space, 0)
             .parent()
             .expect("segment dir has a parent")

@@ -100,6 +100,9 @@ class EngineSmokeTest {
 
             assertFalse(engine.hasIndex("docs"));
             assertFalse(engine.hasQuantization("docs"));
+            java.util.Map<String, Object> tier = new java.util.HashMap<>(engine.collectionConfig("docs"));
+            tier.put("index", "Flat");
+            engine.updateIndexAndQuantization("docs", tier);
             engine.buildIndex("docs");
             engine.buildQuantization("docs");
             engine.drainPending("docs");

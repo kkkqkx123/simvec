@@ -208,6 +208,14 @@ class Engine:
         )
         return _take_json(out)
 
+    def update_index_and_quantization(self, collection, config):
+        _check(
+            _lib.simvec_update_index_and_quantization(
+                self._handle, _encode_str(collection), _encode_json(config)
+            ),
+            self._handle,
+        )
+
     # -- writes --
 
     @property

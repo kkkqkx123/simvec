@@ -321,7 +321,7 @@ pub(crate) fn mono_now_ms() -> u64 {
     }
 }
 
-/// Test-only wall clock pin for deterministic window rotation tests.
+// Test-only wall clock pin for deterministic window rotation tests.
 #[cfg(test)]
 thread_local! {
     static CLOCK_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };

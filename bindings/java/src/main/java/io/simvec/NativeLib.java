@@ -113,6 +113,8 @@ final class NativeLib {
 
     static native int nCollectionConfig(long handle, byte[] name, byte[][] out);
 
+    static native int nUpdateIndexAndQuantization(long handle, byte[] collection, byte[] configJson);
+
     static native int nUpsert(long handle, byte[] collection, byte[] id, float[] vector, byte[] payloadJson);
 
     static native int nUpsertBatch(long handle, byte[] collection, byte[] pointsJson);
