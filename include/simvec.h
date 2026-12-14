@@ -512,6 +512,30 @@ int simvec_maintenance_status(struct simvec_engine_t *engine, const char *collec
 int simvec_process_metrics(struct simvec_engine_t *engine, char **out);
 
 /**
+ * Render one collection's metrics as OpenMetrics text. `*out` is freed with
+ * `simvec_free_string`. The prefix is `simvec` and the only label is the
+ * collection name.
+ *
+ * # Safety
+ * - `engine` must be a valid handle.
+ * - `collection` must be a valid null-terminated UTF-8 string.
+ * - `out` must be a valid out pointer.
+ */
+int simvec_collection_metrics_openmetrics(struct simvec_engine_t *engine,
+                                          const char *collection,
+                                          char **out);
+
+/**
+ * Render engine-level process metrics as OpenMetrics text. `*out` is freed
+ * with `simvec_free_string`.
+ *
+ * # Safety
+ * - `engine` must be a valid handle.
+ * - `out` must be a valid out pointer.
+ */
+int simvec_process_metrics_openmetrics(struct simvec_engine_t *engine, char **out);
+
+/**
  * Zero a collection's operational metrics and restart its stats window.
  *
  * # Safety

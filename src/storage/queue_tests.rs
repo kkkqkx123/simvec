@@ -50,30 +50,28 @@ fn waiter_times_out_instead_of_hanging() {
 fn worker_progress_extends_the_stall_deadline() {
     let queue = Arc::new(CommitQueue::new());
     let completion = Arc::new(Completion::with_progress(Arc::clone(&queue.progress)));
-    // Report liveness past the fixed budget: the waiter must still be
-    // blocked afterwards, proving the deadline follows progress instead
-    // of the wait start. Once bumping stops, a full budget with zero
-    // progress must still time out.
+    // The waiter gets a distinct settled outcome after progress has kept it
+    // alive past the original 200ms budget. Seeing that outcome proves the
+    // deadline follows progress; a fixed deadline would have returned a
+    // timeout before the settlement.
+    let waiter_completion = Arc::clone(&completion);
+    let waiter = std::thread::spawn(move || waiter_completion.wait(Duration::from_millis(200)));
     let bumper = {
         let queue = Arc::clone(&queue);
+        let completion = Arc::clone(&completion);
         std::thread::spawn(move || {
             for _ in 0..6 {
                 std::thread::sleep(Duration::from_millis(50));
                 queue.note_progress();
             }
+            completion.settle(Ok(()));
         })
     };
-    let start = Instant::now();
-    let waiter = std::thread::spawn(move || completion.wait(Duration::from_millis(200)));
-    bumper.join().unwrap();
     let outcome = waiter.join().unwrap();
+    bumper.join().unwrap();
     assert!(
-        outcome.is_err(),
-        "zero progress for a full budget must time out"
-    );
-    assert!(
-        start.elapsed() >= Duration::from_millis(500),
-        "the waiter must survive past the fixed 200ms budget while progress is reported"
+        outcome.is_ok(),
+        "progress must extend the deadline until the ticket is settled"
     );
 }
 

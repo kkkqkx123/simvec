@@ -213,6 +213,10 @@ fn maintenance_commands_report_state() {
     simvec(root, "metrics docs")
         .ok()
         .out_has("\"search_total\"");
+    simvec(root, "metrics docs --openmetrics")
+        .ok()
+        .out_has("# TYPE simvec_search_total counter")
+        .out_has("# TYPE simvec_search_window summary");
     simvec(root, "reset_metrics docs")
         .ok()
         .out_has("\"reset\":\"docs\"");
@@ -222,6 +226,10 @@ fn maintenance_commands_report_state() {
     simvec(root, "process_metrics")
         .ok()
         .out_has("\"maintenance_jobs_pending\"");
+    simvec(root, "process_metrics --openmetrics")
+        .ok()
+        .out_has("# TYPE simvec_uptime_seconds gauge")
+        .out_has("# EOF");
     simvec(root, "maintenance")
         .ok()
         .out_has("\"sweep\":\"done\"");

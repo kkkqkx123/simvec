@@ -3,6 +3,28 @@ use super::*;
 // Storage layout -----------------------------------------------------------
 
 #[test]
+fn named_checkpoint_records_metrics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("named");
+    let storage = crate::types::StorageConfig::default();
+    let store =
+        NamedStore::create(&dir, "named", &spaces(), None, &IndexConfig::Flat, &storage).unwrap();
+    store
+        .upsert_batch(&[point(
+            "p1",
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![(1, 1.0)],
+        )])
+        .unwrap();
+    store.metrics().reset();
+
+    store.checkpoint().unwrap();
+    let snapshot = store.metrics().snapshot();
+    assert_eq!(snapshot.checkpoints, 1);
+    assert_eq!(snapshot.checkpoint_window.summary.count, 1);
+}
+
+#[test]
 fn named_restart_loads_the_posting_dictionaries() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("named");

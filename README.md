@@ -100,6 +100,16 @@ Cosine computes norms on the fly rather than normalizing at insert time: `vector
 | `simd_portable` | off | Portable `std::simd` kernel (unstable on stable Rust); currently delegates to `naive` as a placeholder until `std::simd` stabilizes |
 | `wasm` | off | Browser in-memory engine via wasm-bindgen (`bindings/wasm`); no storage, index, or threading changes on the native path |
 
+## Observability controls
+
+| Control | Default | Meaning |
+|---------|---------|---------|
+| `SIMVEC_SLOW_QUERY_MS` | off | Count and log searches at or above this many milliseconds; logging never changes query behavior |
+| `SIMVEC_METRICS_WINDOW_SECS` | 300 | Length of trailing latency windows for search, apply, checkpoint and compaction; `0` disables windows |
+| `SIMVEC_QUERY_PROFILE` | off | One-shot HNSW probe breakdown on stderr for individual queries |
+
+Latency percentiles use power-of-two nanosecond buckets, so p50/p95/p99 are bucket upper bounds within a factor of two; exact min/max are retained. `reset_collection_metrics` is not atomic as a group, like `pg_stat_reset`. On wasm, OS page-fault and disk gauges are `null` and trailing windows are empty. WASM uses the in-memory engine; its process gauges have no OS source.
+
 ## C API and language bindings
 
 The `c_api` cargo feature exposes a stable C ABI over the same engine: every entry point returns an integer status code, inputs are borrowed, allocated outputs are released with `simvec_free_string`, and configs, queries, filters, payloads and results cross the boundary as JSON reusing the Rust serde shapes. The hand-maintained `include/simvec.h` mirrors the cbindgen output (`build.rs` regenerates it when cbindgen is available); build with `cargo build --features c_api`, default builds stay a plain Rust rlib.

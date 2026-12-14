@@ -734,6 +734,22 @@ export class Engine {
     return takeJson(readPointer(out));
   }
 
+  /** Render one collection's metrics as OpenMetrics text. */
+  collectionMetricsOpenMetrics(collection) {
+    const handle = this._requireOpen();
+    const out = outPointer();
+    check(functions.simvec_collection_metrics_openmetrics(handle, String(collection), out), handle);
+    return takeString(readPointer(out));
+  }
+
+  /** Render engine-level process metrics as OpenMetrics text. */
+  processMetricsOpenMetrics() {
+    const handle = this._requireOpen();
+    const out = outPointer();
+    check(functions.simvec_process_metrics_openmetrics(handle, out), handle);
+    return takeString(readPointer(out));
+  }
+
   /** Zero a collection's operational metrics and restart its window. */
   resetMetrics(collection) {
     const handle = this._requireOpen();

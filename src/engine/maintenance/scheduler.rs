@@ -44,11 +44,19 @@ pub(super) fn run_job(
                     Ok(published) => {
                         tracing::debug!(collection = %name, published, "maintenance build done")
                     }
-                    Err(e) => tracing::warn!(
-                        collection = %name,
-                        error = %e,
-                        "maintenance build failed"
-                    ),
+                    Err(e) => {
+                        store.metrics().record_index_build_failure();
+                        LocalVectorEngine::record_space_maintenance_error(
+                            stores,
+                            &name,
+                            &e.to_string(),
+                        );
+                        tracing::warn!(
+                            collection = %name,
+                            error = %e,
+                            "maintenance build failed"
+                        )
+                    }
                 }
             }
             finish_job(in_flight, executing, &MaintenanceJob::Build(name));
@@ -86,7 +94,8 @@ pub(super) fn run_job(
         }
         MaintenanceJob::Checkpoint(name) => {
             let handle = stores.read().get(&name).cloned();
-            let outcome = match handle {
+            let dense_checkpoint = matches!(handle.as_ref(), Some(SpaceHandle::Dense(_)));
+            let outcome = match &handle {
                 Some(SpaceHandle::Dense(store)) => store.checkpoint().map(|live| live.to_string()),
                 Some(SpaceHandle::Named(store)) => store.checkpoint().map(|_| String::new()),
                 Some(SpaceHandle::Kind(store)) => store.checkpoint().map(|_| String::new()),
@@ -101,11 +110,15 @@ pub(super) fn run_job(
                     tracing::debug!(collection = %name, live, "maintenance wal checkpoint done")
                 }
                 Err(e) => {
-                    LocalVectorEngine::record_space_maintenance_error(
-                        stores,
-                        &name,
-                        &e.to_string(),
-                    );
+                    // Dense checkpoint failures are recorded inside the store,
+                    // so repeating them here would inflate the failure count.
+                    if !dense_checkpoint {
+                        LocalVectorEngine::record_space_maintenance_error(
+                            stores,
+                            &name,
+                            &e.to_string(),
+                        );
+                    }
                     tracing::warn!(collection = %name, error = %e, "maintenance wal checkpoint failed")
                 }
             }

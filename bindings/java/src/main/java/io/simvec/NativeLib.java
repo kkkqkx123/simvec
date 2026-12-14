@@ -188,6 +188,10 @@ final class NativeLib {
 
     static native int nProcessMetrics(long handle, byte[][] out);
 
+    static native int nCollectionMetricsOpenMetrics(long handle, byte[] collection, byte[][] out);
+
+    static native int nProcessMetricsOpenMetrics(long handle, byte[][] out);
+
     static native int nResetMetrics(long handle, byte[] collection);
 
     static native int nSearchStats(long handle, byte[] collection, byte[] query, byte[][] out);

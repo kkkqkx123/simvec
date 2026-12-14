@@ -37,6 +37,39 @@ fn process_metrics_reports_engine_gauges() {
     }
 }
 
+/// Text renderers expose the same snapshots without a monitoring dependency.
+#[test]
+fn openmetrics_symbols_render_text() {
+    unsafe {
+        let handle = open_engine();
+        let name = cstr("om");
+        let config = cstr(r#"{"vector_size":2,"distance":"Cosine","index":"Flat"}"#);
+        assert_eq!(
+            collections::simvec_create_collection(handle, name.as_ptr(), config.as_ptr()),
+            OK
+        );
+
+        let mut out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            maintenance::simvec_collection_metrics_openmetrics(handle, name.as_ptr(), &mut out),
+            OK
+        );
+        let collection_text = take_string(out);
+        assert!(collection_text.contains("# TYPE simvec_search_total counter"));
+        assert!(collection_text.contains("collection=\"om\""));
+        assert!(collection_text.contains("# TYPE simvec_search_window summary"));
+
+        assert_eq!(
+            maintenance::simvec_process_metrics_openmetrics(handle, &mut out),
+            OK
+        );
+        let process_text = take_string(out);
+        assert!(process_text.contains("# TYPE simvec_uptime_seconds gauge"));
+        assert!(process_text.ends_with("# EOF\n"));
+        close_engine(handle);
+    }
+}
+
 /// `simvec_collection_reset_metrics` zeroes the cumulative snapshot.
 #[test]
 fn reset_metrics_zeroes_the_snapshot() {

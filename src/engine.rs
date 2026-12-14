@@ -72,12 +72,12 @@ impl MaintenanceJob {
         matches!(self, Self::Checkpoint(_) | Self::Drain(_))
     }
 
-    /// Queue key used while the job waits. `Build` keeps its historical
-    /// bare-name key; every other class namespaces its key so a checkpoint
-    /// and a compaction for the same collection do not alias each other.
+    /// Queue key used while the job waits. Every class namespaces its key so
+    /// jobs for the same collection do not alias each other and the process
+    /// metrics can classify queues without guessing from collection names.
     fn inflight_key(&self) -> String {
         match self {
-            Self::Build(name) => name.clone(),
+            Self::Build(name) => format!("build:{name}"),
             Self::Compact(name) => format!("compact:{name}"),
             Self::Checkpoint(name) => format!("checkpoint:{name}"),
             Self::Drain(name) => format!("drain:{name}"),

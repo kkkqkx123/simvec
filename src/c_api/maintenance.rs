@@ -379,6 +379,69 @@ pub unsafe extern "C" fn simvec_process_metrics(
     })
 }
 
+/// Render one collection's metrics as OpenMetrics text. `*out` is freed with
+/// `simvec_free_string`. The prefix is `simvec` and the only label is the
+/// collection name.
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `collection` must be a valid null-terminated UTF-8 string.
+/// - `out` must be a valid out pointer.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_collection_metrics_openmetrics(
+    engine: *mut simvec_engine_t,
+    collection: *const c_char,
+    out: *mut *mut c_char,
+) -> c_int {
+    guard(engine, |handle| {
+        let collection = match input_str(collection) {
+            Ok(collection) => collection,
+            Err(code) => return handle.fail_code(code, "invalid collection name".to_string()),
+        };
+        let label = format!("collection={}", serde_json::to_string(collection).unwrap());
+        match handle.engine.collection_metrics(collection) {
+            Ok(metrics) => {
+                let body = metrics.to_openmetrics("simvec", &label);
+                let emit = emit_json(out, &body);
+                if emit == simvec_error_code_t::SIMVEC_OK as c_int {
+                    handle.ok()
+                } else {
+                    handle.fail_code(
+                        simvec_error_code_t::SIMVEC_ERROR,
+                        "failed to hand out collection OpenMetrics".to_string(),
+                    )
+                }
+            }
+            Err(err) => handle.fail(&err),
+        }
+    })
+}
+
+/// Render engine-level process metrics as OpenMetrics text. `*out` is freed
+/// with `simvec_free_string`.
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `out` must be a valid out pointer.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_process_metrics_openmetrics(
+    engine: *mut simvec_engine_t,
+    out: *mut *mut c_char,
+) -> c_int {
+    guard(engine, |handle| {
+        let body = handle.engine.process_metrics().to_openmetrics("simvec", "");
+        let emit = emit_json(out, &body);
+        if emit == simvec_error_code_t::SIMVEC_OK as c_int {
+            handle.ok()
+        } else {
+            handle.fail_code(
+                simvec_error_code_t::SIMVEC_ERROR,
+                "failed to hand out process OpenMetrics".to_string(),
+            )
+        }
+    })
+}
+
 /// Zero a collection's operational metrics and restart its stats window.
 ///
 /// # Safety

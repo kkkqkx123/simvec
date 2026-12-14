@@ -72,6 +72,8 @@ describe("simvec js binding smoke", () => {
     assert.equal(info.vector_count, 2);
     assert.equal(engine.collectionConfig("docs").vector_size, 4);
     assert.equal(typeof engine.collectionMetrics("docs"), "object");
+    assert.match(engine.collectionMetricsOpenMetrics("docs"), /# TYPE simvec_search_total counter/);
+    assert.match(engine.processMetricsOpenMetrics(), /# EOF/);
     assert.equal(typeof engine.processMetrics(), "object");
     assert.equal(
       typeof engine.searchStats("docs", { vector: [1, 0, 0, 0], limit: 2 }),

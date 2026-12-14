@@ -322,13 +322,14 @@ impl LocalVectorEngine {
         jobs: &Sender<MaintenanceJob>,
         in_flight: &Mutex<HashSet<String>>,
     ) {
+        let key = format!("build:{name}");
         let mut guard = in_flight.lock();
-        if guard.contains(name) {
+        if guard.contains(&key) {
             return;
         }
-        guard.insert(name.to_string());
+        guard.insert(key.clone());
         if jobs.send(MaintenanceJob::Build(name.to_string())).is_err() {
-            guard.remove(name);
+            guard.remove(&key);
         }
     }
 
@@ -391,6 +392,7 @@ impl LocalVectorEngine {
         message: &str,
     ) {
         match stores.read().get(name) {
+            Some(SpaceHandle::Dense(store)) => store.record_maintenance_error(message),
             Some(SpaceHandle::Named(store)) => store.record_maintenance_error(message),
             Some(SpaceHandle::Kind(store)) => store.record_maintenance_error(message),
             _ => {}
@@ -399,6 +401,7 @@ impl LocalVectorEngine {
 
     pub(super) fn clear_space_maintenance_error(stores: &StoreRegistry, name: &str) {
         match stores.read().get(name) {
+            Some(SpaceHandle::Dense(store)) => store.clear_maintenance_error(),
             Some(SpaceHandle::Named(store)) => store.clear_maintenance_error(),
             Some(SpaceHandle::Kind(store)) => store.clear_maintenance_error(),
             _ => {}
@@ -434,9 +437,9 @@ impl LocalVectorEngine {
 #[cfg(test)]
 mod worker_tests;
 
-/// Split the deduplicated maintenance queue by job kind. Bare-name keys are
-/// historical build keys; the other classes namespace their keys so jobs for
-/// the same collection do not alias each other.
+/// Split the deduplicated maintenance queue by job kind.
+/// Every queue key is namespaced, so a collection name containing a colon
+/// cannot be mistaken for a job class.
 fn count_maintenance_kinds(keys: &HashSet<String>) -> (u64, u64, u64, u64) {
     let mut build = 0u64;
     let mut checkpoint = 0u64;
@@ -445,13 +448,12 @@ fn count_maintenance_kinds(keys: &HashSet<String>) -> (u64, u64, u64, u64) {
     for key in keys {
         if let Some((kind, _)) = key.split_once(':') {
             match kind {
+                "build" => build += 1,
                 "checkpoint" => checkpoint += 1,
                 "compact" => compact += 1,
                 "drain" => drain += 1,
-                _ => build += 1,
+                _ => {}
             }
-        } else if !key.is_empty() {
-            build += 1;
         }
     }
     (build, checkpoint, compact, drain)
@@ -558,7 +560,8 @@ mod disk_tests {
     #[test]
     fn queue_kinds_split_by_prefix() {
         let keys: HashSet<String> = [
-            "docs",
+            "build:docs",
+            "build:checkpoint:docs",
             "compact:docs",
             "checkpoint:docs",
             "drain:docs",
@@ -567,7 +570,11 @@ mod disk_tests {
         .into_iter()
         .map(str::to_string)
         .collect();
-        assert_eq!(count_maintenance_kinds(&keys), (1, 2, 1, 1));
+        assert_eq!(count_maintenance_kinds(&keys), (2, 2, 1, 1));
+        assert_eq!(
+            count_maintenance_kinds(&HashSet::from(["checkpoint:checkpoint:docs".to_string()])),
+            (0, 1, 0, 0)
+        );
         assert_eq!(
             count_maintenance_kinds(&HashSet::new()),
             (0, 0, 0, 0)

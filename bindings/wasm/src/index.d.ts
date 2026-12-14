@@ -55,7 +55,9 @@ export declare class Engine {
   compact(collection: string): number;
   drainPending(collection: string): void;
   collectionMetrics(collection: string): unknown;
+  collectionMetricsOpenMetrics(collection: string): string;
   processMetrics(): unknown;
+  processMetricsOpenMetrics(): string;
   resetMetrics(collection: string): void;
   searchStats(collection: string, query: unknown): unknown;
   runMaintenanceSweep(): void;

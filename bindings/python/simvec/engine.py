@@ -693,6 +693,26 @@ class Engine:
         _check(_lib.simvec_process_metrics(self._handle, ctypes.byref(out)), self._handle)
         return _take_json(out)
 
+    def collection_metrics_openmetrics(self, collection):
+        """Render one collection's metrics as OpenMetrics text."""
+        out = ctypes.c_void_p()
+        _check(
+            _lib.simvec_collection_metrics_openmetrics(
+                self._handle, _encode_str(collection), ctypes.byref(out)
+            ),
+            self._handle,
+        )
+        return _take_string(out)
+
+    def process_metrics_openmetrics(self):
+        """Render engine-level process metrics as OpenMetrics text."""
+        out = ctypes.c_void_p()
+        _check(
+            _lib.simvec_process_metrics_openmetrics(self._handle, ctypes.byref(out)),
+            self._handle,
+        )
+        return _take_string(out)
+
     def reset_metrics(self, collection):
         """Zero a collection's operational metrics and restart its window."""
         _check(

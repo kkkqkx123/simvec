@@ -1,15 +1,16 @@
 # 绑定功能矩阵：C API / Python / JavaScript / Go / Java / R / WASM
 
-统计口径：C 侧以 `include/simvec.h` 与 `src/c_api` 对照为准，两者一致，共 67 个导出函数
-（`grep -oE "simvec_[a-z_]+" include/simvec.h | sort -u` 得到 70 个标识符，其中 `simvec_engine_t`、
+统计口径：C 侧以 `include/simvec.h` 与 `src/c_api` 对照为准，两者一致，共 69 个导出函数
+（`grep -oE "simvec_[a-z_]+" include/simvec.h | sort -u` 得到 72 个标识符，其中 `simvec_engine_t`、
 `simvec_error_code_t` 与 `simvec_search_options_t` 是类型名，不计入函数数）。新增的
 `simvec_search_vector_ex` 与旧 `simvec_search_vector` 并存（后者委托前者，行为不变）。
 新增的 `simvec_upsert_batch_raw` 与旧 `simvec_upsert_batch` 并存（前者走连续浮点缓冲加标识数组，
 后者走 JSON 数组；无载荷批量走前者，需要载荷时走后者）。
 新增的 `simvec_set_bulk_loading` 控制批量装载窗口，默认关闭。
-新增的观测三符号 `simvec_process_metrics`（进程级指标 JSON）、
+新增的观测五符号 `simvec_process_metrics`（进程级指标 JSON）、
 `simvec_collection_reset_metrics`（重置集合指标）与 `simvec_collection_search_stats`
-（单查询执行统计 JSON）经 `include/simvec.h` 与六绑定全线暴露。
+（单查询执行统计 JSON），以及 `simvec_collection_metrics_openmetrics` 与
+`simvec_process_metrics_openmetrics`（纯文本渲染）经 `include/simvec.h` 与六绑定全线暴露。
 Python 侧看 `bindings/python/simvec/engine.py` 的 `Engine` 方法与 `_native.py` 的签名声明。
 JavaScript 侧看 `bindings/js/src/engine.js` 的 `Engine` 方法与 `native.js` 的签名声明。
 Go 侧看 `bindings/go/engine.go` 的 `Engine` 方法。
@@ -118,7 +119,9 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 | 排空待处理队列 | `simvec_drain_pending` | `drain_pending` | `drainPending` | `DrainPending` | `drainPending` | `simvec_drain_pending` |
 | 批量装载窗口 | `simvec_set_bulk_loading` | `set_bulk_loading` | `setBulkLoading` | `SetBulkLoading` | `setBulkLoading` | `simvec_set_bulk_loading` |
 | 集合指标快照 | `simvec_collection_metrics` | `collection_metrics` | `collectionMetrics` | `CollectionMetrics` | `collectionMetrics` | `simvec_collection_metrics` |
+| 集合指标 OpenMetrics 文本 | `simvec_collection_metrics_openmetrics` | `collection_metrics_openmetrics` | `collectionMetricsOpenMetrics` | `CollectionMetricsOpenMetrics` | `collectionMetricsOpenMetrics` | `simvec_collection_metrics_openmetrics` |
 | 进程级指标（队列/缺页/磁盘） | `simvec_process_metrics` | `process_metrics` | `processMetrics` | `ProcessMetrics` | `processMetrics` | `simvec_process_metrics` |
+| 进程指标 OpenMetrics 文本 | `simvec_process_metrics_openmetrics` | `process_metrics_openmetrics` | `processMetricsOpenMetrics` | `ProcessMetricsOpenMetrics` | `processMetricsOpenMetrics` | `simvec_process_metrics_openmetrics` |
 | 重置集合指标 | `simvec_collection_reset_metrics` | `reset_metrics` | `resetMetrics` | `ResetMetrics` | `resetMetrics` | `simvec_reset_metrics` |
 | 单查询执行统计 | `simvec_collection_search_stats` | `search_stats` | `searchStats` | `SearchStats` | `searchStats` | `simvec_search_stats` |
 | 维护状态（段级水位） | `simvec_maintenance_status` | `maintenance_status` | `maintenanceStatus` | `MaintenanceStatus` | `maintenanceStatus` | `simvec_maintenance_status` |
@@ -281,7 +284,9 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 | 压缩回收 | 有，返回存活数 | 点位即时删除 |
 | 排空待处理队列 | 空操作 | 无后台队列 |
 | 集合指标快照 | 有（内存引擎真实计数） | 同形，含 `search_window`/`apply_txn_window` |
+| 集合指标 OpenMetrics 文本 | 有 | 复用 Rust 侧纯文本渲染 |
 | 进程级指标（队列/缺页/磁盘） | 有，OS 字段为 null | wasm 无进程文件系统 |
+| 进程指标 OpenMetrics 文本 | 有 | OS 字段不产生样本 |
 | 重置集合指标 | 有 | 同形 |
 | 单查询执行统计 | 有，`path` 恒为 exact，探测数 null | 内存精确扫描 |
 | 维护状态（段级水位） | 无（wasm 无文件段） | 不暴露 |
@@ -322,7 +327,7 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 
 ## Go 绑定对照
 
-Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 60 个导出函数，逐一映射，
+Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 62 个导出函数，逐一映射，
 方法命名按 Go 首字母大写驼峰改写，语义与 Python 和 JavaScript 两绑定一致：
 存在性查询返回布尔值，删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
 过滤删除与压缩返回计数，查询与读取返回解析后的通用结构，默认配置未设置时返回空。
@@ -342,7 +347,7 @@ Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 60 个导出函数，�
 
 ## Java 绑定对照
 
-Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 60 个导出函数，
+Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 62 个导出函数，
 方法命名按 Java 首字母小写驼峰改写，语义与 Python、JavaScript、Go 绑定一致：
 存在性查询返回布尔值，删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
 过滤删除与压缩返回计数，查询与读取返回解析后的通用结构，默认配置未设置时返回空。
@@ -365,7 +370,7 @@ Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 60 个导出函数�
 
 ## R 绑定对照
 
-R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖全部 60 个导出函数，
+R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖全部 62 个导出函数，
 函数命名按 R 小写下划线风格改写为 `simvec_*`，
 语义与 Python、JavaScript、Go、Java 绑定一致：存在性查询返回逻辑值，
 删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，

@@ -585,6 +585,22 @@ public final class Engine implements AutoCloseable {
         return readMap(out[0]);
     }
 
+    /** Render one collection's metrics as OpenMetrics text. */
+    public synchronized String collectionMetricsOpenMetrics(String collection) {
+        long h = requireOpen();
+        byte[][] out = new byte[1][];
+        check(NativeLib.nCollectionMetricsOpenMetrics(h, utf8(collection), out), h);
+        return text(out[0]);
+    }
+
+    /** Render engine-level process metrics as OpenMetrics text. */
+    public synchronized String processMetricsOpenMetrics() {
+        long h = requireOpen();
+        byte[][] out = new byte[1][];
+        check(NativeLib.nProcessMetricsOpenMetrics(h, out), h);
+        return text(out[0]);
+    }
+
     /** Zero a collection's operational metrics and restart its stats window. */
     public synchronized void resetMetrics(String collection) {
         long h = requireOpen();

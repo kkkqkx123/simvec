@@ -311,6 +311,20 @@ export class Engine {
     return parseWasmJson(() => handle.process_metrics());
   }
 
+  /** Render one collection's metrics as OpenMetrics text. */
+  collectionMetricsOpenMetrics(collection) {
+    const handle = this._requireOpen();
+    return callWasm(() =>
+      handle.collection_metrics_openmetrics(String(collection)));
+  }
+
+  /** Render engine-level process metrics as OpenMetrics text. OS fields are
+   *  absent in the memory form. */
+  processMetricsOpenMetrics() {
+    const handle = this._requireOpen();
+    return callWasm(() => handle.process_metrics_openmetrics());
+  }
+
   /** Zero a collection's operational metrics and restart its window. */
   resetMetrics(collection) {
     const handle = this._requireOpen();

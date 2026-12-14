@@ -87,6 +87,9 @@ class BindingSmokeTest(unittest.TestCase):
                 self.assertEqual(info["vector_count"], 2)
                 self.assertEqual(engine.collection_config("docs")["vector_size"], 4)
                 self.assertIsInstance(engine.collection_metrics("docs"), dict)
+                self.assertIn("# TYPE simvec_search_total counter",
+                              engine.collection_metrics_openmetrics("docs"))
+                self.assertIn("# EOF", engine.process_metrics_openmetrics())
                 self.assertIsInstance(engine.process_metrics(), dict)
                 self.assertIsInstance(
                     engine.search_stats("docs", {"vector": [1, 0, 0, 0], "limit": 2}),

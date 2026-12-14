@@ -523,6 +523,23 @@ simvec_process_metrics <- function(engine) {
   from_json(payload_or_raise(res))
 }
 
+#' Render one collection's metrics as OpenMetrics text.
+#' @export
+simvec_collection_metrics_openmetrics <- function(engine, collection) {
+  check_engine(engine)
+  res <- .Call(C_simvec_collection_metrics_openmetrics, engine$ptr,
+    tostring(collection, "collection"))
+  payload_or_raise(res)
+}
+
+#' Render engine-level process metrics as OpenMetrics text.
+#' @export
+simvec_process_metrics_openmetrics <- function(engine) {
+  check_engine(engine)
+  res <- .Call(C_simvec_process_metrics_openmetrics, engine$ptr)
+  payload_or_raise(res)
+}
+
 #' Zero a collection's operational metrics and restart its stats window.
 #' @export
 simvec_reset_metrics <- function(engine, collection) {

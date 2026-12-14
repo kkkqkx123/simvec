@@ -233,19 +233,20 @@ impl SpaceAnn {
 
     /// Full rebuild from an authoritative vector source. `slots` are global
     /// slots; `access` resolves them. The graph is published atomically only
-    /// after its topology is durable.
+    /// after its topology is durable. Returns whether topology was rebuilt;
+    /// a current graph that only persists topology or codes reports false.
     pub(crate) fn rebuild_from_access(
         &self,
         slots: &[u32],
         access: &dyn VectorAccess,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if slots.is_empty() {
             self.index.store(Arc::new(None));
             self.graph_hash.store(0, Ordering::Release);
             self.persisted_hash.store(0, Ordering::Release);
             self.built_rows.store(0, Ordering::Release);
             self.inserted_since_build.store(0, Ordering::Release);
-            return Ok(());
+            return Ok(false);
         }
         let rows_hash = slots_hash(slots);
         let trained = self.index.load().is_some();
@@ -266,7 +267,7 @@ impl SpaceAnn {
                 self.save_topology(rows_hash, slots.len() as u64)?;
             }
             self.rebuild_quant_if_needed(slots, access)?;
-            return Ok(());
+            return Ok(false);
         }
         #[cfg(test)]
         GRAPH_BUILDS.with(|cell| cell.set(cell.get() + 1));
@@ -291,7 +292,7 @@ impl SpaceAnn {
         // are rebuilt in the same pass: a traversal over a fresh graph with
         // stale codes would silently lose recall.
         self.rebuild_quant_if_needed(slots, access)?;
-        Ok(())
+        Ok(true)
     }
 
     /// Ensure the space's quantized codes cover `slots`. A no-op when the

@@ -847,6 +847,39 @@ SEXP C_simvec_process_metrics(SEXP r_handle) {
     RETURN3(0, json_payload(text), NULL);
 }
 
+SEXP C_simvec_collection_metrics_openmetrics(SEXP r_handle, SEXP r_collection) {
+    engine_t *handle = engine_ptr(r_handle);
+    if (!handle) {
+        RETURN3(20, R_NilValue, "engine is closed");
+    }
+    NEED_STR(collection, r_collection);
+    char *text = NULL;
+    int rc = simvec_collection_metrics_openmetrics(handle, collection, &text);
+    if (rc) {
+        if (text) {
+            simvec_free_string(text);
+        }
+        FAIL_WITH_MESSAGE(handle, rc);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
+SEXP C_simvec_process_metrics_openmetrics(SEXP r_handle) {
+    engine_t *handle = engine_ptr(r_handle);
+    if (!handle) {
+        RETURN3(20, R_NilValue, "engine is closed");
+    }
+    char *text = NULL;
+    int rc = simvec_process_metrics_openmetrics(handle, &text);
+    if (rc) {
+        if (text) {
+            simvec_free_string(text);
+        }
+        FAIL_WITH_MESSAGE(handle, rc);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
 SEXP C_simvec_collection_reset_metrics(SEXP r_handle, SEXP r_collection) {
     engine_t *handle = engine_ptr(r_handle);
     if (!handle) {

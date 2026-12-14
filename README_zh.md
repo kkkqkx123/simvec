@@ -100,6 +100,17 @@ Cosine 在计算时实时求范数，而不是写入时归一化：`vectors.bin`
 | `simd_portable` | 关闭 | 可移植 `std::simd` 内核（stable Rust 尚不可用）；目前作为占位实现委托给 `naive`，待 `std::simd` 稳定 |
 | `wasm` | 关闭 | 浏览器内存引擎（`bindings/wasm`，经 wasm-bindgen）；原生路径不涉及存储、索引或线程变更 |
 
+## 可观测性控制
+
+| 控制项 | 默认 | 含义 |
+|--------|------|------|
+| `SIMVEC_SLOW_QUERY_MS` | 关闭 | 对达到该毫秒阈值的检索计数并输出日志；日志不会改变查询行为 |
+| `SIMVEC_METRICS_WINDOW_SECS` | 300 | search、apply、checkpoint、compaction 的尾窗长度；`0` 关闭窗口 |
+| `SIMVEC_QUERY_PROFILE` | 关闭 | 在 stderr 输出单次查询的 HNSW 探测分解 |
+
+延迟分位使用纳秒 2 的幂桶，p50/p95/p99 为桶上界，误差在 2 倍以内；精确 min/max 单独保留。
+`reset_collection_metrics` 非成组原子，语义类似 `pg_stat_reset`。wasm 形态没有 OS 缺页和磁盘数据源，相关 gauge 为 `null`，尾窗为空。
+
 ## C API 及语言绑定
 
 `c_api` cargo 特性在同一引擎之上暴露稳定的 C ABI：所有入口返回整型状态码，入参一律借用，分配的出参统一用 `simvec_free_string` 释放；配置、查询、过滤器、payload 与检索结果以 JSON 穿越 FFI，直接复用 Rust 侧的 serde 结构。手写的 `include/simvec.h` 与 cbindgen 输出保持对齐（`build.rs` 在 cbindgen 可用时重生成）；用 `cargo build --features c_api` 构建，默认构建仍是纯 Rust rlib。

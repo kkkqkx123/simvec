@@ -85,6 +85,11 @@ expect_equal(length(tail$points), 0, "scroll tail is empty")
 expect_equal(simvec_collection_info(engine, "docs")$vector_count, 2, "collection info count")
 expect_equal(simvec_collection_config(engine, "docs")$vector_size, 4, "collection config size")
 expect_true(!is.null(simvec_collection_metrics(engine, "docs")), "metrics document")
+expect_true(grepl("# TYPE simvec_search_total counter",
+  simvec_collection_metrics_openmetrics(engine, "docs"), fixed = TRUE),
+  "collection OpenMetrics text")
+expect_true(grepl("# EOF", simvec_process_metrics_openmetrics(engine), fixed = TRUE),
+  "process OpenMetrics text")
 expect_true(!is.null(simvec_process_metrics(engine)), "process metrics document")
 expect_true(!is.null(simvec_search_stats(engine, "docs",
   list(vector = c(1, 0, 0, 0), limit = 2))), "search stats document")

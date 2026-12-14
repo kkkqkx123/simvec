@@ -51,6 +51,8 @@ test("wasm binding requires a wasm-pack build", async () => {
   engine.drainPending("docs");
   engine.runMaintenanceSweep();
   assert.ok(engine.collectionMetrics("docs"));
+  assert.match(engine.collectionMetricsOpenMetrics("docs"), /# EOF/);
+  assert.match(engine.processMetricsOpenMetrics(), /# EOF/);
   assert.ok(engine.processMetrics());
   assert.ok(engine.searchStats("docs", { vector: [1, 0, 0, 0], limit: 2 }));
   engine.resetMetrics("docs");

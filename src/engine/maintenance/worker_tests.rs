@@ -9,7 +9,7 @@ fn job_queue_routing_matches_class() {
     assert!(!MaintenanceJob::Compact("c".to_string()).is_priority());
     assert_eq!(
         MaintenanceJob::Build("c".to_string()).inflight_key(),
-        "c".to_string()
+        "build:c".to_string()
     );
     assert_eq!(
         MaintenanceJob::Compact("c".to_string()).inflight_key(),
@@ -19,6 +19,17 @@ fn job_queue_routing_matches_class() {
         MaintenanceJob::Checkpoint("c".to_string()).collection(),
         "c"
     );
+}
+
+#[test]
+fn queue_classification_does_not_depend_on_collection_names() {
+    let keys = HashSet::from([
+        "build:c".to_string(),
+        "checkpoint:c".to_string(),
+        "compact:checkpoint:c".to_string(),
+        "drain:c".to_string(),
+    ]);
+    assert_eq!(super::count_maintenance_kinds(&keys), (1, 1, 1, 1));
 }
 
 #[test]

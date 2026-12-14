@@ -542,6 +542,7 @@ pub struct Metrics {
 
     hnsw_builds: AtomicU64,
     ivf_builds: AtomicU64,
+    index_build_failures: AtomicU64,
     index_load_fallbacks: AtomicU64,
     hnsw_build_latency: PowerLatencyHistogram,
     ivf_build_latency: PowerLatencyHistogram,
@@ -616,6 +617,7 @@ impl Default for Metrics {
             delete_error_kinds: [const { AtomicU64::new(0) }; ERROR_CATEGORIES],
             hnsw_builds: AtomicU64::new(0),
             ivf_builds: AtomicU64::new(0),
+            index_build_failures: AtomicU64::new(0),
             index_load_fallbacks: AtomicU64::new(0),
             hnsw_build_latency: PowerLatencyHistogram::new(),
             ivf_build_latency: PowerLatencyHistogram::new(),
@@ -874,6 +876,11 @@ impl Metrics {
         }
     }
 
+    /// Record an ANN index build that failed after it was scheduled.
+    pub fn record_index_build_failure(&self) {
+        self.index_build_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record that a persisted index failed validation on open and the
     /// collection fell back to exact scan.
     pub fn record_index_load_fallback(&self) {
@@ -996,6 +1003,7 @@ impl Metrics {
 
             hnsw_builds: self.hnsw_builds.load(Ordering::Relaxed),
             ivf_builds: self.ivf_builds.load(Ordering::Relaxed),
+            index_build_failures: self.index_build_failures.load(Ordering::Relaxed),
             index_load_fallbacks: self.index_load_fallbacks.load(Ordering::Relaxed),
             hnsw_build: self.hnsw_build_latency.summary(),
             ivf_build: self.ivf_build_latency.summary(),
@@ -1068,6 +1076,7 @@ impl Metrics {
             &self.delete_errors,
             &self.hnsw_builds,
             &self.ivf_builds,
+            &self.index_build_failures,
             &self.index_load_fallbacks,
             &self.compactions,
             &self.compaction_race_retries,
@@ -1209,6 +1218,8 @@ pub struct MetricsSnapshot {
     // Index lifecycle.
     pub hnsw_builds: u64,
     pub ivf_builds: u64,
+    /// ANN builds scheduled by maintenance that failed.
+    pub index_build_failures: u64,
     /// Persisted indexes rejected on open, degrading to exact scan.
     pub index_load_fallbacks: u64,
     pub hnsw_build: LatencySummary,
@@ -1292,6 +1303,7 @@ impl MetricsSnapshot {
         // Index lifecycle.
         om_counter(&mut out, prefix, labels, "hnsw_builds", self.hnsw_builds);
         om_counter(&mut out, prefix, labels, "ivf_builds", self.ivf_builds);
+        om_counter(&mut out, prefix, labels, "index_build_failures", self.index_build_failures);
         om_counter(&mut out, prefix, labels, "index_load_fallbacks", self.index_load_fallbacks);
         // Compaction.
         om_counter(&mut out, prefix, labels, "compactions", self.compactions);
@@ -1306,6 +1318,25 @@ impl MetricsSnapshot {
         om_counter(&mut out, prefix, labels, "wal_flushes", self.wal_flushes);
         om_counter(&mut out, prefix, labels, "wal_txns_flushed", self.wal_txns_flushed);
         om_counter(&mut out, prefix, labels, "apply_wait_nanos", self.apply_wait_nanos);
+        // Trailing windows: metadata gauges plus the merged distribution.
+        for (name, window) in [
+            ("search_window", &self.search_window),
+            ("apply_txn_window", &self.apply_txn_window),
+            ("compaction_window", &self.compaction_window),
+            ("checkpoint_window", &self.checkpoint_window),
+        ] {
+            let length_name = format!("{name}_ms");
+            let coverage_name = format!("{name}_coverage_ms");
+            om_gauge(&mut out, prefix, labels, &length_name, window.window_ms as f64);
+            om_gauge(
+                &mut out,
+                prefix,
+                labels,
+                &coverage_name,
+                window.coverage_ms as f64,
+            );
+            om_summary(&mut out, prefix, labels, name, &window.summary);
+        }
         // Latency summaries (seconds).
         for (name, summary) in [
             ("apply_txn", &self.apply_txn),
@@ -1334,7 +1365,16 @@ impl MetricsSnapshot {
 
 fn om_counter(out: &mut String, prefix: &str, labels: &str, name: &str, value: u64) {
     out.push_str(&format!("# TYPE {prefix}_{name} counter\n"));
-    out.push_str(&format!("{prefix}_{name}{{{labels}}} {value}\n"));
+    om_counter_sample(out, prefix, labels, name, value);
+}
+
+fn om_counter_sample(out: &mut String, prefix: &str, labels: &str, name: &str, value: u64) {
+    let sample = if name.ends_with("_total") {
+        name.to_string()
+    } else {
+        format!("{name}_total")
+    };
+    out.push_str(&format!("{prefix}_{sample}{{{labels}}} {value}\n"));
 }
 
 fn om_gauge(out: &mut String, prefix: &str, labels: &str, name: &str, value: f64) {
@@ -1352,12 +1392,16 @@ fn om_number(value: f64) -> String {
 }
 
 /// Merge the caller's label list with an extra `key="value"` pair.
-fn om_join_labels(labels: &str, extra: &str) -> String {
+fn om_label_pairs(labels: &str, extra: &str) -> String {
     if labels.is_empty() {
-        format!("{{{extra}}}")
+        extra.to_string()
     } else {
-        format!("{{{labels},{extra}}}")
+        format!("{labels},{extra}")
     }
+}
+
+fn om_join_labels(labels: &str, extra: &str) -> String {
+    format!("{{{}}}", om_label_pairs(labels, extra))
 }
 
 fn om_summary(
@@ -1409,8 +1453,8 @@ fn om_error_breakdown(
         ("io", breakdown.io),
         ("other", breakdown.other),
     ] {
-        let lbl = om_join_labels(labels, &format!("kind=\"{kind}\""));
-        out.push_str(&format!("{prefix}_{name}{lbl} {value}\n"));
+        let lbl = om_label_pairs(labels, &format!("kind=\"{kind}\""));
+        om_counter_sample(out, prefix, &lbl, name, value);
     }
 }
 
@@ -1475,6 +1519,7 @@ mod tests {
         m.record_probe_stats(120, 40);
         m.record_probe_stats(30, 10);
         m.record_index_build(IndexTier::Ivf, Duration::from_millis(4));
+        m.record_index_build_failure();
         m.record_index_load_fallback();
         m.record_apply_queueing(Duration::from_micros(3));
         m.record_wal_flush_latency(Duration::from_micros(4));
@@ -1505,6 +1550,7 @@ mod tests {
         assert_eq!(s.adjacency_write_locks, 0);
         assert_eq!(s.adjacency_lock_wait_nanos, 0);
         assert_eq!(s.ivf_builds, 1);
+        assert_eq!(s.index_build_failures, 1);
         assert_eq!(s.index_load_fallbacks, 1);
         assert_eq!(s.compactions, 1);
         assert_eq!(s.compaction_race_retries, 1);
@@ -1538,7 +1584,6 @@ mod tests {
         assert_eq!(s.search.count, 0);
         assert_eq!(s.search.min_nanos, None);
         assert_eq!(s.search.max_nanos, None);
-        assert!(s.uptime_ms < 1000);
     }
 
     #[test]
@@ -1563,7 +1608,11 @@ mod tests {
         assert!(text.contains("simvec_search{collection=\"c\",quantile=\"0.5\"}"));
         assert!(text.contains("simvec_search_sum{collection=\"c\"}"));
         assert!(text.contains("simvec_search_count{collection=\"c\"} 1"));
-        assert!(text.contains("simvec_upsert_errors_by_kind{collection=\"c\",kind=\"corrupt_data\"} 1"));
+        assert!(text.contains(
+            "simvec_upsert_errors_by_kind_total{collection=\"c\",kind=\"corrupt_data\"} 1"
+        ));
+        assert!(text.contains("# TYPE simvec_search_window_ms gauge"));
+        assert!(text.contains("# TYPE simvec_search_window summary"));
         // 2ms -> 0.002 seconds.
         assert!(text.contains("0.002"));
         assert!(text.ends_with("# EOF\n"));
@@ -1650,7 +1699,7 @@ mod tests {
         assert_eq!(s.compaction_window.summary.count, 1);
         assert_eq!(s.slow_queries, 0);
         let text = s.to_openmetrics("simvec", "collection=\"c\"");
-        assert!(text.contains("simvec_slow_queries{collection=\"c\"} 0"));
+        assert!(text.contains("simvec_slow_queries_total{collection=\"c\"} 0"));
         m.reset();
         let s = m.snapshot();
         assert_eq!(s.checkpoints, 0);

@@ -70,12 +70,18 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("compact <collection>", "reclaim tombstoned slots"),
     ("drain_pending <collection>", "drain pending HNSW slots"),
     ("bulk_loading <collection> on|off", "open or close the bulk-load window"),
-    ("metrics <collection>", "print the collection metrics snapshot"),
+    (
+        "metrics <collection> [--openmetrics]",
+        "print the collection metrics snapshot as JSON or OpenMetrics text",
+    ),
     (
         "reset_metrics <collection>",
         "zero the collection metrics and restart its stats window",
     ),
-    ("process_metrics", "print engine-level process metrics"),
+    (
+        "process_metrics [--openmetrics]",
+        "print engine-level process metrics as JSON or OpenMetrics text",
+    ),
     (
         "maintenance_status <collection>",
         "print per-segment durability and the last maintenance failure",
@@ -760,8 +766,22 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
             output.print_bool(enabled)
         }
         "metrics" => {
-            require(args, 1, 1, "metrics <collection>")?;
-            output.print_json(&engine.collection_metrics(&args[0])?)
+            require(args, 1, 2, "metrics <collection> [--openmetrics]")?;
+            let metrics = engine.collection_metrics(&args[0])?;
+            match args.get(1).map(String::as_str) {
+                None => output.print_json(&metrics),
+                Some("--openmetrics") => {
+                    let label = format!(
+                        "collection={}",
+                        serde_json::to_string(&args[0])
+                            .map_err(|err| CliError::json(command, err))?
+                    );
+                    output.print_line(&metrics.to_openmetrics("simvec", &label))
+                }
+                Some(other) => Err(CliError::usage(format!(
+                    "{command}: unexpected argument {other:?}"
+                ))),
+            }
         }
         "reset_metrics" => {
             require(args, 1, 1, "reset_metrics <collection>")?;
@@ -769,8 +789,17 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
             output.print_json(&json!({ "reset": args[0] }))
         }
         "process_metrics" => {
-            require(args, 0, 0, "process_metrics")?;
-            output.print_json(&engine.process_metrics())
+            require(args, 0, 1, "process_metrics [--openmetrics]")?;
+            let metrics = engine.process_metrics();
+            match args.get(0).map(String::as_str) {
+                None => output.print_json(&metrics),
+                Some("--openmetrics") => {
+                    output.print_line(&metrics.to_openmetrics("simvec", ""))
+                }
+                Some(other) => Err(CliError::usage(format!(
+                    "{command}: unexpected argument {other:?}"
+                ))),
+            }
         }
         "maintenance_status" => {
             require(args, 1, 1, "maintenance_status <collection>")?;

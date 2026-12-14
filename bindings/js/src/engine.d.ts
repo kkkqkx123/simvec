@@ -97,6 +97,9 @@ export declare class Engine {
   compact(collection: string): number;
   drainPending(collection: string): void;
   collectionMetrics(collection: string): JsonObject;
+  collectionMetricsOpenMetrics(collection: string): string;
+  processMetrics(): JsonObject;
+  processMetricsOpenMetrics(): string;
   maintenanceStatus(collection: string): JsonObject;
   runMaintenanceSweep(): void;
   promoteTempCollection(live: string, temp: string, backupSuffix: string): void;

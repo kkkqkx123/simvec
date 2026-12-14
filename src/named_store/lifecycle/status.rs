@@ -16,7 +16,11 @@ impl NamedStore {
             std::sync::atomic::Ordering::Relaxed,
         );
         let mut inner = self.inner.lock();
-        self.checkpoint_from_locked(&mut inner)
+        let result = self.checkpoint_from_locked(&mut inner);
+        if result.is_ok() {
+            self.metrics().record_checkpoint(started.elapsed());
+        }
+        result
     }
 
     /// Whether the WAL has grown past the checkpoint threshold.
@@ -85,6 +89,7 @@ impl NamedStore {
         }
         let ann = self.ann.load();
         for (name, index) in ann.iter() {
+            let build_started = std::time::Instant::now();
             let Some((space_idx, dim, dtype, qparams)) = self.vector_access_params(name) else {
                 continue;
             };
@@ -105,7 +110,10 @@ impl NamedStore {
                     slots.push(slot as u32);
                 }
             }
-            index.rebuild_from_access(&slots, &access)?;
+            if index.rebuild_from_access(&slots, &access)? {
+                self.metrics()
+                    .record_index_build(crate::metrics::IndexTier::Hnsw, build_started.elapsed());
+            }
         }
         Ok(())
     }

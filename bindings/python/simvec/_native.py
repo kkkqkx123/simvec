@@ -225,6 +225,10 @@ try:
     _lib.simvec_collection_reset_metrics.restype = ctypes.c_int
     _lib.simvec_collection_search_stats.argtypes = [_engine_p, _c_str, _c_str, _c_out_str]
     _lib.simvec_collection_search_stats.restype = ctypes.c_int
+    _lib.simvec_collection_metrics_openmetrics.argtypes = [_engine_p, _c_str, _c_out_str]
+    _lib.simvec_collection_metrics_openmetrics.restype = ctypes.c_int
+    _lib.simvec_process_metrics_openmetrics.argtypes = [_engine_p, _c_out_str]
+    _lib.simvec_process_metrics_openmetrics.restype = ctypes.c_int
 except AttributeError:
     # Older shared library without the observability extensions.
     pass

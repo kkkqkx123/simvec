@@ -5,6 +5,7 @@ use super::*;
 impl KindStore {
     pub fn compact(&self) -> Result<u64> {
         self.ensure_not_poisoned()?;
+        let started = std::time::Instant::now();
         let _gate = self.gate.lock();
         let mut inner = self.inner.lock();
         let reclaimed = (inner.points.len() as u64).saturating_sub(inner.live_count);
@@ -113,6 +114,7 @@ impl KindStore {
         old_generation.retire()?;
         self.generation_poisoned
             .store(false, std::sync::atomic::Ordering::Release);
+        self.metrics().record_compaction(started.elapsed());
         Ok(reclaimed)
     }
 

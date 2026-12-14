@@ -9,7 +9,8 @@ impl MemoryEngine {
     pub fn upsert(&self, collection: &str, point: VectorPoint) -> Result<()> {
         let started = op_start();
         self.with_collection_mut(collection, |c| {
-            validate_point(&c.config, &point)?;
+            validate_point(&c.config, &point)
+                .inspect_err(|e| c.metrics.record_upsert_error_kind(e.category()))?;
             if c.config.soft_bytes.is_some() || c.config.max_bytes.is_some() {
                 let per_point = c.config.vector_size as u64 * 4 + 1024;
                 let grows = !c.points.contains_key(&point.id);
@@ -32,22 +33,26 @@ impl MemoryEngine {
                 }
                 if let Some(hard) = c.config.max_bytes {
                     if projected > hard {
-                        return Err(VectorSearchError::InsufficientSpace {
+                        let error = VectorSearchError::InsufficientSpace {
                             operation: format!("upsert into {collection}"),
                             needed: projected,
                             available: hard,
-                        });
+                        };
+                        c.metrics.record_upsert_error_kind(error.category());
+                        return Err(error);
                     }
                 }
             }
             if let Some(cap) = c.config.max_points {
                 let grows = !c.points.contains_key(&point.id);
                 if grows && c.points.len() as u64 >= cap {
-                    return Err(VectorSearchError::CapacityExceeded {
+                    let error = VectorSearchError::CapacityExceeded {
                         collection: collection.to_string(),
                         max_points: cap,
                         requested: c.points.len() as u64 + 1,
-                    });
+                    };
+                    c.metrics.record_upsert_error_kind(error.category());
+                    return Err(error);
                 }
             }
             c.points.insert(point.id.clone(), point);
@@ -104,7 +109,9 @@ impl MemoryEngine {
         self.with_collection_mut(collection, |c| {
             let mut doomed = Vec::new();
             for (id, point) in &c.points {
-                if crate::filter::matches(filter, id, point.payload.as_ref())? {
+                let matched = crate::filter::matches(filter, id, point.payload.as_ref())
+                    .inspect_err(|e| c.metrics.record_delete_error_kind(e.category()))?;
+                if matched {
                     doomed.push(id.clone());
                 }
             }
@@ -136,20 +143,26 @@ impl MemoryEngine {
         let started = op_start();
         self.with_collection(collection, |c| {
             if query.primary_vector().len() != c.config.vector_size {
-                return Err(VectorSearchError::InvalidVectorDimension {
+                let error = VectorSearchError::InvalidVectorDimension {
                     expected: c.config.vector_size,
                     actual: query.primary_vector().len(),
-                });
+                };
+                c.metrics.record_search_error_kind(error.category());
+                return Err(error);
             }
             for (idx, v) in query.primary_vector().iter().enumerate() {
                 if !v.is_finite() {
-                    return Err(VectorSearchError::NonFiniteElement(idx));
+                    let error = VectorSearchError::NonFiniteElement(idx);
+                    c.metrics.record_search_error_kind(error.category());
+                    return Err(error);
                 }
             }
             let mut scored: Vec<SearchResult> = Vec::new();
             for point in c.points.values() {
                 if let Some(filter) = &query.filter {
-                    if !crate::filter::matches(filter, &point.id, point.payload.as_ref())? {
+                    let matched = crate::filter::matches(filter, &point.id, point.payload.as_ref())
+                        .inspect_err(|e| c.metrics.record_search_error_kind(e.category()))?;
+                    if !matched {
                         continue;
                     }
                 }

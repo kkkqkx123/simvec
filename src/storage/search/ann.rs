@@ -335,8 +335,12 @@ impl CollectionStore {
             || results.len() >= wanted
             || ef >= snap.hnsw_segments[0].graph.node_count()
         {
-            self.metrics
-                .record_search(SearchPath::Hnsw, true, query.effective_limit(), started.elapsed());
+            self.metrics.record_search(
+                SearchPath::Hnsw,
+                query.filter.is_some(),
+                query.effective_limit(),
+                started.elapsed(),
+            );
             return Ok(results);
         }
         // Short filtered result: resume every segment from its discarded
@@ -378,8 +382,12 @@ impl CollectionStore {
             );
         }
         if results.len() >= wanted || ef >= snap.hnsw_segments[0].graph.node_count() {
-            self.metrics
-                .record_search(SearchPath::Hnsw, true, query.effective_limit(), started.elapsed());
+            self.metrics.record_search(
+                SearchPath::Hnsw,
+                query.filter.is_some(),
+                query.effective_limit(),
+                started.elapsed(),
+            );
             return Ok(results);
         }
         ef = (ef * 2).min(snap.hnsw_segments[0].graph.node_count().max(1));
@@ -414,8 +422,12 @@ impl CollectionStore {
                     .unwrap_or(0.0),
             );
         }
-        self.metrics
-            .record_search(SearchPath::Hnsw, true, query.effective_limit(), started.elapsed());
+        self.metrics.record_search(
+            SearchPath::Hnsw,
+            query.filter.is_some(),
+            query.effective_limit(),
+            started.elapsed(),
+        );
         Ok(results)
     }
 

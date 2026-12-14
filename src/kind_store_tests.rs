@@ -32,6 +32,23 @@ fn multi_point(id: &str, vectors: Vec<Vec<f32>>) -> VectorPoint {
 }
 
 #[test]
+fn kind_checkpoint_records_metrics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("kb");
+    let storage = crate::types::StorageConfig::default();
+    let store = KindStore::create(&dir, "kb", &sparse_config(), &storage).unwrap();
+    store
+        .upsert_batch(&[sparse_point("p1", &[(1, 1.0), (2, 2.0)])])
+        .unwrap();
+    store.metrics().reset();
+
+    store.checkpoint().unwrap();
+    let snapshot = store.metrics().snapshot();
+    assert_eq!(snapshot.checkpoints, 1);
+    assert_eq!(snapshot.checkpoint_window.summary.count, 1);
+}
+
+#[test]
 fn kind_configs_validate() {
     let mut config = sparse_config();
     config.distance = DistanceMetric::Euclid;

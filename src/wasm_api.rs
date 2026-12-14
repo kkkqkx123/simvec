@@ -477,6 +477,22 @@ impl WasmEngine {
         serde_json::to_string(&snapshot).map_err(err_to_js)
     }
 
+    /// One collection's metrics as OpenMetrics text.
+    pub fn collection_metrics_openmetrics(&self, collection: &str) -> Result<String, JsValue> {
+        let snapshot = self
+            .inner
+            .collection_metrics(collection)
+            .map_err(engine_err_to_js)?;
+        let label = format!("collection={}", serde_json::to_string(collection).unwrap());
+        Ok(snapshot.to_openmetrics("simvec", &label))
+    }
+
+    /// Engine-level process gauges as OpenMetrics text. OS fields are absent
+    /// in the memory form.
+    pub fn process_metrics_openmetrics(&self) -> Result<String, JsValue> {
+        Ok(crate::types::ProcessMetrics::default().to_openmetrics("simvec", ""))
+    }
+
     /// Zero a collection's operational metrics and restart its stats window.
     pub fn reset_metrics(&self, collection: &str) -> Result<(), JsValue> {
         self.inner

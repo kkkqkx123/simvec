@@ -94,6 +94,9 @@ class EngineSmokeTest {
             assertEquals(2L, numberOf(engine.collectionInfo("docs"), "vector_count"));
             assertEquals(4L, numberOf(engine.collectionConfig("docs"), "vector_size"));
             assertNotNull(engine.collectionMetrics("docs"));
+            assertTrue(engine.collectionMetricsOpenMetrics("docs")
+                    .contains("# TYPE simvec_search_total counter"));
+            assertTrue(engine.processMetricsOpenMetrics().contains("# EOF"));
             assertNotNull(engine.processMetrics());
             assertNotNull(engine.searchStats("docs", Map.of("vector", List.of(1, 0, 0, 0), "limit", 2)));
             engine.resetMetrics("docs");

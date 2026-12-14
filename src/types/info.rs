@@ -308,7 +308,7 @@ pub struct ProcessMetrics {
     /// Maintenance jobs queued or running, deduplicated by job key.
     #[serde(default)]
     pub maintenance_jobs_pending: u64,
-    /// Queued or running index builds (historical bare-name queue keys).
+    /// Queued or running index builds (`build:` queue keys).
     #[serde(default)]
     pub maintenance_pending_build: u64,
     /// Queued or running WAL checkpoints.

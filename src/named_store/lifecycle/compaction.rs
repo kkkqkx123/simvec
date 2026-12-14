@@ -33,6 +33,7 @@ impl NamedStore {
     /// derived indexes.
     pub fn compact(&self) -> Result<u64> {
         self.ensure_not_poisoned()?;
+        let started = std::time::Instant::now();
         let _gate = self.gate.lock();
         // Plan: copy the serving slot table, then release `inner` so readers
         // keep being served for the whole staging pass.
@@ -166,6 +167,7 @@ impl NamedStore {
         old_generation.retire()?;
         self.generation_poisoned
             .store(false, std::sync::atomic::Ordering::Release);
+        self.metrics().record_compaction(started.elapsed());
         Ok(reclaimed)
     }
     /// Build the data files, postings, payload indexes and snapshot of a

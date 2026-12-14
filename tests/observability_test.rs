@@ -104,6 +104,51 @@ fn trailing_windows_track_recent_searches() {
 }
 
 #[test]
+fn named_fused_search_stats_count_one_query() {
+    use simvec::types::{IndexConfig, VectorData, VectorSpaceConfig};
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LocalVectorEngine::open(dir.path()).unwrap();
+    let spaces = BTreeMap::from([
+        (
+            "a".to_string(),
+            VectorSpaceConfig::dense(DIM, DistanceMetric::Cosine).with_index(IndexConfig::Flat),
+        ),
+        (
+            "b".to_string(),
+            VectorSpaceConfig::dense(DIM, DistanceMetric::Cosine).with_index(IndexConfig::Flat),
+        ),
+    ]);
+    engine
+        .create_collection("c", &CollectionConfig::with_named(spaces))
+        .unwrap();
+    let points: Vec<VectorPoint> = (0..5u64)
+        .map(|i| {
+            let v = vec![0.1 * i as f32; DIM];
+            VectorPoint::with_named(i, "a", VectorData::dense(v.clone()))
+                .with_named_vector("b", VectorData::dense(v))
+        })
+        .collect();
+    engine.upsert_batch("c", &points).unwrap();
+    engine.reset_collection_metrics("c").unwrap();
+
+    let query = SearchQuery::with_named("a", VectorData::dense(vec![1.0; DIM]), 3)
+        .with_named_vector("b", VectorData::dense(vec![0.5; DIM]));
+    let stats = engine.search_stats("c", &query).unwrap();
+    assert_eq!(stats.path, "exact");
+    assert_eq!(stats.k, 3);
+    assert!(stats.results > 0);
+
+    let snapshot = engine.collection_metrics("c").unwrap();
+    assert_eq!(
+        snapshot.search_total, 1,
+        "a fused query is one query, not one per space plus one fused pass"
+    );
+    assert_eq!(snapshot.search_exact, 1);
+}
+
+#[test]
 fn error_breakdowns_classify_failures() {
     let dir = tempfile::tempdir().unwrap();
     let engine = seeded_engine(&dir.path().join("vec"), 5);
@@ -199,6 +244,12 @@ fn named_ann_queries_attribute_to_the_hnsw_path() {
     let status = engine.maintenance_status("c").unwrap();
     let space = status.by_space.get("v").expect("dense space status");
     assert!(space.ann_trained, "compact must publish the graph: {space:?}");
+    let snapshot = engine.collection_metrics("c").unwrap();
+    assert!(snapshot.compactions >= 1, "named compaction must be counted");
+    assert!(
+        snapshot.hnsw_builds >= 1,
+        "a published named graph must have a recorded build"
+    );
 
     let query = SearchQuery::with_named("v", VectorData::dense(vec![1.0; DIM]), 5);
     let stats = engine.search_stats("c", &query).unwrap();

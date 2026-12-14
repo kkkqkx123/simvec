@@ -171,3 +171,20 @@ fn memory_collection_metrics_are_recorded() {
     assert_eq!(snapshot.search_exact, 1);
     assert_eq!(snapshot.search.count, 1);
 }
+
+#[test]
+fn memory_collection_metrics_record_failures() {
+    let engine = engine_with_points();
+    assert!(engine
+        .upsert("docs", VectorPoint::new("bad", vec![1.0]))
+        .is_err());
+    assert!(engine
+        .search("docs", &SearchQuery::new(vec![1.0], 2))
+        .is_err());
+
+    let snapshot = engine.collection_metrics("docs").unwrap();
+    assert_eq!(snapshot.upsert_errors, 1);
+    assert_eq!(snapshot.upsert_errors_by_kind.invalid_config, 1);
+    assert_eq!(snapshot.search_errors, 1);
+    assert_eq!(snapshot.search_errors_by_kind.invalid_config, 1);
+}

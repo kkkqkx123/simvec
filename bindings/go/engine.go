@@ -1367,6 +1367,38 @@ func (e *Engine) ProcessMetrics() (map[string]any, error) {
 	return metrics, nil
 }
 
+// CollectionMetricsOpenMetrics renders one collection's metrics as
+// OpenMetrics text.
+func (e *Engine) CollectionMetricsOpenMetrics(collection string) (string, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.handle == nil {
+		return "", newError(CodeMisuse, "engine is closed")
+	}
+	cCollection := cString(collection)
+	defer C.free(unsafe.Pointer(cCollection))
+	var out *C.char
+	if err := e.fail(C.simvec_collection_metrics_openmetrics(e.handle, cCollection, &out)); err != nil {
+		return "", err
+	}
+	return takeString(out), nil
+}
+
+// ProcessMetricsOpenMetrics renders engine-level process metrics as
+// OpenMetrics text.
+func (e *Engine) ProcessMetricsOpenMetrics() (string, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.handle == nil {
+		return "", newError(CodeMisuse, "engine is closed")
+	}
+	var out *C.char
+	if err := e.fail(C.simvec_process_metrics_openmetrics(e.handle, &out)); err != nil {
+		return "", err
+	}
+	return takeString(out), nil
+}
+
 // ResetMetrics zeroes a collection's operational metrics and restarts its
 // stats window.
 func (e *Engine) ResetMetrics(collection string) error {

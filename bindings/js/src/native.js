@@ -175,6 +175,11 @@ const DEFINITIONS = {
     arguments: ["pointer", "string", "string", "pointer"],
     return: "int32",
   },
+  simvec_collection_metrics_openmetrics: {
+    arguments: ["pointer", "string", "pointer"],
+    return: "int32",
+  },
+  simvec_process_metrics_openmetrics: { arguments: ["pointer", "pointer"], return: "int32" },
   simvec_run_maintenance_sweep: { arguments: ["pointer"], return: "int32" },
   simvec_promote_temp_collection: {
     arguments: ["pointer", "string", "string", "string"],

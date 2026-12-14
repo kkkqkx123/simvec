@@ -293,7 +293,7 @@ impl NamedStore {
     /// Exact-scan search. A query with multiple named targets fuses their
     /// per-space rankings with reciprocal rank fusion.
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchResult>> {
-        self.search_impl(query, &mut None)
+        self.search_impl(query, &mut None, true)
     }
 
     /// Like [`Self::search`], but also reports how the query executed.
@@ -306,7 +306,7 @@ impl NamedStore {
         query: &SearchQuery,
     ) -> Result<(Vec<SearchResult>, crate::metrics::SearchExecStats)> {
         let mut stats = Some(crate::metrics::SearchExecStats::default());
-        let results = self.search_impl(query, &mut stats)?;
+        let results = self.search_impl(query, &mut stats, true)?;
         Ok((results, stats.unwrap_or_default()))
     }
 
@@ -314,11 +314,12 @@ impl NamedStore {
         &self,
         query: &SearchQuery,
         sink: &mut Option<crate::metrics::SearchExecStats>,
+        record_metrics: bool,
     ) -> Result<Vec<SearchResult>> {
         query.validate_nonempty()?;
         query.validate_thresholds()?;
         if query.vectors.len() > 1 {
-            return self.search_fused(query);
+            return self.search_fused(query, sink, record_metrics);
         }
         let started = std::time::Instant::now();
         let (target, data) = query.single_target()?;
@@ -687,12 +688,14 @@ impl NamedStore {
             crate::metrics::SearchPath::Exact
         };
         let elapsed = started.elapsed();
-        self.metrics.record_search(
-            path,
-            query.filter.is_some(),
-            query.effective_limit(),
-            elapsed,
-        );
+        if record_metrics {
+            self.metrics.record_search(
+                path,
+                query.filter.is_some(),
+                query.effective_limit(),
+                elapsed,
+            );
+        }
         if let Some(s) = sink.as_mut() {
             s.path = path.as_str().to_string();
             s.filtered = query.filter.is_some();
@@ -705,14 +708,25 @@ impl NamedStore {
 
     /// Fuse per-space rankings with RRF. Each target shares the query's
     /// filters, paging and payload projection; only the vector target differs.
-    fn search_fused(&self, query: &SearchQuery) -> Result<Vec<SearchResult>> {
+    fn search_fused(
+        &self,
+        query: &SearchQuery,
+        sink: &mut Option<crate::metrics::SearchExecStats>,
+        record_metrics: bool,
+    ) -> Result<Vec<SearchResult>> {
         let started = std::time::Instant::now();
         // Each target is searched independently with its own filter, threshold
         // and per-target candidate budget; only the final paging is applied by
-        // the query-layer fusion of these per-target rankings.
+        // the query-layer fusion of these per-target rankings. Subspace passes
+        // fill their own execution stats but do not record collection metrics:
+        // the fused query is the one query visible to callers.
         let mut rankings: Vec<Vec<SearchResult>> = Vec::with_capacity(query.vectors.len());
-        // RRF/DBSF need candidates beyond the final page: each target gets a
-        // deeper budget, while offset is applied once after fusion.
+        let mut retries = 0u64;
+        let mut visited = 0u64;
+        let mut decoded = 0u64;
+        let mut has_visited = false;
+        let mut has_decoded = false;
+        let mut used_ann = false;
         let limit = query.effective_limit();
         let budget = limit
             .saturating_mul(4)
@@ -726,17 +740,47 @@ impl NamedStore {
                 Some(SearchMode::Range { max_results, .. }) => *max_results = Some(budget),
                 None => single.limit = budget,
             }
-            rankings.push(self.search(&single)?);
+            let mut sub_stats = Some(crate::metrics::SearchExecStats::default());
+            rankings.push(self.search_impl(&single, &mut sub_stats, false)?);
+            let sub = sub_stats.unwrap_or_default();
+            retries = retries.saturating_add(sub.retries);
+            used_ann |= sub.path == crate::metrics::SearchPath::Hnsw.as_str();
+            if let Some(v) = sub.candidates_visited {
+                has_visited = true;
+                visited = visited.saturating_add(v);
+            }
+            if let Some(d) = sub.candidates_decoded {
+                has_decoded = true;
+                decoded = decoded.saturating_add(d);
+            }
         }
         let config = query.fusion.clone().unwrap_or_default();
         let offset = query.offset.unwrap_or(0);
         let results = crate::types::query::fuse_rankings(rankings, &config, offset, limit);
-        self.metrics.record_search(
-            crate::metrics::SearchPath::Exact,
-            query.filter.is_some(),
-            query.effective_limit(),
-            started.elapsed(),
-        );
+        let elapsed = started.elapsed();
+        let path = if used_ann {
+            crate::metrics::SearchPath::Hnsw
+        } else {
+            crate::metrics::SearchPath::Exact
+        };
+        if record_metrics {
+            self.metrics.record_search(
+                path,
+                query.filter.is_some(),
+                limit,
+                elapsed,
+            );
+        }
+        if let Some(s) = sink.as_mut() {
+            s.path = path.as_str().to_string();
+            s.filtered = query.filter.is_some();
+            s.k = limit;
+            s.results = results.len();
+            s.retries = retries;
+            s.candidates_visited = has_visited.then_some(visited);
+            s.candidates_decoded = has_decoded.then_some(decoded);
+            s.elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+        }
         Ok(results)
     }
 

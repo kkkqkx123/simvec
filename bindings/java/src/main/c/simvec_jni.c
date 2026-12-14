@@ -752,6 +752,27 @@ JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nProcessMetrics(JNIEnv *env, jcl
     return rc;
 }
 
+JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nCollectionMetricsOpenMetrics(
+    JNIEnv *env, jclass cls, jlong handle, jbyteArray collection, jobjectArray out) {
+    (void)cls;
+    ACQUIRE(c_collection, collection);
+    char *s = NULL;
+    int rc = simvec_collection_metrics_openmetrics(to_engine(handle), c_collection, &s);
+    RELEASE(c_collection);
+    emit_bytes(env, out, s);
+    return rc;
+}
+
+JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nProcessMetricsOpenMetrics(JNIEnv *env, jclass cls,
+                                                                          jlong handle,
+                                                                          jobjectArray out) {
+    (void)cls;
+    char *s = NULL;
+    int rc = simvec_process_metrics_openmetrics(to_engine(handle), &s);
+    emit_bytes(env, out, s);
+    return rc;
+}
+
 JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nResetMetrics(JNIEnv *env, jclass cls,
                                                                jlong handle,
                                                                jbyteArray collection) {

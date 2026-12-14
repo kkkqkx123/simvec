@@ -12,7 +12,11 @@ impl KindStore {
             std::sync::atomic::Ordering::Relaxed,
         );
         let mut inner = self.inner.lock();
-        self.checkpoint_from_locked(&mut inner)
+        let result = self.checkpoint_from_locked(&mut inner);
+        if result.is_ok() {
+            self.metrics().record_checkpoint(started.elapsed());
+        }
+        result
     }
 
     /// Whether the WAL has grown past the checkpoint threshold.

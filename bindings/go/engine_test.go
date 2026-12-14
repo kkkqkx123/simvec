@@ -2,6 +2,7 @@ package simvec
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -171,6 +172,14 @@ func TestLifecycle(t *testing.T) {
 	must(t, err)
 	if metrics == nil {
 		t.Fatal("expected collection metrics document")
+	}
+	if text, err := engine.CollectionMetricsOpenMetrics("docs"); err != nil ||
+		!strings.Contains(text, "# TYPE simvec_search_total counter") {
+		t.Fatalf("expected collection OpenMetrics text: %v", err)
+	}
+	if text, err := engine.ProcessMetricsOpenMetrics(); err != nil ||
+		!strings.Contains(text, "# EOF") {
+		t.Fatalf("expected process OpenMetrics text: %v", err)
 	}
 	if proc, err := engine.ProcessMetrics(); err != nil || proc == nil {
 		t.Fatalf("expected process metrics document: %v", err)
