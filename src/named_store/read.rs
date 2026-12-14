@@ -4,9 +4,7 @@ use std::sync::Arc;
 
 use crate::error::{Result, VectorSearchError};
 use crate::filter;
-use crate::types::{
-    PointId, VectorFilter, VectorPoint, VectorSpaceConfig,
-};
+use crate::types::{PointId, VectorFilter, VectorPoint, VectorSpaceConfig};
 
 use super::NamedStore;
 
@@ -19,14 +17,13 @@ impl NamedStore {
             .map(|(name, meta)| {
                 let mut space = match meta.kind {
                     crate::types::VectorKind::Sparse => {
-                        let mut sparse =
-                            VectorSpaceConfig::sparse_typed(
-                                meta.distance,
-                                meta.modifier,
-                                meta.sparse_datatype,
-                            )
-                            .with_sparse_index_type(meta.sparse_index_type)
-                            .with_sparse_dtype_params(meta.sparse_dtype_params);
+                        let mut sparse = VectorSpaceConfig::sparse_typed(
+                            meta.distance,
+                            meta.modifier,
+                            meta.sparse_datatype,
+                        )
+                        .with_sparse_index_type(meta.sparse_index_type)
+                        .with_sparse_dtype_params(meta.sparse_dtype_params);
                         if let Some(threshold) = meta.sparse_full_scan_threshold {
                             sparse = sparse.with_sparse_full_scan_threshold(threshold);
                         }
@@ -287,7 +284,6 @@ impl NamedStore {
         }
         Ok(count)
     }
-
 
     /// Fetch a point by id.
     pub fn get(&self, point_id: &PointId) -> Result<Option<VectorPoint>> {

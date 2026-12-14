@@ -35,7 +35,10 @@ fn cardinality_is_exact_with_mask_and_unknown_without() {
 fn must_not_excludes_indexed_matches() {
     let m = manager();
     let filter = VectorFilter::new().must_not(FilterCondition::match_value("tag", "red"));
-    let mask = m.plan_filter_with_ids(&filter, 4, None).pre_mask.expect("accelerated");
+    let mask = m
+        .plan_filter_with_ids(&filter, 4, None)
+        .pre_mask
+        .expect("accelerated");
     assert!(!mask[0] && mask[1] && !mask[2] && mask[3]);
 }
 
@@ -45,7 +48,10 @@ fn should_unions_indexed_conditions() {
     let mut filter = VectorFilter::new();
     filter = filter.should(FilterCondition::match_value("tag", "red"));
     filter = filter.should(FilterCondition::match_value("tag", "blue"));
-    let mask = m.plan_filter_with_ids(&filter, 4, None).pre_mask.expect("accelerated");
+    let mask = m
+        .plan_filter_with_ids(&filter, 4, None)
+        .pre_mask
+        .expect("accelerated");
     assert!(mask[0] && mask[1] && mask[2] && !mask[3]);
 }
 
@@ -64,7 +70,10 @@ fn min_should_keeps_slots_with_enough_matches() {
             min_count: 2,
         }),
     };
-    let mask = m.plan_filter_with_ids(&filter, 4, None).pre_mask.expect("accelerated");
+    let mask = m
+        .plan_filter_with_ids(&filter, 4, None)
+        .pre_mask
+        .expect("accelerated");
     assert!(!mask[0] && !mask[1] && mask[2] && !mask[3]);
 }
 
@@ -147,7 +156,10 @@ fn text_geo_and_shape_indexes_answer_mixed_filters() {
             "tags",
             ValuesCountCondition::new().gte(1),
         ));
-    let mask = m.plan_filter_with_ids(&filter, 4, None).pre_mask.expect("all indexed");
+    let mask = m
+        .plan_filter_with_ids(&filter, 4, None)
+        .pre_mask
+        .expect("all indexed");
     assert!(mask[0] && !mask[1] && !mask[2] && !mask[3]);
 
     let is_null = m
@@ -213,15 +225,17 @@ fn has_id_combines_with_field_masks() {
     // the directory is authoritative.
     let filter = VectorFilter::new()
         .must(FilterCondition::match_value("tag", "red"))
-        .must(FilterCondition::has_id(vec![PointId::Num(11), PointId::Num(12)]));
+        .must(FilterCondition::has_id(vec![
+            PointId::Num(11),
+            PointId::Num(12),
+        ]));
     let plan = m.plan_filter_with_ids(&filter, 4, Some(&resolve));
     let mask = plan.pre_mask.expect("both accelerated");
     assert!(!mask[0] && !mask[1] && mask[2] && !mask[3]);
     assert_eq!(plan.cardinality, Cardinality::exact(1));
 
     // must_not HasId complements the resolved set.
-    let filter =
-        VectorFilter::new().must_not(FilterCondition::has_id(vec![PointId::Num(10)]));
+    let filter = VectorFilter::new().must_not(FilterCondition::has_id(vec![PointId::Num(10)]));
     let plan = m.plan_filter_with_ids(&filter, 4, Some(&resolve));
     let mask = plan.pre_mask.expect("complement accelerated");
     assert!(!mask[0] && mask[1] && mask[2] && mask[3]);
@@ -329,8 +343,10 @@ fn bool_index_matches_evaluator_across_forms() {
     assert!(!mask[0] && mask[1] && !mask[2] && !mask[3] && !mask[4] && !mask[5]);
     let mask = m
         .plan_filter_with_ids(
-            &VectorFilter::new()
-                .must(FilterCondition::match_any("active", vec![json!(true), json!("false")])),
+            &VectorFilter::new().must(FilterCondition::match_any(
+                "active",
+                vec![json!(true), json!("false")],
+            )),
             6,
             None,
         )
@@ -353,7 +369,19 @@ fn bool_index_matches_evaluator_across_forms() {
             .pre_mask
             .expect("indexed");
         for slot in 0..6u32 {
-            let payload = (slot < 5).then(|| Payload::from([("active".to_string(), [json!(true), json!(false), json!("true"), json!("false"), json!([true, "false"])][slot as usize].clone())]));
+            let payload = (slot < 5).then(|| {
+                Payload::from([(
+                    "active".to_string(),
+                    [
+                        json!(true),
+                        json!(false),
+                        json!("true"),
+                        json!("false"),
+                        json!([true, "false"]),
+                    ][slot as usize]
+                        .clone(),
+                )])
+            });
             let id = PointId::Num(slot as u64);
             let expected = crate::filter::matches(&filter, &id, payload.as_ref()).unwrap();
             assert_eq!(mask[slot as usize], expected, "slot {slot} for {query:?}");
@@ -413,8 +441,14 @@ fn typed_indexes_agree_with_evaluator() {
     m.declare("at", PayloadSchemaType::Datetime, 6).unwrap();
     m.declare("trace", PayloadSchemaType::Uuid, 6).unwrap();
     let stored = [
-        ("2024-01-10T00:00:00Z", "550e8400-e29b-41d4-a716-446655440000"),
-        ("2024-06-15T12:00:00Z", "6BA7B810-9DAD-11D1-80B4-00C04FD430C8"),
+        (
+            "2024-01-10T00:00:00Z",
+            "550e8400-e29b-41d4-a716-446655440000",
+        ),
+        (
+            "2024-06-15T12:00:00Z",
+            "6BA7B810-9DAD-11D1-80B4-00C04FD430C8",
+        ),
         ("not a date", "not a uuid"),
     ];
     for (slot, (at, trace)) in stored.iter().enumerate() {
@@ -442,15 +476,17 @@ fn typed_indexes_agree_with_evaluator() {
         )),
     ];
     for filter in &queries {
-        let mask = m.plan_filter_with_ids(filter, 6, None).pre_mask.expect("indexed");
+        let mask = m
+            .plan_filter_with_ids(filter, 6, None)
+            .pre_mask
+            .expect("indexed");
         for (slot, (at, trace)) in stored.iter().enumerate() {
             let payload = Payload::from([
                 ("at".to_string(), json!(at)),
                 ("trace".to_string(), json!(trace)),
             ]);
             let expected =
-                crate::filter::matches(filter, &PointId::Num(slot as u64), Some(&payload))
-                    .unwrap();
+                crate::filter::matches(filter, &PointId::Num(slot as u64), Some(&payload)).unwrap();
             // One-sided agreement: normalization may admit extra candidates
             // (a differently-spelled but equal instant/id), which the full
             // filter removes; it must never drop a true match.
@@ -463,14 +499,26 @@ fn typed_indexes_agree_with_evaluator() {
         "at",
         RangeCondition::new().gte(10.0),
     ));
-    assert!(m.plan_filter_with_ids(&numeric_on_datetime, 6, None).pre_mask.is_none());
-    let plain_on_uuid = VectorFilter::new()
-        .must(FilterCondition::match_value("trace", "not a uuid"));
-    assert!(m.plan_filter_with_ids(&plain_on_uuid, 6, None).pre_mask.is_none());
+    assert!(m
+        .plan_filter_with_ids(&numeric_on_datetime, 6, None)
+        .pre_mask
+        .is_none());
+    let plain_on_uuid =
+        VectorFilter::new().must(FilterCondition::match_value("trace", "not a uuid"));
+    assert!(m
+        .plan_filter_with_ids(&plain_on_uuid, 6, None)
+        .pre_mask
+        .is_none());
     // A foreign-typed bound degrades coverage instead of claiming exactness.
     let partial = VectorFilter::new()
-        .must(FilterCondition::match_value("trace", "550e8400-e29b-41d4-a716-446655440000"))
-        .must(FilterCondition::range("at", RangeCondition::new().gte(10.0)));
+        .must(FilterCondition::match_value(
+            "trace",
+            "550e8400-e29b-41d4-a716-446655440000",
+        ))
+        .must(FilterCondition::range(
+            "at",
+            RangeCondition::new().gte(10.0),
+        ));
     let plan = m.plan_filter_with_ids(&partial, 6, None);
     assert!(plan.pre_mask.is_some());
     assert_ne!(plan.cardinality.min, plan.cardinality.max);

@@ -28,9 +28,7 @@ use super::segment_ivf;
 use super::segments;
 use super::CollectionStore;
 use crate::error::Result;
-use crate::types::{
-    HnswConfig, IndexConfig, IndexInfo, IndexKind, IvfConfig, QuantizationConfig,
-};
+use crate::types::{HnswConfig, IndexConfig, IndexInfo, IndexKind, IvfConfig, QuantizationConfig};
 
 mod hnsw;
 mod ivf;

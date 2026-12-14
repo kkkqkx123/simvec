@@ -83,8 +83,8 @@ use memmap2::Mmap;
 use parking_lot::{Mutex, RwLock};
 
 pub(crate) use generation::{CollectionLock, Generation};
-pub(crate) use meta::Meta;
 pub(crate) use inner::StoreInner;
+pub(crate) use meta::Meta;
 pub(crate) use payload_index::PayloadIndexManager;
 pub(crate) use segment_payloads::SegmentPayloadStore;
 pub use snapshot::{restore_snapshot, verify_snapshot, SnapshotInfo};
@@ -415,8 +415,7 @@ impl CollectionStore {
 
     /// Maintenance failures observed on this handle.
     pub fn maintenance_error_count(&self) -> u64 {
-        self.maintenance_error_count
-            .load(AtomicOrdering::Relaxed)
+        self.maintenance_error_count.load(AtomicOrdering::Relaxed)
     }
 
     /// Unix millis of the last maintenance failure, 0 when none observed.
@@ -466,9 +465,7 @@ impl CollectionStore {
             wal_bytes: self.wal.appended_bytes(),
             gate_wait_ms: self.last_gate_wait_us.load(AtomicOrdering::Relaxed) / 1000,
             error,
-            maintenance_error_count: self
-                .maintenance_error_count
-                .load(AtomicOrdering::Relaxed),
+            maintenance_error_count: self.maintenance_error_count.load(AtomicOrdering::Relaxed),
             last_maintenance_error_unix_ms: self
                 .last_maintenance_error_unix_ms
                 .load(AtomicOrdering::Relaxed),
@@ -573,9 +570,7 @@ impl CollectionStore {
                 .quantization_config
                 .as_ref()
                 .and_then(|config| config.memory_placement())
-                .map_or(vector_cached, |placement| {
-                    placement.populate_on_open()
-                });
+                .map_or(vector_cached, |placement| placement.populate_on_open());
             (vector_cached, quant_cached)
         };
         if !vector_cached && !quant_cached {

@@ -278,18 +278,16 @@ impl LocalVectorEngine {
                     elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
                 })
             }
-            SpaceHandle::Dense(store) => {
-                match store.search_with_stats(query) {
-                    Ok((results, mut stats)) => {
-                        stats.results = results.len();
-                        Ok(stats)
-                    }
-                    Err(e) => {
-                        store.metrics().record_search_error_kind(e.category());
-                        Err(e)
-                    }
+            SpaceHandle::Dense(store) => match store.search_with_stats(query) {
+                Ok((results, mut stats)) => {
+                    stats.results = results.len();
+                    Ok(stats)
                 }
-            }
+                Err(e) => {
+                    store.metrics().record_search_error_kind(e.category());
+                    Err(e)
+                }
+            },
         }
     }
 

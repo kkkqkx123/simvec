@@ -651,9 +651,7 @@ impl RangeCondition {
             };
             if let Some(previous) = kind {
                 if previous != current {
-                    return Err(
-                        "range bounds mix numeric, datetime and uuid values".to_string()
-                    );
+                    return Err("range bounds mix numeric, datetime and uuid values".to_string());
                 }
             } else {
                 kind = Some(current);

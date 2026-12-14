@@ -39,7 +39,11 @@ fn point(id: u64, at: Option<&str>, trace: Option<&str>) -> VectorPoint {
 fn seed() -> Vec<VectorPoint> {
     vec![
         point(1, Some("2024-01-10T00:00:00Z"), Some(UUID_A)),
-        point(2, Some("2024-06-15T12:00:00Z"), Some(&UUID_B.to_ascii_uppercase())),
+        point(
+            2,
+            Some("2024-06-15T12:00:00Z"),
+            Some(&UUID_B.to_ascii_uppercase()),
+        ),
         point(3, Some("2024-11-20T00:00:00Z"), Some(UUID_C)),
         point(4, Some("not a date"), Some("not a uuid")),
         point(5, None, None),
@@ -58,9 +62,12 @@ fn upsert_batch(store: &CollectionStore, points: &[VectorPoint]) {
 }
 
 fn open_collection(dir: &std::path::Path, indexed: bool) -> std::sync::Arc<CollectionStore> {
-    let store =
-        CollectionStore::create(dir, "col", &CollectionConfig::new(DIM, DistanceMetric::Cosine))
-            .unwrap();
+    let store = CollectionStore::create(
+        dir,
+        "col",
+        &CollectionConfig::new(DIM, DistanceMetric::Cosine),
+    )
+    .unwrap();
     if indexed {
         use simvec::types::PayloadSchemaType;
         store
@@ -106,8 +113,14 @@ fn uuid_range(gte: &str, lte: &str) -> VectorFilter {
 
 fn filters() -> Vec<(&'static str, VectorFilter)> {
     vec![
-        ("dt-h1", datetime_range("2024-01-01T00:00:00Z", "2024-07-01T00:00:00Z")),
-        ("dt-empty", datetime_range("2025-01-01T00:00:00Z", "2026-01-01T00:00:00Z")),
+        (
+            "dt-h1",
+            datetime_range("2024-01-01T00:00:00Z", "2024-07-01T00:00:00Z"),
+        ),
+        (
+            "dt-empty",
+            datetime_range("2025-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+        ),
         (
             "dt-match-full",
             VectorFilter::new().must(FilterCondition::match_value("at", "2024-01-10T00:00:00Z")),
@@ -117,7 +130,13 @@ fn filters() -> Vec<(&'static str, VectorFilter)> {
             VectorFilter::new().must(FilterCondition::match_value("at", "2024-01-10")),
         ),
         ("uuid-ab", uuid_range(UUID_A, UUID_B)),
-        ("uuid-all", uuid_range("00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff")),
+        (
+            "uuid-all",
+            uuid_range(
+                "00000000-0000-0000-0000-000000000000",
+                "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            ),
+        ),
         (
             "uuid-match-plain",
             VectorFilter::new().must(FilterCondition::match_value("trace", UUID_C)),
@@ -149,11 +168,21 @@ fn typed_ranges_match_oracle_and_reopen() {
     let oracle = open_collection(&tmp.path().join("oracle"), false);
 
     for (name, filter) in filters() {
-        assert_eq!(search_ids(&indexed, filter.clone()), search_ids(&oracle, filter), "filter {name}");
+        assert_eq!(
+            search_ids(&indexed, filter.clone()),
+            search_ids(&oracle, filter),
+            "filter {name}"
+        );
     }
     // Expected witness for the headline query, not just oracle equality.
-    let first_half = search_ids(&indexed, datetime_range("2024-01-01T00:00:00Z", "2024-07-01T00:00:00Z"));
-    assert_eq!(first_half, vec![PointId::Num(1), PointId::Num(2), PointId::Num(6)]);
+    let first_half = search_ids(
+        &indexed,
+        datetime_range("2024-01-01T00:00:00Z", "2024-07-01T00:00:00Z"),
+    );
+    assert_eq!(
+        first_half,
+        vec![PointId::Num(1), PointId::Num(2), PointId::Num(6)]
+    );
 
     // Mixed kinds fail closed on both paths.
     let mixed = VectorFilter::new().must(FilterCondition::range(
@@ -172,7 +201,11 @@ fn typed_ranges_match_oracle_and_reopen() {
     drop(indexed);
     let reopened = CollectionStore::open(&dir).unwrap();
     for (name, filter) in filters() {
-        assert_eq!(search_ids(&reopened, filter.clone()), search_ids(&oracle, filter), "reopened {name}");
+        assert_eq!(
+            search_ids(&reopened, filter.clone()),
+            search_ids(&oracle, filter),
+            "reopened {name}"
+        );
     }
     drop(oracle);
 }

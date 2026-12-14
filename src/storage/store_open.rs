@@ -142,9 +142,7 @@ impl CollectionStore {
         meta.max_bytes = effective.max_bytes;
         // The single dense space carries no separate manifest; its memory
         // request rides here so reopen can prime the vector columns.
-        meta.vector_memory = effective
-            .default_space()
-            .and_then(|space| space.memory());
+        meta.vector_memory = effective.default_space().and_then(|space| space.memory());
         // The generation manifest is published last, so an interrupted create
         // leaves no partially described serving generation behind.
         let generation = Generation::create(dir)?;

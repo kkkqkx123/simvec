@@ -332,10 +332,8 @@ impl VectorEngine for LocalVectorEngine {
     ) -> EngineResult<()> {
         let collection = collection.to_string();
         let config = config.clone();
-        tokio::task::block_in_place(|| {
-            self.update_index_and_quantization(&collection, &config)
-        })
-        .map_err(VectorEngineError::from)
+        tokio::task::block_in_place(|| self.update_index_and_quantization(&collection, &config))
+            .map_err(VectorEngineError::from)
     }
 
     fn collection_exists(&self, name: &str) -> bool {

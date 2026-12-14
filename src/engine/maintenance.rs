@@ -509,13 +509,22 @@ fn read_process_resources() -> (Option<u64>, Option<u64>, Option<u64>) {
         if let Some(text) = text {
             for line in text.lines() {
                 if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    rss = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).map(|kb| kb.saturating_mul(1024));
+                    rss = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .map(|kb| kb.saturating_mul(1024));
                 } else if let Some(rest) = line.strip_prefix("Threads:") {
-                    threads = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+                    threads = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok());
                 }
             }
         }
-        let fds = std::fs::read_dir("/proc/self/fd").ok().map(|entries| entries.count() as u64);
+        let fds = std::fs::read_dir("/proc/self/fd")
+            .ok()
+            .map(|entries| entries.count() as u64);
         (rss, threads, fds)
     }
     #[cfg(not(target_os = "linux"))]
@@ -641,9 +650,6 @@ mod disk_tests {
             count_maintenance_kinds(&HashSet::from(["checkpoint:checkpoint:docs".to_string()])),
             (0, 1, 0, 0)
         );
-        assert_eq!(
-            count_maintenance_kinds(&HashSet::new()),
-            (0, 0, 0, 0)
-        );
+        assert_eq!(count_maintenance_kinds(&HashSet::new()), (0, 0, 0, 0));
     }
 }

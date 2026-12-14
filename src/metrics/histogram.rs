@@ -1,6 +1,6 @@
+use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
-use serde::Serialize;
 
 const LATENCY_BUCKETS: usize = 64;
 
@@ -206,9 +206,8 @@ impl WindowedHistogram {
         if self.window_ms == 0 {
             return;
         }
-        let epoch = mono_now_ms()
-            .saturating_sub(self.origin_ms.load(Ordering::Relaxed))
-            / self.slice_ms;
+        let epoch =
+            mono_now_ms().saturating_sub(self.origin_ms.load(Ordering::Relaxed)) / self.slice_ms;
         let slot = &self.slots[epoch as usize % WINDOW_SLOTS];
         let stamp = epoch + 1;
         let old = slot.stamp.load(Ordering::Relaxed);
@@ -232,9 +231,8 @@ impl WindowedHistogram {
         if self.window_ms == 0 {
             return WindowedSummary::default();
         }
-        let current_epoch = mono_now_ms()
-            .saturating_sub(self.origin_ms.load(Ordering::Relaxed))
-            / self.slice_ms;
+        let current_epoch =
+            mono_now_ms().saturating_sub(self.origin_ms.load(Ordering::Relaxed)) / self.slice_ms;
         let merged = PowerLatencyHistogram::new();
         let mut active = 0u64;
         for slot in &self.slots {

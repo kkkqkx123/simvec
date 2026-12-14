@@ -280,19 +280,19 @@ mod tests {
     fn non_boolean_queries_decline() {
         let mut idx = new_index(4);
         idx.register_slot(0, Some(&json!(true)));
-        assert!(
-            idx.bits(&ConditionType::Match {
+        assert!(idx
+            .bits(&ConditionType::Match {
                 value: "yes".to_string()
             })
-            .is_none()
-        );
-        assert!(
-            idx.bits(&ConditionType::MatchAny {
+            .is_none());
+        assert!(idx
+            .bits(&ConditionType::MatchAny {
                 values: vec![json!(true), json!("yes")]
             })
-            .is_none()
-        );
-        assert!(idx.bits(&ConditionType::Range(Default::default())).is_none());
+            .is_none());
+        assert!(idx
+            .bits(&ConditionType::Range(Default::default()))
+            .is_none());
     }
 
     #[test]
@@ -313,11 +313,10 @@ mod tests {
         assert!(mask[3]);
         idx.register_slot(3, Some(&json!(false)));
         assert!(
-            !idx
-                .bits(&ConditionType::Match {
-                    value: "true".to_string()
-                })
-                .unwrap()[3]
+            !idx.bits(&ConditionType::Match {
+                value: "true".to_string()
+            })
+            .unwrap()[3]
         );
         assert!(
             idx.bits(&ConditionType::Match {
@@ -326,13 +325,12 @@ mod tests {
             .unwrap()[3]
         );
         idx.register_slot(3, None);
-        assert!(
-            idx.bits(&ConditionType::Match {
+        assert!(idx
+            .bits(&ConditionType::Match {
                 value: "false".to_string()
             })
             .unwrap()
-            .not_any()
-        );
+            .not_any());
     }
 
     #[test]

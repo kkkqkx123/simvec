@@ -657,7 +657,10 @@ mod tests {
             query_norm: None,
         };
         let want = frozen.probe_candidates_with_stats(24, 10, &ctx).unwrap().0;
-        let got = restored.probe_candidates_with_stats(24, 10, &ctx).unwrap().0;
+        let got = restored
+            .probe_candidates_with_stats(24, 10, &ctx)
+            .unwrap()
+            .0;
         assert_eq!(scored_key(&got), scored_key(&want));
     }
 

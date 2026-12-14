@@ -239,9 +239,7 @@ mod tests {
         let range = crate::types::RangeCondition::new()
             .gte_bound(RangeBound::datetime("2024-01-01T00:00:00Z").unwrap())
             .lt_bound(RangeBound::datetime("2024-06-01T00:00:00Z").unwrap());
-        let mask = idx
-            .bits(&ConditionType::Range(range))
-            .expect("indexed");
+        let mask = idx.bits(&ConditionType::Range(range)).expect("indexed");
         assert!(mask[0] && !mask[1] && mask[2]);
     }
 
@@ -252,18 +250,16 @@ mod tests {
         idx.register_slot(1, Some(&json!("not a date")));
         // A plain-string query may match the unparseable stored string
         // through the full filter; the index must not claim otherwise.
-        assert!(
-            idx.bits(&ConditionType::Match {
+        assert!(idx
+            .bits(&ConditionType::Match {
                 value: "not a date".to_string()
             })
-            .is_none()
-        );
-        assert!(
-            idx.bits(&ConditionType::MatchAny {
+            .is_none());
+        assert!(idx
+            .bits(&ConditionType::MatchAny {
                 values: vec![json!("2024-01-01T00:00:00Z"), json!("not a date")]
             })
-            .is_none()
-        );
+            .is_none());
         // A numeric bound belongs to the numeric index.
         let range = crate::types::RangeCondition::new().gte(10.0);
         assert!(idx.bits(&ConditionType::Range(range)).is_none());

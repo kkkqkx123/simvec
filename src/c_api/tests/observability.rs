@@ -81,7 +81,8 @@ fn reset_metrics_zeroes_the_snapshot() {
             collections::simvec_create_collection(handle, name.as_ptr(), config.as_ptr()),
             OK
         );
-        let ops = cstr(r#"[{"op":"upsert","collection":"reset","point":{"id":"1","vector":[1.0,0.0]}}]"#);
+        let ops =
+            cstr(r#"[{"op":"upsert","collection":"reset","point":{"id":"1","vector":[1.0,0.0]}}]"#);
         assert_eq!(write::simvec_apply_txn(handle, ops.as_ptr()), OK);
 
         let mut out: *mut c_char = ptr::null_mut();
@@ -127,7 +128,8 @@ fn search_stats_reports_execution_shape() {
             collections::simvec_create_collection(handle, name.as_ptr(), config.as_ptr()),
             OK
         );
-        let ops = cstr(r#"[{"op":"upsert","collection":"stats","point":{"id":"1","vector":[1.0,0.0]}}]"#);
+        let ops =
+            cstr(r#"[{"op":"upsert","collection":"stats","point":{"id":"1","vector":[1.0,0.0]}}]"#);
         assert_eq!(write::simvec_apply_txn(handle, ops.as_ptr()), OK);
 
         let query = cstr(r#"{"vector":[1.0,0.0],"limit":5}"#);

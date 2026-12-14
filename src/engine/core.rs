@@ -449,9 +449,9 @@ impl LocalVectorEngine {
         config: &CollectionConfig,
     ) -> Result<()> {
         let handle = self.require_handle(collection)?;
-        let current = self.collection_config(collection)?.ok_or_else(|| {
-            VectorSearchError::CollectionNotFound(collection.to_string())
-        })?;
+        let current = self
+            .collection_config(collection)?
+            .ok_or_else(|| VectorSearchError::CollectionNotFound(collection.to_string()))?;
         let mut new_config = config.clone();
         new_config.normalize();
         new_config.validate_tier_update(&current)?;
@@ -595,12 +595,11 @@ impl LocalVectorEngine {
             config.max_points = store.max_points();
             config.soft_bytes = store.soft_bytes();
             config.max_bytes = store.max_bytes();
-            if let Some(space) = config
-                .vectors
-                .get_mut(crate::types::DEFAULT_VECTOR_NAME)
-            {
-                let old =
-                    std::mem::replace(space, crate::types::VectorSpaceConfig::sparse(store.distance()));
+            if let Some(space) = config.vectors.get_mut(crate::types::DEFAULT_VECTOR_NAME) {
+                let old = std::mem::replace(
+                    space,
+                    crate::types::VectorSpaceConfig::sparse(store.distance()),
+                );
                 let mut updated = old;
                 if let Some(threshold) = store.sparse_full_scan_threshold() {
                     updated = updated.with_sparse_full_scan_threshold(threshold);
@@ -687,12 +686,11 @@ impl LocalVectorEngine {
             config.max_points = store.max_points();
             config.soft_bytes = store.soft_bytes();
             config.max_bytes = store.max_bytes();
-            if let Some(space) = config
-                .vectors
-                .get_mut(crate::types::DEFAULT_VECTOR_NAME)
-            {
-                let old =
-                    std::mem::replace(space, crate::types::VectorSpaceConfig::sparse(store.distance()));
+            if let Some(space) = config.vectors.get_mut(crate::types::DEFAULT_VECTOR_NAME) {
+                let old = std::mem::replace(
+                    space,
+                    crate::types::VectorSpaceConfig::sparse(store.distance()),
+                );
                 let mut updated = old;
                 if let Some(threshold) = store.sparse_full_scan_threshold() {
                     updated = updated.with_sparse_full_scan_threshold(threshold);

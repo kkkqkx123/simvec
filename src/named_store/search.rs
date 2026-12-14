@@ -3,9 +3,7 @@ use std::collections::HashMap;
 use crate::error::{Result, VectorSearchError};
 use crate::filter;
 use crate::types::query::reject_exact_query_controls;
-use crate::types::{
-    SearchMode, SearchQuery, SearchResult, VectorData,
-};
+use crate::types::{SearchMode, SearchQuery, SearchResult, VectorData};
 
 use super::{score_pair_with_norm, sparse_scores, truncate_topk, NamedStore};
 
@@ -497,12 +495,8 @@ impl NamedStore {
             crate::metrics::SearchPath::Exact
         };
         if record_metrics {
-            self.metrics.record_search(
-                path,
-                query.filter.is_some(),
-                limit,
-                elapsed,
-            );
+            self.metrics
+                .record_search(path, query.filter.is_some(), limit, elapsed);
         }
         if let Some(s) = sink.as_mut() {
             s.path = path.as_str().to_string();

@@ -48,7 +48,8 @@ fn test_healing_removes_deleted_neighbor_without_rebuild() {
                 query_norm: None,
             },
         )
-        .unwrap().0;
+        .unwrap()
+        .0;
     assert!(hits.iter().any(|(_, slot)| *slot != removed));
     assert!(!hits.iter().any(|(_, slot)| *slot == removed));
 }

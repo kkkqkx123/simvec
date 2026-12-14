@@ -259,22 +259,24 @@ fn datetime_bound(bound: &Option<crate::types::RangeBound>) -> Option<i64> {
 fn uuid_bound(bound: &Option<crate::types::RangeBound>) -> Result<Option<String>> {
     match bound {
         None => Ok(None),
-        Some(crate::types::RangeBound::Uuid(id)) => {
-            crate::filter_cond::canonical_uuid(id)
-                .map(Some)
-                .ok_or_else(|| {
-                    VectorSearchError::InvalidConfig(format!(
-                        "range bound '{id}' is not a uuid"
-                    ))
-                })
-        }
+        Some(crate::types::RangeBound::Uuid(id)) => crate::filter_cond::canonical_uuid(id)
+            .map(Some)
+            .ok_or_else(|| {
+                VectorSearchError::InvalidConfig(format!("range bound '{id}' is not a uuid"))
+            }),
         _ => Ok(None),
     }
 }
 
 /// Ordered comparison against four optional bounds for totally ordered
 /// values. The float path keeps its own NaN-guarded helper.
-fn within<T: PartialOrd>(value: T, gt: Option<T>, gte: Option<T>, lt: Option<T>, lte: Option<T>) -> bool {
+fn within<T: PartialOrd>(
+    value: T,
+    gt: Option<T>,
+    gte: Option<T>,
+    lt: Option<T>,
+    lte: Option<T>,
+) -> bool {
     if let Some(gt) = gt {
         if !(value > gt) {
             return false;
@@ -811,8 +813,7 @@ mod range_typed_tests {
         assert!(matches_ok(&inside, &p));
         let outside = VectorFilter::new().must(FilterCondition::range(
             "at",
-            RangeCondition::new()
-                .gte_bound(RangeBound::datetime("2024-07-01T00:00:00Z").unwrap()),
+            RangeCondition::new().gte_bound(RangeBound::datetime("2024-07-01T00:00:00Z").unwrap()),
         ));
         assert!(!matches_ok(&outside, &p));
         // Date-only bound parses to midnight UTC.

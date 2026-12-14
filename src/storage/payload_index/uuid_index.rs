@@ -109,7 +109,10 @@ impl UuidIndex {
     /// need explicit expansion; otherwise the pre-filter mask would drop
     /// matching slots and break its conservative contract.
     fn equal_range(&self, id: &str) -> Option<(usize, usize)> {
-        let pos = self.sorted.binary_search_by(|probe| probe.as_str().cmp(id)).ok()?;
+        let pos = self
+            .sorted
+            .binary_search_by(|probe| probe.as_str().cmp(id))
+            .ok()?;
         let mut lo = pos;
         while lo > 0 && self.sorted[lo - 1] == id {
             lo -= 1;
@@ -204,9 +207,7 @@ impl UuidIndex {
 fn uuid_bound(bound: &Option<RangeBound>) -> Result<Option<String>, ()> {
     match bound {
         None => Ok(None),
-        Some(RangeBound::Uuid(id)) => {
-            canonical_uuid(id).map(Some).ok_or(())
-        }
+        Some(RangeBound::Uuid(id)) => canonical_uuid(id).map(Some).ok_or(()),
         _ => Err(()),
     }
 }
@@ -252,18 +253,16 @@ mod tests {
         idx.register_slot(1, Some(&json!("not a uuid")));
         // A plain-string query may match the unparseable stored string
         // through the full filter; the index must not claim otherwise.
-        assert!(
-            idx.bits(&ConditionType::Match {
+        assert!(idx
+            .bits(&ConditionType::Match {
                 value: "not a uuid".to_string()
             })
-            .is_none()
-        );
-        assert!(
-            idx.bits(&ConditionType::MatchAny {
+            .is_none());
+        assert!(idx
+            .bits(&ConditionType::MatchAny {
                 values: vec![json!(A), json!("not a uuid")]
             })
-            .is_none()
-        );
+            .is_none());
         // A numeric bound belongs to the numeric index.
         let range = crate::types::RangeCondition::new().gte(10.0);
         assert!(idx.bits(&ConditionType::Range(range)).is_none());

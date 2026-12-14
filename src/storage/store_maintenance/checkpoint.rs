@@ -4,8 +4,8 @@ use rayon::prelude::*;
 
 use crate::error::Result;
 
-use super::super::{CollectionStore, WalRecord};
 use super::super::*;
+use super::super::{CollectionStore, WalRecord};
 
 impl CollectionStore {
     /// Checkpoint: make every derived file durable, persist the payload

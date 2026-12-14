@@ -40,7 +40,8 @@ pub(super) fn test_persisted_roundtrip_preserves_topology() {
                 query_norm: None,
             },
         )
-        .unwrap().0;
+        .unwrap()
+        .0;
     let b = restored
         .probe_candidates_with_stats(
             32,
@@ -56,7 +57,8 @@ pub(super) fn test_persisted_roundtrip_preserves_topology() {
                 query_norm: None,
             },
         )
-        .unwrap().0;
+        .unwrap()
+        .0;
     assert_eq!(a, b, "restored graph must answer identically");
 }
 

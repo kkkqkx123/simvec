@@ -238,7 +238,10 @@ impl NamedStore {
         // spaces keep faulting on first use. Postings dictionaries and
         // payload pages stay demand-paged regardless of placement.
         for (name, space) in &meta.spaces {
-            if !space.memory.is_some_and(|placement| placement.populate_on_open()) {
+            if !space
+                .memory
+                .is_some_and(|placement| placement.populate_on_open())
+            {
                 continue;
             }
             if let Some(column) = blobs.get(name) {

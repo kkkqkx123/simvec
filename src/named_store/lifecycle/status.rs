@@ -335,7 +335,8 @@ impl NamedStore {
             }
             Ok(updated)
         };
-        let changed = |current: &BTreeMap<String, NamedSpaceMeta>, updated: &BTreeMap<String, NamedSpaceMeta>| {
+        let changed = |current: &BTreeMap<String, NamedSpaceMeta>,
+                       updated: &BTreeMap<String, NamedSpaceMeta>| {
             updated
                 .iter()
                 .filter(|(name, meta)| {

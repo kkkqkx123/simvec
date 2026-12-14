@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use simvec::{LocalVectorEngine, StorageConfig};
 
-use crate::agent::{self, AgentCaps};
+use crate::agent::AgentCaps;
 use crate::commands;
 use crate::error::{CliError, ErrorKind, Result};
 use crate::lexer::{self, Split};

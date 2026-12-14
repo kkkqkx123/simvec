@@ -5,9 +5,12 @@ use parking_lot::{RwLock, RwLockWriteGuard};
 
 use crate::error::ErrorCategory;
 
-use super::histogram::{PowerLatencyHistogram, WindowedHistogram, unix_ms_now, window_ms_from_env};
+use super::histogram::{unix_ms_now, window_ms_from_env, PowerLatencyHistogram, WindowedHistogram};
 use super::snapshot::MetricsSnapshot;
-use super::types::{ERROR_CATEGORIES, ErrorBreakdown, IndexTier, SearchPath, SearchRetry, error_category_index, slow_query_log_due, slow_query_threshold_ms};
+use super::types::{
+    error_category_index, slow_query_log_due, slow_query_threshold_ms, ErrorBreakdown, IndexTier,
+    SearchPath, SearchRetry, ERROR_CATEGORIES,
+};
 
 /// Acquire a write guard on an adjacency/list lock while measuring the
 /// wait time, when lock metrics are compiled in and a recorder is attached.
@@ -438,8 +441,7 @@ impl Metrics {
     /// boundary). Also bumps the total counter.
     pub fn record_search_error_kind(&self, category: ErrorCategory) {
         self.search_errors.fetch_add(1, Ordering::Relaxed);
-        self.search_error_kinds[error_category_index(category)]
-            .fetch_add(1, Ordering::Relaxed);
+        self.search_error_kinds[error_category_index(category)].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record a failed upsert (engine boundary).
@@ -451,8 +453,7 @@ impl Metrics {
     /// boundary). Also bumps the total counter.
     pub fn record_upsert_error_kind(&self, category: ErrorCategory) {
         self.upsert_errors.fetch_add(1, Ordering::Relaxed);
-        self.upsert_error_kinds[error_category_index(category)]
-            .fetch_add(1, Ordering::Relaxed);
+        self.upsert_error_kinds[error_category_index(category)].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record a failed delete (engine boundary).
@@ -464,8 +465,7 @@ impl Metrics {
     /// boundary). Also bumps the total counter.
     pub fn record_delete_error_kind(&self, category: ErrorCategory) {
         self.delete_errors.fetch_add(1, Ordering::Relaxed);
-        self.delete_error_kinds[error_category_index(category)]
-            .fetch_add(1, Ordering::Relaxed);
+        self.delete_error_kinds[error_category_index(category)].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record a successful ANN index build of `tier`.
@@ -746,4 +746,3 @@ impl Metrics {
         self.checkpoint_window.reset();
     }
 }
-

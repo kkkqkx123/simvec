@@ -15,58 +15,238 @@ impl MetricsSnapshot {
     pub fn to_openmetrics(&self, prefix: &str, labels: &str) -> String {
         let mut out = String::with_capacity(8 * 1024);
         // Queue depth and process-window gauges.
-        om_gauge(&mut out, prefix, labels, "apply_queue_depth", self.apply_queue_depth as f64);
-        om_gauge(&mut out, prefix, labels, "uptime_seconds", self.uptime_ms as f64 / 1e3);
+        om_gauge(
+            &mut out,
+            prefix,
+            labels,
+            "apply_queue_depth",
+            self.apply_queue_depth as f64,
+        );
+        om_gauge(
+            &mut out,
+            prefix,
+            labels,
+            "uptime_seconds",
+            self.uptime_ms as f64 / 1e3,
+        );
         // Mutations.
         om_counter(&mut out, prefix, labels, "txns_applied", self.txns_applied);
-        om_counter(&mut out, prefix, labels, "points_upserted", self.points_upserted);
-        om_counter(&mut out, prefix, labels, "points_deleted", self.points_deleted);
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "points_upserted",
+            self.points_upserted,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "points_deleted",
+            self.points_deleted,
+        );
         // Searches.
         om_counter(&mut out, prefix, labels, "search_total", self.search_total);
         om_counter(&mut out, prefix, labels, "search_exact", self.search_exact);
         om_counter(&mut out, prefix, labels, "search_ivf", self.search_ivf);
         om_counter(&mut out, prefix, labels, "search_hnsw", self.search_hnsw);
-        om_counter(&mut out, prefix, labels, "search_quantized", self.search_quantized);
-        om_counter(&mut out, prefix, labels, "search_filtered", self.search_filtered);
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "search_quantized",
+            self.search_quantized,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "search_filtered",
+            self.search_filtered,
+        );
         om_counter(&mut out, prefix, labels, "slow_queries", self.slow_queries);
-        om_counter(&mut out, prefix, labels, "search_errors", self.search_errors);
-        om_counter(&mut out, prefix, labels, "search_nprobe_retries", self.search_nprobe_retries);
-        om_counter(&mut out, prefix, labels, "search_iterative_expansions", self.search_iterative_expansions);
-        om_counter(&mut out, prefix, labels, "search_ef_retries", self.search_ef_retries);
-        om_counter(&mut out, prefix, labels, "search_version_reloads", self.search_version_reloads);
-        om_counter(&mut out, prefix, labels, "search_candidates_visited", self.search_candidates_visited);
-        om_counter(&mut out, prefix, labels, "search_candidates_decoded", self.search_candidates_decoded);
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "search_errors",
+            self.search_errors,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "search_nprobe_retries",
+            self.search_nprobe_retries,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "search_iterative_expansions",
+            self.search_iterative_expansions,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "search_ef_retries",
+            self.search_ef_retries,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "search_version_reloads",
+            self.search_version_reloads,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "search_candidates_visited",
+            self.search_candidates_visited,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "search_candidates_decoded",
+            self.search_candidates_decoded,
+        );
         om_counter(&mut out, prefix, labels, "get_total", self.get_total);
         om_counter(&mut out, prefix, labels, "get_errors", self.get_errors);
         om_counter(&mut out, prefix, labels, "scroll_total", self.scroll_total);
-        om_counter(&mut out, prefix, labels, "scroll_errors", self.scroll_errors);
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "scroll_errors",
+            self.scroll_errors,
+        );
         // Lock contention.
-        om_counter(&mut out, prefix, labels, "adjacency_write_locks", self.adjacency_write_locks);
-        om_counter(&mut out, prefix, labels, "adjacency_lock_wait_nanos", self.adjacency_lock_wait_nanos);
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "adjacency_write_locks",
+            self.adjacency_write_locks,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "adjacency_lock_wait_nanos",
+            self.adjacency_lock_wait_nanos,
+        );
         // Error totals and categories.
-        om_counter(&mut out, prefix, labels, "upsert_errors", self.upsert_errors);
-        om_counter(&mut out, prefix, labels, "delete_errors", self.delete_errors);
-        om_error_breakdown(&mut out, prefix, labels, "search_errors_by_kind", &self.search_errors_by_kind);
-        om_error_breakdown(&mut out, prefix, labels, "upsert_errors_by_kind", &self.upsert_errors_by_kind);
-        om_error_breakdown(&mut out, prefix, labels, "delete_errors_by_kind", &self.delete_errors_by_kind);
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "upsert_errors",
+            self.upsert_errors,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "delete_errors",
+            self.delete_errors,
+        );
+        om_error_breakdown(
+            &mut out,
+            prefix,
+            labels,
+            "search_errors_by_kind",
+            &self.search_errors_by_kind,
+        );
+        om_error_breakdown(
+            &mut out,
+            prefix,
+            labels,
+            "upsert_errors_by_kind",
+            &self.upsert_errors_by_kind,
+        );
+        om_error_breakdown(
+            &mut out,
+            prefix,
+            labels,
+            "delete_errors_by_kind",
+            &self.delete_errors_by_kind,
+        );
         // Index lifecycle.
         om_counter(&mut out, prefix, labels, "hnsw_builds", self.hnsw_builds);
         om_counter(&mut out, prefix, labels, "ivf_builds", self.ivf_builds);
-        om_counter(&mut out, prefix, labels, "index_build_failures", self.index_build_failures);
-        om_counter(&mut out, prefix, labels, "index_load_fallbacks", self.index_load_fallbacks);
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "index_build_failures",
+            self.index_build_failures,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "index_load_fallbacks",
+            self.index_load_fallbacks,
+        );
         // Compaction.
         om_counter(&mut out, prefix, labels, "compactions", self.compactions);
-        om_counter(&mut out, prefix, labels, "compaction_race_retries", self.compaction_race_retries);
-        om_counter(&mut out, prefix, labels, "compaction_contended", self.compaction_contended);
-        om_counter(&mut out, prefix, labels, "compaction_space_rejections", self.compaction_space_rejections);
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "compaction_race_retries",
+            self.compaction_race_retries,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "compaction_contended",
+            self.compaction_contended,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "compaction_space_rejections",
+            self.compaction_space_rejections,
+        );
         // Checkpoints and quotas.
         om_counter(&mut out, prefix, labels, "checkpoints", self.checkpoints);
-        om_counter(&mut out, prefix, labels, "quota_soft_hits", self.quota_soft_hits);
-        om_counter(&mut out, prefix, labels, "quota_hard_rejects", self.quota_hard_rejects);
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "quota_soft_hits",
+            self.quota_soft_hits,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "quota_hard_rejects",
+            self.quota_hard_rejects,
+        );
         // Commit queue.
         om_counter(&mut out, prefix, labels, "wal_flushes", self.wal_flushes);
-        om_counter(&mut out, prefix, labels, "wal_txns_flushed", self.wal_txns_flushed);
-        om_counter(&mut out, prefix, labels, "apply_wait_nanos", self.apply_wait_nanos);
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "wal_txns_flushed",
+            self.wal_txns_flushed,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "apply_wait_nanos",
+            self.apply_wait_nanos,
+        );
         // Trailing windows: metadata gauges plus the merged distribution.
         for (name, window) in [
             ("search_window", &self.search_window),
@@ -76,7 +256,13 @@ impl MetricsSnapshot {
         ] {
             let length_name = format!("{name}_ms");
             let coverage_name = format!("{name}_coverage_ms");
-            om_gauge(&mut out, prefix, labels, &length_name, window.window_ms as f64);
+            om_gauge(
+                &mut out,
+                prefix,
+                labels,
+                &length_name,
+                window.window_ms as f64,
+            );
             om_gauge(
                 &mut out,
                 prefix,
@@ -130,7 +316,10 @@ fn om_counter_sample(out: &mut String, prefix: &str, labels: &str, name: &str, v
 
 fn om_gauge(out: &mut String, prefix: &str, labels: &str, name: &str, value: f64) {
     out.push_str(&format!("# TYPE {prefix}_{name} gauge\n"));
-    out.push_str(&format!("{prefix}_{name}{{{labels}}} {}\n", om_number(value)));
+    out.push_str(&format!(
+        "{prefix}_{name}{{{labels}}} {}\n",
+        om_number(value)
+    ));
 }
 
 /// One OpenMetrics number: integral values stay integral.
@@ -155,13 +344,7 @@ fn om_join_labels(labels: &str, extra: &str) -> String {
     format!("{{{}}}", om_label_pairs(labels, extra))
 }
 
-fn om_summary(
-    out: &mut String,
-    prefix: &str,
-    labels: &str,
-    name: &str,
-    summary: &LatencySummary,
-) {
+fn om_summary(out: &mut String, prefix: &str, labels: &str, name: &str, summary: &LatencySummary) {
     out.push_str(&format!("# TYPE {prefix}_{name} summary\n"));
     for (quantile, nanos) in [
         ("0.5", summary.p50_nanos),

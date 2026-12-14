@@ -242,21 +242,16 @@ fn test_sparse_threshold_and_memory_roundtrip() {
     let back: VectorSpaceConfig = serde_json::from_str(&json).unwrap();
     assert_eq!(back, space);
     let bad = VectorSpaceConfig::sparse(DistanceMetric::Dot).with_sparse_full_scan_threshold(0);
-    let cfg = CollectionConfig::with_named(std::collections::BTreeMap::from([(
-        "s".to_string(),
-        bad,
-    )]));
+    let cfg =
+        CollectionConfig::with_named(std::collections::BTreeMap::from([("s".to_string(), bad)]));
     assert!(cfg.validate_kind().is_err());
 }
 
 #[test]
 fn test_dense_pinned_memory_rejected() {
-    let space =
-        VectorSpaceConfig::dense(8, DistanceMetric::Cosine).with_memory(Memory::Pinned);
-    let cfg = CollectionConfig::with_named(std::collections::BTreeMap::from([(
-        "d".to_string(),
-        space,
-    )]));
+    let space = VectorSpaceConfig::dense(8, DistanceMetric::Cosine).with_memory(Memory::Pinned);
+    let cfg =
+        CollectionConfig::with_named(std::collections::BTreeMap::from([("d".to_string(), space)]));
     assert!(cfg.validate_kind().is_err());
 }
 
@@ -303,33 +298,26 @@ fn test_storage_config_new_knobs() {
 #[test]
 fn test_per_space_tier_params_validated() {
     // Collection-level tier with illegal parameters is rejected.
-    let cfg =
-        CollectionConfig::new(8, DistanceMetric::Cosine).with_hnsw(HnswConfig::new(16, 20));
+    let cfg = CollectionConfig::new(8, DistanceMetric::Cosine).with_hnsw(HnswConfig::new(16, 20));
     assert!(cfg.validate_kind().is_err());
     // Per-space override with illegal parameters is rejected on named paths too.
-    let space =
-        VectorSpaceConfig::dense(8, DistanceMetric::Cosine).with_index(IndexConfig::Hnsw(HnswConfig::new(16, 20)));
-    let cfg = CollectionConfig::with_named(std::collections::BTreeMap::from([(
-        "d".to_string(),
-        space,
-    )]));
+    let space = VectorSpaceConfig::dense(8, DistanceMetric::Cosine)
+        .with_index(IndexConfig::Hnsw(HnswConfig::new(16, 20)));
+    let cfg =
+        CollectionConfig::with_named(std::collections::BTreeMap::from([("d".to_string(), space)]));
     assert!(cfg.validate_kind().is_err());
     // Per-space illegal quantization is rejected against the space dimension.
     let space = VectorSpaceConfig::dense(8, DistanceMetric::Cosine)
         .with_quantization(QuantizationConfig::scalar(0.1));
-    let cfg = CollectionConfig::with_named(std::collections::BTreeMap::from([(
-        "d".to_string(),
-        space,
-    )]));
+    let cfg =
+        CollectionConfig::with_named(std::collections::BTreeMap::from([("d".to_string(), space)]));
     assert!(cfg.validate_kind().is_err());
     // Legal tiers keep passing on every path.
     let space = VectorSpaceConfig::dense(8, DistanceMetric::Cosine)
         .with_index(IndexConfig::Hnsw(HnswConfig::new(16, 100)))
         .with_quantization(QuantizationConfig::scalar(0.99));
-    let cfg = CollectionConfig::with_named(std::collections::BTreeMap::from([(
-        "d".to_string(),
-        space,
-    )]));
+    let cfg =
+        CollectionConfig::with_named(std::collections::BTreeMap::from([("d".to_string(), space)]));
     assert!(cfg.validate_kind().is_ok());
 }
 
@@ -351,8 +339,7 @@ fn test_ivf_lists_zero_rejected() {
 fn test_tier_update_accepts_dense_index_and_quant_changes() {
     let current = CollectionConfig::new(8, DistanceMetric::Cosine);
     // Flat -> HNSW.
-    let new = CollectionConfig::new(8, DistanceMetric::Cosine)
-        .with_hnsw(HnswConfig::new(16, 100));
+    let new = CollectionConfig::new(8, DistanceMetric::Cosine).with_hnsw(HnswConfig::new(16, 100));
     assert!(new.validate_tier_update(&current).is_ok());
     // Adding quantization.
     let new = CollectionConfig::new(8, DistanceMetric::Cosine)
@@ -366,8 +353,7 @@ fn test_tier_update_accepts_dense_index_and_quant_changes() {
 fn test_tier_update_rejects_illegal_and_out_of_scope_changes() {
     let current = CollectionConfig::new(8, DistanceMetric::Cosine);
     // Illegal graph parameters share the creation-time entry point.
-    let bad = CollectionConfig::new(8, DistanceMetric::Cosine)
-        .with_hnsw(HnswConfig::new(16, 20));
+    let bad = CollectionConfig::new(8, DistanceMetric::Cosine).with_hnsw(HnswConfig::new(16, 20));
     assert!(bad.validate_tier_update(&current).is_err());
     // Illegal quantization parameters.
     let bad = CollectionConfig::new(8, DistanceMetric::Cosine)
@@ -431,8 +417,7 @@ fn test_tier_update_rejects_sparse_multi_and_named_misuse() {
     // Touching the sparse space is misuse.
     let mut bad = CollectionConfig::with_named(spaces());
     bad.vectors.get_mut("s").map(|space| {
-        *space = VectorSpaceConfig::sparse(DistanceMetric::Dot)
-            .with_sparse_full_scan_threshold(10);
+        *space = VectorSpaceConfig::sparse(DistanceMetric::Dot).with_sparse_full_scan_threshold(10);
     });
     assert!(bad.validate_tier_update(&current).is_err());
     // Collection-level tiers stay Flat for named layouts.

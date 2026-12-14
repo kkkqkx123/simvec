@@ -227,7 +227,10 @@ impl KindStore {
         // Prime the page cache with the vector column whose placement
         // requests it. The multi arena rides along; postings and payloads
         // stay demand-paged regardless of placement.
-        if space.memory.is_some_and(|placement| placement.populate_on_open()) {
+        if space
+            .memory
+            .is_some_and(|placement| placement.populate_on_open())
+        {
             for mapping in blobs.mappings() {
                 crate::storage::warm_mmap(&mapping);
             }

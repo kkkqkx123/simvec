@@ -1,8 +1,8 @@
 use super::*;
 use crate::error::VectorSearchError;
 use crate::types::{
-    CollectionConfig, CollectionStatus, DistanceMetric, FilterCondition, Memory, Payload, SearchQuery,
-    VectorFilter, DEFAULT_VECTOR_NAME,
+    CollectionConfig, CollectionStatus, DistanceMetric, FilterCondition, Memory, Payload,
+    SearchQuery, VectorFilter, DEFAULT_VECTOR_NAME,
 };
 
 pub(super) fn config(dim: usize) -> CollectionConfig {
@@ -455,9 +455,7 @@ pub(super) fn test_vector_memory_roundtrip_and_prefetch() {
         engine.upsert("col", point(1, 4)).unwrap();
         let echoed = engine.collection_config("col").unwrap().unwrap();
         assert_eq!(
-            echoed
-                .default_space()
-                .and_then(|space| space.memory()),
+            echoed.default_space().and_then(|space| space.memory()),
             Some(Memory::Cached)
         );
     }

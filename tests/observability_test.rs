@@ -243,9 +243,15 @@ fn named_ann_queries_attribute_to_the_hnsw_path() {
     engine.compact_collection("c").unwrap();
     let status = engine.maintenance_status("c").unwrap();
     let space = status.by_space.get("v").expect("dense space status");
-    assert!(space.ann_trained, "compact must publish the graph: {space:?}");
+    assert!(
+        space.ann_trained,
+        "compact must publish the graph: {space:?}"
+    );
     let snapshot = engine.collection_metrics("c").unwrap();
-    assert!(snapshot.compactions >= 1, "named compaction must be counted");
+    assert!(
+        snapshot.compactions >= 1,
+        "named compaction must be counted"
+    );
     assert!(
         snapshot.hnsw_builds >= 1,
         "a published named graph must have a recorded build"
@@ -253,7 +259,10 @@ fn named_ann_queries_attribute_to_the_hnsw_path() {
 
     let query = SearchQuery::with_named("v", VectorData::dense(vec![1.0; DIM]), 5);
     let stats = engine.search_stats("c", &query).unwrap();
-    assert_eq!(stats.path, "hnsw", "named ANN serving must not read as exact");
+    assert_eq!(
+        stats.path, "hnsw",
+        "named ANN serving must not read as exact"
+    );
     let snapshot = engine.collection_metrics("c").unwrap();
     assert!(snapshot.search_hnsw >= 1);
 }

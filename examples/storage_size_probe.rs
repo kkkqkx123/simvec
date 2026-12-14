@@ -74,7 +74,11 @@ fn probe(base: &Path, dim: usize, n: usize) {
             .collect();
         store.apply_ops(&ops).expect("upsert");
         store.checkpoint().expect("checkpoint");
-        report(&dir, &format!("dim={dim} n={n} after upsert+checkpoint"), base);
+        report(
+            &dir,
+            &format!("dim={dim} n={n} after upsert+checkpoint"),
+            base,
+        );
     }
     println!(
         "theory f32 payload dim={dim} n={n}: {} bytes",

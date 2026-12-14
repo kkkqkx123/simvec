@@ -10,11 +10,7 @@ fn named_checkpoint_records_metrics() {
     let store =
         NamedStore::create(&dir, "named", &spaces(), None, &IndexConfig::Flat, &storage).unwrap();
     store
-        .upsert_batch(&[point(
-            "p1",
-            vec![1.0, 0.0, 0.0, 0.0],
-            vec![(1, 1.0)],
-        )])
+        .upsert_batch(&[point("p1", vec![1.0, 0.0, 0.0, 0.0], vec![(1, 1.0)])])
         .unwrap();
     store.metrics().reset();
 

@@ -1,14 +1,6 @@
-use std::io::Write;
-use std::path::Path;
+use simvec::{LocalVectorEngine, PointId};
 
-use serde_json::{json, Value};
-use simvec::{
-    restore_snapshot, verify_snapshot, LocalVectorEngine, PointId, SearchMode, SearchQuery,
-};
-
-use crate::dto;
 use crate::error::{CliError, Result};
-use crate::loader::{self, DataFormat, ImportOptions};
 use crate::output::Output;
 
 pub const COMMANDS: &[(&str, &str)] = &[

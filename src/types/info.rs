@@ -375,10 +375,22 @@ impl MaintenanceStatus {
             "maintenance_healthy",
             if self.healthy { 1.0 } else { 0.0 },
         );
-        gauge(&mut out, "maintenance_persisted_lsn", self.persisted_lsn as f64);
+        gauge(
+            &mut out,
+            "maintenance_persisted_lsn",
+            self.persisted_lsn as f64,
+        );
         gauge(&mut out, "maintenance_wal_bytes", self.wal_bytes as f64);
-        gauge(&mut out, "maintenance_gate_wait_ms", self.gate_wait_ms as f64);
-        gauge(&mut out, "maintenance_quota_used_bytes", self.quota_used_bytes as f64);
+        gauge(
+            &mut out,
+            "maintenance_gate_wait_ms",
+            self.gate_wait_ms as f64,
+        );
+        gauge(
+            &mut out,
+            "maintenance_quota_used_bytes",
+            self.quota_used_bytes as f64,
+        );
         gauge(
             &mut out,
             "maintenance_quota_soft_exceeded",

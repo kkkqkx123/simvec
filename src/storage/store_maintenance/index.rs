@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::Arc;
 
 use crate::error::Result;
 use crate::types::{IndexConfig, QuantizationConfig};
@@ -57,7 +57,8 @@ impl CollectionStore {
         // frame (one rebuild covers the whole current frame, absorbing
         // stale partial ranges left over from an earlier tail era), while
         // tail entries keep per-entry handling below.
-        let mut frames: BTreeMap<u32, Vec<super::super::segment_hnsw::SegmentHnsw>> = BTreeMap::new();
+        let mut frames: BTreeMap<u32, Vec<super::super::segment_hnsw::SegmentHnsw>> =
+            BTreeMap::new();
         let mut tail_entries: Vec<super::super::segment_hnsw::SegmentHnsw> = Vec::new();
         for segment in segments.iter() {
             if segment.start >= boundary {

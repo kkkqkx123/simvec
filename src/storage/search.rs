@@ -197,13 +197,24 @@ impl CollectionStore {
                     SearchPath::Hnsw,
                 )
             };
-            fill_exec_stats(sink, path, filtered, query.effective_limit(), results.len(), started);
+            fill_exec_stats(
+                sink,
+                path,
+                filtered,
+                query.effective_limit(),
+                results.len(),
+                started,
+            );
             return Ok(results);
         }
         if !snap.ivf_segments.is_empty() {
             let results = self.search_segmented_ivf(query, &snap, &pending, sink.as_mut());
-            self.metrics
-                .record_search(SearchPath::Ivf, filtered, query.effective_limit(), started.elapsed());
+            self.metrics.record_search(
+                SearchPath::Ivf,
+                filtered,
+                query.effective_limit(),
+                started.elapsed(),
+            );
             if let Ok(results) = &results {
                 fill_exec_stats(
                     sink,

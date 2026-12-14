@@ -1,4 +1,3 @@
-
 use crate::error::Result;
 use crate::types::{IvfConfig, PointId};
 
@@ -225,4 +224,3 @@ impl StoreInner {
             .unwrap_or(fallback)
     }
 }
-

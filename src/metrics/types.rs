@@ -1,6 +1,6 @@
+use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
-use serde::Serialize;
 
 use crate::error::ErrorCategory;
 

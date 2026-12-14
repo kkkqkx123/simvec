@@ -294,9 +294,7 @@ impl CollectionConfig {
         cur.normalize();
         new.validate_kind()?;
         new.validate_quota()?;
-        if new.vectors.len() != cur.vectors.len()
-            || new.vectors.keys().ne(cur.vectors.keys())
-        {
+        if new.vectors.len() != cur.vectors.len() || new.vectors.keys().ne(cur.vectors.keys()) {
             return Err(VectorSearchError::InvalidConfig(
                 "tier update must not add or remove vector spaces".to_string(),
             ));
@@ -312,8 +310,7 @@ impl CollectionConfig {
                     "space {name:?} kind may not change in a tier update"
                 )));
             }
-            let plain_dense =
-                nspace.kind() == VectorKind::Dense && nspace.multi_config().is_none();
+            let plain_dense = nspace.kind() == VectorKind::Dense && nspace.multi_config().is_none();
             if plain_dense {
                 if nspace.vector_size() != cspace.vector_size()
                     || nspace.distance() != cspace.distance()
@@ -369,10 +366,10 @@ impl CollectionConfig {
                     ));
                 }
             }
-        } else if new.index != cur.index || new.quantization_config != cur.quantization_config
-        {
+        } else if new.index != cur.index || new.quantization_config != cur.quantization_config {
             return Err(VectorSearchError::InvalidConfig(
-                "sparse and multi collections do not support ANN indexes or quantization".to_string(),
+                "sparse and multi collections do not support ANN indexes or quantization"
+                    .to_string(),
             ));
         }
         Ok(())
@@ -446,7 +443,6 @@ impl CollectionConfig {
         }
         Ok(())
     }
-
 }
 
 /// Sparse scoring supports raw dot and normalized cosine only. Distance

@@ -206,8 +206,7 @@ fn test_range_bound_json_sniffing() {
     assert_eq!(r.gte, Some(RangeBound::Num(1.5)));
     assert_eq!(r.lt, Some(RangeBound::Num(10.0)));
     // Datetime strings become microsecond timestamps.
-    let r: RangeCondition =
-        serde_json::from_str(r#"{"gte": "2024-01-01T00:00:00Z"}"#).unwrap();
+    let r: RangeCondition = serde_json::from_str(r#"{"gte": "2024-01-01T00:00:00Z"}"#).unwrap();
     assert!(matches!(r.gte, Some(RangeBound::Datetime(_))));
     // Uuid strings normalize before datetime parsing is attempted.
     let r: RangeCondition =
@@ -219,7 +218,10 @@ fn test_range_bound_json_sniffing() {
         ))
     );
     // Mixed kinds are rejected at the boundary, not silently ordered.
-    assert!(serde_json::from_str::<RangeCondition>(r#"{"gte": 1.5, "lt": "2024-01-01T00:00:00Z"}"#).is_err());
+    assert!(serde_json::from_str::<RangeCondition>(
+        r#"{"gte": 1.5, "lt": "2024-01-01T00:00:00Z"}"#
+    )
+    .is_err());
     assert!(serde_json::from_str::<RangeCondition>(
         r#"{"gte": "2024-01-01T00:00:00Z", "lt": "550e8400-e29b-41d4-a716-446655440000"}"#
     )

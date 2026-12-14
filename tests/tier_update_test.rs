@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use simvec::types::{
-    CollectionConfig, DistanceMetric, HnswConfig, IndexConfig, QuantizationConfig,
-    SearchQuery, VectorData, VectorPoint, VectorSpaceConfig,
+    CollectionConfig, DistanceMetric, HnswConfig, IndexConfig, QuantizationConfig, SearchQuery,
+    VectorData, VectorPoint, VectorSpaceConfig,
 };
 use simvec::LocalVectorEngine;
 
@@ -55,18 +55,15 @@ fn named_spaces() -> BTreeMap<String, VectorSpaceConfig> {
 
 fn named_point(i: u64) -> VectorPoint {
     VectorPoint::with_named(i, "d", VectorData::dense(unit(i).vector().to_vec()))
-        .with_named_vector(
-            "s",
-            VectorData::sparse(vec![(i % 4) as u32], vec![1.0]),
-        )
+        .with_named_vector("s", VectorData::sparse(vec![(i % 4) as u32], vec![1.0]))
 }
 
 fn named_point_with_multi(i: u64) -> VectorPoint {
     named_point(i).with_named_vector(
         "m",
-        VectorData::Multi(simvec::types::MultiVector::new(vec![
-            unit(i).vector().to_vec(),
-        ])),
+        VectorData::Multi(simvec::types::MultiVector::new(vec![unit(i)
+            .vector()
+            .to_vec()])),
     )
 }
 
@@ -234,9 +231,7 @@ fn dense_noop_update_keeps_serving_graph() {
         .unwrap();
     assert!(engine.build_index("c").unwrap());
     let current = engine.collection_config("c").unwrap().unwrap();
-    engine
-        .update_index_and_quantization("c", &current)
-        .unwrap();
+    engine.update_index_and_quantization("c", &current).unwrap();
     assert!(engine.has_index("c"));
 }
 
@@ -374,15 +369,17 @@ fn named_rejects_sparse_multi_and_scope_misuse() {
         .create_collection("c", &CollectionConfig::with_named(spaces))
         .unwrap();
     engine
-        .upsert_batch("c", &(0..10).map(named_point_with_multi).collect::<Vec<_>>())
+        .upsert_batch(
+            "c",
+            &(0..10).map(named_point_with_multi).collect::<Vec<_>>(),
+        )
         .unwrap();
     let current = engine.collection_config("c").unwrap().unwrap();
 
     // Touching the sparse threshold is misuse.
     let mut bad = current.clone();
     bad.vectors.get_mut("s").map(|space| {
-        *space = VectorSpaceConfig::sparse(DistanceMetric::Dot)
-            .with_sparse_full_scan_threshold(10);
+        *space = VectorSpaceConfig::sparse(DistanceMetric::Dot).with_sparse_full_scan_threshold(10);
     });
     assert!(engine.update_index_and_quantization("c", &bad).is_err());
     // Sparse spaces cannot gain a graph or quantization.
@@ -408,9 +405,7 @@ fn named_rejects_sparse_multi_and_scope_misuse() {
     );
     assert!(engine.update_index_and_quantization("c", &bad).is_err());
     // An identical config is a no-op success.
-    engine
-        .update_index_and_quantization("c", &current)
-        .unwrap();
+    engine.update_index_and_quantization("c", &current).unwrap();
 }
 
 #[test]
@@ -459,15 +454,10 @@ fn kind_update_accepts_noop_and_rejects_tiers() {
     let dir = tempfile::tempdir().unwrap();
     let engine = LocalVectorEngine::open(dir.path()).unwrap();
     engine
-        .create_collection(
-            "s",
-            &CollectionConfig::with_sparse(DistanceMetric::Dot),
-        )
+        .create_collection("s", &CollectionConfig::with_sparse(DistanceMetric::Dot))
         .unwrap();
     let current = engine.collection_config("s").unwrap().unwrap();
-    engine
-        .update_index_and_quantization("s", &current)
-        .unwrap();
+    engine.update_index_and_quantization("s", &current).unwrap();
     let mut bad = current.clone();
     bad.index = IndexConfig::Hnsw(hnsw(8, 32));
     assert!(engine.update_index_and_quantization("s", &bad).is_err());
@@ -559,9 +549,7 @@ fn multi_kind_update_accepts_noop_and_rejects_tiers() {
         )
         .unwrap();
     let current = engine.collection_config("m").unwrap().unwrap();
-    engine
-        .update_index_and_quantization("m", &current)
-        .unwrap();
+    engine.update_index_and_quantization("m", &current).unwrap();
     let mut bad = current.clone();
     bad.index = IndexConfig::Hnsw(hnsw(8, 32));
     assert!(engine.update_index_and_quantization("m", &bad).is_err());

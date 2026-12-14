@@ -21,9 +21,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VectorSearchError};
-use crate::types::{
-    DistanceMetric, IndexConfig, Memory, QuantizationConfig,
-};
+use crate::types::{DistanceMetric, IndexConfig, Memory, QuantizationConfig};
 
 /// On-disk format version written into `meta.bin`.
 ///

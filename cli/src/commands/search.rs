@@ -1,12 +1,11 @@
 use serde_json::{json, Value};
-use simvec::{LocalVectorEngine, PointId, SearchMode, SearchQuery, restore_snapshot, verify_snapshot};
+use simvec::{LocalVectorEngine, SearchMode, SearchQuery};
 
 use crate::dto;
 use crate::error::{CliError, Result};
-use crate::loader::{self, DataFormat, ImportOptions};
 use crate::output::Output;
 
-use super::{collection_config, flag_arg, is_flag_token, number_arg, optional_flag_arg, point_id, require};
+use super::{flag_arg, is_flag_token, number_arg, optional_flag_arg, require};
 
 pub(super) fn run(engine: &LocalVectorEngine, output: &mut Output, command: &str, args: &[String]) -> Result<()> {
     match command {

@@ -36,15 +36,17 @@ mod recorder;
 mod snapshot;
 mod types;
 
-pub use histogram::{LatencySummary, PowerLatencyHistogram, WindowedHistogram, WindowedSummary};
-pub(crate) use histogram::{mono_now_ms, unix_ms_now};
+#[cfg(feature = "wasm")]
+pub(crate) use histogram::mono_now_ms;
+pub(crate) use histogram::unix_ms_now;
 #[cfg(test)]
 pub(crate) use histogram::CLOCK_MS;
+pub use histogram::{LatencySummary, PowerLatencyHistogram, WindowedHistogram, WindowedSummary};
 
 pub use types::{ErrorBreakdown, IndexTier, SearchExecStats, SearchPath, SearchRetry};
 
-pub use recorder::Metrics;
 pub(crate) use recorder::timed_write_lock;
+pub use recorder::Metrics;
 
 pub use snapshot::MetricsSnapshot;
 
@@ -229,7 +231,7 @@ mod tests {
         let s = h.summary();
         assert_eq!(s.summary.count, 2);
         assert_eq!(s.coverage_ms, 2_000); // two active slices (epoch 0 and 2)
-        // Past the full window: only the fresh sample survives.
+                                          // Past the full window: only the fresh sample survives.
         CLOCK_MS.with(|c| c.set(Some(60_000)));
         h.record(500);
         let s = h.summary();
@@ -301,4 +303,3 @@ mod tests {
         assert_eq!(s.compaction_window.summary.count, 0);
     }
 }
-

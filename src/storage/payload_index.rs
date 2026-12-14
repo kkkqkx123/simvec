@@ -48,7 +48,9 @@ pub(crate) use text_index::{TextExport, TextIndex};
 pub(crate) use uuid_index::UuidIndex;
 
 use crate::error::{Result, VectorSearchError};
-use crate::types::{ConditionType, FilterCondition, Payload, PayloadSchemaType, PointId, VectorFilter};
+use crate::types::{
+    ConditionType, FilterCondition, Payload, PayloadSchemaType, PointId, VectorFilter,
+};
 
 /// A persisted payload index definition (`payload_indexes.json`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -81,9 +83,7 @@ impl FieldIndex {
             PayloadSchemaType::Uuid => Self::Uuid(UuidIndex::new(field, capacity)),
             PayloadSchemaType::Geo => Self::Geo(GeoIndex::new(capacity)),
             PayloadSchemaType::Text => Self::Text(TextIndex::new(capacity)),
-            PayloadSchemaType::Keyword => {
-                Self::Map(MapIndex::new(field, capacity))
-            }
+            PayloadSchemaType::Keyword => Self::Map(MapIndex::new(field, capacity)),
         }
     }
 
@@ -253,12 +253,21 @@ pub(crate) struct PersistedField {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum PersistedFieldIndex {
     Bool(BoolExport),
-    Datetime { values: Vec<i64>, slots: Vec<u32> },
+    Datetime {
+        values: Vec<i64>,
+        slots: Vec<u32>,
+    },
     Map(Vec<(super::payload_key::Key, Vec<u64>)>),
-    Numeric { values: Vec<f64>, slots: Vec<u32> },
+    Numeric {
+        values: Vec<f64>,
+        slots: Vec<u32>,
+    },
     Geo(Vec<(u32, crate::types::GeoPoint)>),
     Text(TextExport),
-    Uuid { values: Vec<String>, slots: Vec<u32> },
+    Uuid {
+        values: Vec<String>,
+        slots: Vec<u32>,
+    },
 }
 
 const INDEX_FILE: &str = "field_indexes.bin";
@@ -701,9 +710,12 @@ impl PayloadIndexManager {
         if let Some(min_should) = filter.min_should.as_ref() {
             if min_should.conditions.is_empty() {
                 // Constrains nothing; skip without affecting coverage.
-            } else if let Some(counted) =
-                self.should_mask(&min_should.conditions, min_should.min_count, capacity, resolve_id)
-            {
+            } else if let Some(counted) = self.should_mask(
+                &min_should.conditions,
+                min_should.min_count,
+                capacity,
+                resolve_id,
+            ) {
                 plan.indexes_used.push("min_should".to_string());
                 acc = Some(match acc {
                     Some(prev) => prev & counted,
