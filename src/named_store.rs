@@ -35,6 +35,7 @@ use crate::types::{Payload, PointId, StorageConfig, VectorKind};
 mod lifecycle;
 mod read;
 mod score;
+mod search;
 mod state;
 mod vector_access;
 mod write;

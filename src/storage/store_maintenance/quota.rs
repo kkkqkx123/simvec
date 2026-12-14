@@ -1,0 +1,198 @@
+use std::sync::Arc;
+
+use crate::error::{Result, VectorSearchError};
+use crate::types::IndexConfig;
+
+use super::super::{CollectionStore, StoreInner};
+
+impl CollectionStore {
+    /// Byte estimate for the quota check without taking the store lock.
+    /// The caller must hold `inner`; all other handles are lock-free.
+    pub(crate) fn estimate_locked(&self, inner: &StoreInner) -> u64 {
+        let meta = &inner.meta;
+        let dim = meta.vector_size;
+        let dtype = self.data_arc().vectors.dtype_meta();
+        let mut total = meta.slot_capacity * dtype.bytes_per_vector(dim) as u64;
+        // Payload pointer table: 12 bytes per slot.
+        total += meta.next_slot * 12;
+        // Payload data area: one page per `blocks_per_page` slots, sized by
+        // the configured payload geometry rather than the historical default.
+        let blocks_per_page =
+            (self.storage.payload_page_size / self.storage.payload_block_size).max(1) as u64;
+        let pages = meta.next_slot.div_ceil(blocks_per_page).max(1);
+        total += pages * self.storage.payload_page_size as u64;
+        // Directory file: keys (8 B/slot) plus the tombstone bitmap
+        // (1 bit/slot, rounded up to whole bytes).
+        total += meta.slot_capacity * 8 + meta.slot_capacity.div_ceil(8);
+        // HNSW graph: Arc node per slot plus per-layer adjacency up to 2*m.
+        if let IndexConfig::Hnsw(hnsw) = &meta.index {
+            let per_node = 64 + (2 * hnsw.m as u64 + 1) * 4;
+            total += meta.next_slot * per_node;
+        }
+        // Quantized codes: derived file plus in-memory codebook for Product.
+        if let Some(qc) = meta.quantization_config.as_ref() {
+            total += meta.slot_capacity * qc.quant_bytes_per_vector(meta.vector_size) as u64;
+            let data = self.data_arc();
+            if let Some(q) = data.quant.read().as_ref() {
+                let snap = q.meta_snapshot();
+                if let Some(cb) = snap.codebook.as_ref() {
+                    total += cb.len() as u64 * 4;
+                }
+            };
+        }
+        total += self.wal.appended_bytes();
+        total
+    }
+
+    /// Estimated resident index footprint in bytes.
+    ///
+    /// Covers the dense vector area (allocated capacity), the payload data
+    /// pages, the payload pointer table, the directory files, the published
+    /// HNSW graph (node table plus adjacency estimates) and the current WAL.
+    /// It is an admission estimate, not an accounting figure: callers use it
+    /// to judge whether a collection fits the host before writing.
+    pub fn memory_estimate(&self) -> u64 {
+        let inner = self.inner.read();
+        self.estimate_locked(&inner)
+    }
+
+    /// Projected estimate after `fresh` new slots. Overwrites allocate a
+    /// fresh slot, so the live admission count undercounts bytes; callers
+    /// pass the upsert count, not the new-id count.
+    pub(crate) fn quota_projection_locked(
+        &self,
+        inner: &StoreInner,
+        fresh: u64,
+        payload_bytes: u64,
+    ) -> u64 {
+        let dim = inner.meta.vector_size;
+        let stride = self.data_arc().vectors.dtype_meta().bytes_per_vector(dim) as u64;
+        self.estimate_locked(inner)
+            .saturating_add(fresh.saturating_mul(stride))
+            .saturating_add(payload_bytes)
+    }
+
+    /// Enforce the byte quota pair. Hard overuse fails with
+    /// `InsufficientSpace`; soft overuse records a hit and warns.
+    /// Returns whether the soft quota is crossed. Replay bypasses this:
+    /// only the pre-log admission path calls it. `payload_bytes` carries
+    /// the batch's upsert payload JSON length on top of the conservative
+    /// vector-stride projection, so large payloads cannot bypass the quota.
+    pub(crate) fn check_byte_quota_locked(
+        &self,
+        inner: &StoreInner,
+        fresh: u64,
+        payload_bytes: u64,
+    ) -> Result<bool> {
+        let soft = inner.meta.soft_bytes;
+        let hard = inner.meta.max_bytes;
+        if soft.is_none() && hard.is_none() {
+            return Ok(false);
+        }
+        let projected = self.quota_projection_locked(inner, fresh, payload_bytes);
+        let soft_hit = soft.is_some_and(|s| projected > s);
+        if soft_hit {
+            self.metrics.record_quota_soft_hit();
+            tracing::warn!(collection = %inner.meta.collection, projected, soft = ?soft, hard = ?hard, "byte soft quota crossed; writes still succeed");
+        }
+        if let Some(hard) = hard {
+            if projected > hard {
+                self.metrics.record_quota_hard_reject();
+                return Err(VectorSearchError::InsufficientSpace {
+                    operation: format!("upsert into {}", inner.meta.collection),
+                    needed: projected,
+                    available: hard,
+                });
+            }
+        }
+        Ok(soft_hit)
+    }
+
+    /// Grow storage to accommodate `needed_slots` slots (0-indexed high water).
+    ///
+    /// Refuses to grow past the collection's optional `max_points` cap: the
+    /// cap is the caller's admission contract, so an over-limit upsert fails
+    /// loudly instead of silently allocating index memory the host may not
+    /// have.
+    pub(crate) fn ensure_capacity(&self, inner: &mut StoreInner, needed_slots: u64) -> Result<()> {
+        if needed_slots <= inner.meta.slot_capacity {
+            return Ok(());
+        }
+        if inner.meta.max_bytes.is_some() || inner.meta.soft_bytes.is_some() {
+            let growth = needed_slots.saturating_sub(inner.meta.slot_capacity);
+            let projected = self.quota_projection_locked(inner, growth, 0);
+            if let Some(soft) = inner.meta.soft_bytes {
+                if projected > soft {
+                    self.metrics.record_quota_soft_hit();
+                }
+            }
+            if let Some(hard) = inner.meta.max_bytes {
+                if projected > hard {
+                    self.metrics.record_quota_hard_reject();
+                    return Err(VectorSearchError::InsufficientSpace {
+                        operation: format!("grow {}", inner.meta.collection),
+                        needed: projected,
+                        available: hard,
+                    });
+                }
+            }
+        }
+        // Bulk inserts arrive in segment-sized batches, so growing exactly to
+        // `needed_slots` would grow and checkpoint on every batch: each growth
+        // checkpoints every payload segment, which is O(segments) fsyncs per
+        // batch and drifts with the collection size. Double the address space
+        // when no byte quota constrains it so growth (and its checkpoint) is
+        // logarithmic; quota checks above still gate on `needed_slots`, and
+        // quota-bound collections keep exact growth.
+        let current = inner.meta.slot_capacity;
+        let seg = inner.meta.segment_slots as u64;
+        let unbounded = inner.meta.max_bytes.is_none() && inner.meta.soft_bytes.is_none();
+        let target = if unbounded && seg > 0 && current > 0 {
+            needed_slots
+                .max(current.saturating_mul(2))
+                .max(current.saturating_add(seg))
+        } else {
+            needed_slots
+        };
+        let meta = &mut inner.meta;
+        if let Some(cap) = meta.max_points {
+            // The cap bounds live points, not the slot address space: a
+            // reclaimed or tombstoned slot still occupies an address, so
+            // comparing the frontier would reject writes the admission path
+            // already accepted.
+            let live = meta.live_count + 1;
+            if live > cap {
+                return Err(VectorSearchError::CapacityExceeded {
+                    collection: meta.collection.clone(),
+                    max_points: cap,
+                    requested: live,
+                });
+            }
+        }
+        let data = self.data_arc();
+        data.vectors.grow_to(target)?;
+        let new_capacity = data.vectors.slot_capacity();
+        data.keys.grow_to(new_capacity)?;
+        if let Some(q) = data.quant.read().as_ref() {
+            // Quant file growth mirrors vectors capacity; zero-fill new range.
+            if let Err(e) = q.grow_to(new_capacity) {
+                tracing::warn!(error = %e, "quant grow_to failed; rebuild will recreate the file");
+            }
+        }
+
+        let next = data.tombstones.load().resized(new_capacity as usize);
+        data.tombstones.store(Arc::new(next));
+
+        meta.slot_capacity = new_capacity;
+        inner.filter_bitmap.resize(new_capacity as usize);
+        inner.payload_indexes.resize(new_capacity as usize);
+        // Growth only allocates the new address space; durability of the new
+        // slots comes from the WAL plus the regular checkpoint, so no full
+        // payload sync happens here.
+        let ps_guard = data.payload_store.load();
+        if let Some(ps) = ps_guard.as_ref().as_ref() {
+            let _ = ps.ensure_segments(new_capacity);
+        }
+        Ok(())
+    }
+}
