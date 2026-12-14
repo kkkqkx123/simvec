@@ -537,38 +537,33 @@ impl SpaceAnn {
         Ok(true)
     }
 
-    /// Approximate kNN probe over an authoritative vector source. Returns
-    /// `(output_score, global_slot)` pairs. An untrained index returns no
-    /// candidates, which callers treat as a signal to fall back to exact scan.
-    /// Quantized traversal applies when codes are ready; use `probe_exact`
-    /// for a per-query ignore that must bypass the codes.
-    pub(crate) fn probe(
+    /// Approximate kNN probe with layer-0 beam counts for metrics and `SearchExecStats`.
+    /// Quantized traversal applies when codes are ready; scores stay approximate
+    /// either way because callers rescore survivors exactly.
+    pub(crate) fn probe_with_stats(
         &self,
         query: &[f32],
         ef: usize,
         k: usize,
         access: &dyn VectorAccess,
         query_norm: Option<f32>,
-    ) -> Result<Vec<(f32, u32)>> {
-        self.probe_impl(query, ef, k, access, true, query_norm)
+    ) -> Result<(Vec<(f32, u32)>, u64, u64)> {
+        self.probe_impl_with_stats(query, ef, k, access, true, query_norm)
     }
 
-    /// Same as `probe` with quantized traversal disabled: the graph walk
-    /// decodes the authoritative column. Scores stay approximate either way —
-    /// callers rescore every survivor exactly — so this only changes which
-    /// slots are visited, never a returned score.
-    pub(crate) fn probe_exact(
+    /// Exact-traversal variant of `probe_with_stats`: bypasses quantized codes.
+    pub(crate) fn probe_exact_with_stats(
         &self,
         query: &[f32],
         ef: usize,
         k: usize,
         access: &dyn VectorAccess,
         query_norm: Option<f32>,
-    ) -> Result<Vec<(f32, u32)>> {
-        self.probe_impl(query, ef, k, access, false, query_norm)
+    ) -> Result<(Vec<(f32, u32)>, u64, u64)> {
+        self.probe_impl_with_stats(query, ef, k, access, false, query_norm)
     }
 
-    fn probe_impl(
+    fn probe_impl_with_stats(
         &self,
         query: &[f32],
         ef: usize,
@@ -576,15 +571,11 @@ impl SpaceAnn {
         access: &dyn VectorAccess,
         use_quant: bool,
         query_norm: Option<f32>,
-    ) -> Result<Vec<(f32, u32)>> {
+    ) -> Result<(Vec<(f32, u32)>, u64, u64)> {
         let guard = self.index.load_full();
         let Some(index) = guard.as_ref() else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0, 0));
         };
-        // Quantized traversal when codes are ready: the graph walk compares
-        // codes instead of decoding the authoritative column. Candidate scores
-        // are discarded by the caller, which rescoring makes exact, so this
-        // only affects which slots are visited.
         if use_quant {
             if let Some(quant) = self.quant.as_ref() {
                 if let Some(result) = quant.with_query(query, |qctx| {
@@ -603,9 +594,10 @@ impl SpaceAnn {
                         }),
                         query_norm,
                     };
-                    index.probe_candidates(ef, k, &ctx)
+                    index.probe_candidates_with_stats(ef, k, &ctx)
                 })? {
-                    return result;
+                    let (hits, stats) = result?;
+                    return Ok((hits, stats.visited as u64, stats.decoded as u64));
                 }
             }
         }
@@ -619,7 +611,8 @@ impl SpaceAnn {
             quant: None,
             query_norm,
         };
-        index.probe_candidates(ef, k, &ctx)
+        let (hits, stats) = index.probe_candidates_with_stats(ef, k, &ctx)?;
+        Ok((hits, stats.visited as u64, stats.decoded as u64))
     }
 
     /// Whether a trained graph is available.

@@ -26,7 +26,7 @@ pub(super) fn test_persisted_roundtrip_preserves_topology() {
 
     let q = vec![50.0; DIM];
     let a = original
-        .probe_candidates(
+        .probe_candidates_with_stats(
             32,
             10,
             &HnswSearchContext {
@@ -40,9 +40,9 @@ pub(super) fn test_persisted_roundtrip_preserves_topology() {
                 query_norm: None,
             },
         )
-        .unwrap();
+        .unwrap().0;
     let b = restored
-        .probe_candidates(
+        .probe_candidates_with_stats(
             32,
             10,
             &HnswSearchContext {
@@ -56,7 +56,7 @@ pub(super) fn test_persisted_roundtrip_preserves_topology() {
                 query_norm: None,
             },
         )
-        .unwrap();
+        .unwrap().0;
     assert_eq!(a, b, "restored graph must answer identically");
 }
 

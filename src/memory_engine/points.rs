@@ -200,9 +200,23 @@ impl MemoryEngine {
         })
     }
 
-    /// Fetch a point by id.
+    /// Fetch a point by id. Records `get` latency and failures.
     pub fn get(&self, collection: &str, point_id: &PointId) -> Result<Option<VectorPoint>> {
-        self.with_collection(collection, |c| Ok(c.points.get(point_id).cloned()))
+        let started = super::op_start();
+        let result = self.with_collection(collection, |c| Ok(c.points.get(point_id).cloned()));
+        let elapsed = super::op_elapsed(started);
+        // Metrics live behind the collection lock; a missing collection has no
+        // `Metrics` to record into, so only store-level outcomes are counted.
+        if let Ok(coll) = self.collections.read() {
+            if let Some(c) = coll.get(collection) {
+                if result.is_ok() {
+                    c.metrics.record_get(elapsed);
+                } else {
+                    c.metrics.record_get_error(elapsed);
+                }
+            }
+        }
+        result
     }
 
     /// Number of live points.
@@ -223,7 +237,7 @@ impl MemoryEngine {
         })
     }
 
-    /// Paginated scan ordered by point id string.
+    /// Paginated scan ordered by point id string. Records `scroll` latency.
     pub fn scroll(
         &self,
         collection: &str,
@@ -232,7 +246,8 @@ impl MemoryEngine {
         with_payload: Option<bool>,
         with_vector: Option<bool>,
     ) -> Result<(Vec<VectorPoint>, Option<PointId>)> {
-        self.with_collection(collection, |c| {
+        let started = super::op_start();
+        let result = self.with_collection(collection, |c| {
             let mut ids: Vec<&PointId> = c.points.keys().collect();
             ids.sort_by_key(|a| a.to_string());
             let mut skipping = offset.is_some();
@@ -267,12 +282,24 @@ impl MemoryEngine {
                 }
             }
             Ok((results, last))
-        })
+        });
+        let elapsed = super::op_elapsed(started);
+        if let Ok(coll) = self.collections.read() {
+            if let Some(c) = coll.get(collection) {
+                if result.is_ok() {
+                    c.metrics.record_scroll(elapsed);
+                } else {
+                    c.metrics.record_scroll_error(elapsed);
+                }
+            }
+        }
+        result
     }
 
     /// Paginated scan over points matching `filter`, ordered by id string.
     /// `limit` counts only matching points; the cursor is the last match.
     /// A short page does not imply exhaustion: page until an empty page.
+    /// Records `scroll` latency.
     pub fn scroll_by_filter(
         &self,
         collection: &str,
@@ -282,7 +309,8 @@ impl MemoryEngine {
         with_payload: Option<bool>,
         with_vector: Option<bool>,
     ) -> Result<(Vec<VectorPoint>, Option<PointId>)> {
-        self.with_collection(collection, |c| {
+        let started = super::op_start();
+        let result = self.with_collection(collection, |c| {
             let mut ids: Vec<&PointId> = c.points.keys().collect();
             ids.sort_by_key(|a| a.to_string());
             let mut skipping = offset.is_some();
@@ -320,6 +348,17 @@ impl MemoryEngine {
                 }
             }
             Ok((results, last))
-        })
+        });
+        let elapsed = super::op_elapsed(started);
+        if let Ok(coll) = self.collections.read() {
+            if let Some(c) = coll.get(collection) {
+                if result.is_ok() {
+                    c.metrics.record_scroll(elapsed);
+                } else {
+                    c.metrics.record_scroll_error(elapsed);
+                }
+            }
+        }
+        result
     }
 }

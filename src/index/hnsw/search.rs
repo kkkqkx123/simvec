@@ -246,19 +246,10 @@ impl HnswIndex {
     }
 
     /// Approximate kNN: greedy descent to layer 1, full search at layer 0.
-    /// Returns `(score, slot)` pairs in output-score space (higher is
-    /// better), unsorted; shared post-processing stays in `CollectionStore`.
-    pub(crate) fn probe_candidates(
-        &self,
-        ef: usize,
-        k: usize,
-        ctx: &HnswSearchContext<'_>,
-    ) -> Result<Vec<(f32, u32)>> {
-        Ok(self.probe_candidates_with_stats(ef, k, ctx)?.0)
-    }
-
-    /// Same traversal as [`Self::probe_candidates`], plus the layer-0 beam
-    /// counts summed for the one-shot query profiler.
+    /// Returns candidate `(score, slot)` pairs in output-score space (higher
+    /// is better), unsorted, plus the layer-0 beam counts summed for the
+    /// one-shot query profiler; shared post-processing stays in
+    /// `CollectionStore`.
     pub(crate) fn probe_candidates_with_stats(
         &self,
         ef: usize,
@@ -301,7 +292,7 @@ impl HnswIndex {
         ))
     }
 
-    /// Iterative kNN: like `probe_candidates` but resumes from discarded
+    /// Iterative kNN: like `probe_candidates_with_stats` but resumes from discarded
     /// candidates when the initial search yields fewer than `k` results.
     /// Each iteration feeds the previous round's discarded candidates as new
     /// entry points, expanding the search frontier until `k` results are

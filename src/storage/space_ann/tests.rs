@@ -58,15 +58,15 @@ fn rebuild_probe_and_reopen_without_vectors_file() {
     assert!(!ann_dir.join("vectors.bin").exists());
     assert!(ann_dir.join("hnsw.bin").exists());
 
-    let hits = ann.probe(&[0.0, 0.0, 1.0], 32, 5, &access, None).unwrap();
+    let hits = ann.probe_with_stats(&[0.0, 0.0, 1.0], 32, 5, &access, None).unwrap().0;
     assert!(!hits.is_empty());
 
     let reopened =
         SpaceAnn::open(&gen, "dense", DIM, DistanceMetric::Euclid, config, None, 40).unwrap();
     assert!(reopened.is_trained());
     let hits2 = reopened
-        .probe(&[0.0, 0.0, 1.0], 32, 5, &access, None)
-        .unwrap();
+        .probe_with_stats(&[0.0, 0.0, 1.0], 32, 5, &access, None)
+        .unwrap().0;
     assert!(!hits2.is_empty());
 }
 
@@ -103,7 +103,7 @@ fn incremental_insert_and_delete_affect_probe() {
         !ann.needs_rebuild(31),
         "incremental inserts keep the graph current"
     );
-    let hits = ann.probe(&[30.0, 0.0, 1.0], 64, 1, &access, None).unwrap();
+    let hits = ann.probe_with_stats(&[30.0, 0.0, 1.0], 64, 1, &access, None).unwrap().0;
     assert!(
         hits.iter().any(|(_, slot)| *slot == 30),
         "inserted point must be reachable"
@@ -122,8 +122,8 @@ fn incremental_insert_and_delete_affect_probe() {
     )
     .unwrap();
     let hits2 = reopened
-        .probe(&[30.0, 0.0, 1.0], 64, 1, &access, None)
-        .unwrap();
+        .probe_with_stats(&[30.0, 0.0, 1.0], 64, 1, &access, None)
+        .unwrap().0;
     assert!(
         hits2.iter().any(|(_, slot)| *slot == 30),
         "persisted insert must survive reopen"
@@ -157,7 +157,7 @@ fn quantized_probe_takes_the_code_path() {
 
     // Codes are usable and the probe routes through them.
     QUANTIZED_PROBES.store(0, Ordering::Relaxed);
-    let hits = ann.probe(&[0.0, 0.0, 1.0], 32, 5, &access, None).unwrap();
+    let hits = ann.probe_with_stats(&[0.0, 0.0, 1.0], 32, 5, &access, None).unwrap().0;
     assert!(!hits.is_empty());
     assert!(
         QUANTIZED_PROBES.load(Ordering::Relaxed) > 0,
@@ -349,8 +349,8 @@ fn recall_at_k(
     for query in queries {
         let truth = brute_force(rows, query, k);
         let hits: Vec<u32> = ann
-            .probe(query, 200, k, access, None)
-            .unwrap()
+            .probe_with_stats(query, 200, k, access, None)
+            .unwrap().0
             .into_iter()
             .map(|(_, slot)| slot)
             .collect();
@@ -441,8 +441,8 @@ fn remapped_graph_keeps_topology_and_has_no_dangling_edges() {
     let (new_segments, _) = mmap_source_dim(&new_dir, &kept_rows, RDIM);
     let new_access = MmapVectorAccess::new(&new_segments, 1 << 20, RDIM);
     let hits = ann
-        .probe(&kept_rows[3].1, 64, 5, &new_access, None)
-        .unwrap();
+        .probe_with_stats(&kept_rows[3].1, 64, 5, &new_access, None)
+        .unwrap().0;
     assert!(!hits.is_empty());
     assert_eq!(hits[0].1, 3, "the exact-match row must come back first");
 }
@@ -500,8 +500,8 @@ fn remap_drops_edges_to_deleted_slots_and_repairs_them() {
     let (new_segments, _) = mmap_source_dim(&new_dir, &kept_rows, RDIM);
     let new_access = MmapVectorAccess::new(&new_segments, 1 << 20, RDIM);
     let hits = ann
-        .probe(&kept_rows[11].1, 64, 5, &new_access, None)
-        .unwrap();
+        .probe_with_stats(&kept_rows[11].1, 64, 5, &new_access, None)
+        .unwrap().0;
     assert!(!hits.is_empty());
     assert!(hits.iter().all(|(_, slot)| (*slot as usize) < kept.len()));
     assert_eq!(hits[0].1, 11);

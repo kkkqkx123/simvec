@@ -16,7 +16,7 @@ pub(super) fn test_probe_respects_tombstones() {
     bits.set(3, true);
     let tombstones = TombstoneBits::from_bits(bits);
     let hits = index
-        .probe_candidates(
+        .probe_candidates_with_stats(
             64,
             100,
             &HnswSearchContext {
@@ -30,13 +30,13 @@ pub(super) fn test_probe_respects_tombstones() {
                 query_norm: None,
             },
         )
-        .unwrap();
+        .unwrap().0;
     assert!(!hits.iter().any(|&(_, s)| s == 3));
 
     // The tombstoned node stays navigable: dropping the filter brings it
     // back without any structural repair.
     let hits = index
-        .probe_candidates(
+        .probe_candidates_with_stats(
             64,
             100,
             &HnswSearchContext {
@@ -50,7 +50,7 @@ pub(super) fn test_probe_respects_tombstones() {
                 query_norm: None,
             },
         )
-        .unwrap();
+        .unwrap().0;
     assert!(hits.iter().any(|&(_, s)| s == 3));
 }
 
@@ -143,7 +143,7 @@ pub(super) fn test_recall_against_exact_scan() {
     let truth: HashSet<u32> = exact[..5].iter().map(|&(_, s)| s).collect();
 
     let hits = index
-        .probe_candidates(
+        .probe_candidates_with_stats(
             32,
             5,
             &HnswSearchContext {
@@ -157,7 +157,7 @@ pub(super) fn test_recall_against_exact_scan() {
                 query_norm: None,
             },
         )
-        .unwrap();
+        .unwrap().0;
     let found = hits.iter().filter(|&&(_, s)| truth.contains(&s)).count();
     assert!(found >= 3, "recall@5 too low: {found}/5");
 }
@@ -211,7 +211,7 @@ pub(super) fn test_iterative_scan_improves_recall() {
 
     // One-shot with small ef.
     let small_ef = 4;
-    let oneshot = index.probe_candidates(small_ef, 5, &ctx).unwrap();
+    let oneshot = index.probe_candidates_with_stats(small_ef, 5, &ctx).unwrap().0;
     let oneshot_found = oneshot.iter().filter(|&&(_, s)| truth.contains(&s)).count();
 
     // Iterative scan with the same small ef, 3 iterations.

@@ -65,6 +65,9 @@ pub struct CollectionInfo {
     /// Estimated resident index footprint in bytes (vectors, payload pages,
     /// pointer table, directory files, ANN graph and the current WAL), so
     /// callers can judge whether a collection fits the host before writing.
+    /// Quota admission uses `maintenance_status.quota_used_bytes`, not this
+    /// field added to anything: `memory_bytes` is a resident estimate while
+    /// `quota_used_bytes` is the authoritative admission projection.
     pub memory_bytes: u64,
     /// Soft byte quota mirrored from config. `None` = no soft limit.
     #[serde(default)]
@@ -95,8 +98,8 @@ pub struct MaintenanceStatus {
     /// Lowest LSN durable in every segment (the WAL ACK floor before pins).
     pub persisted_lsn: u64,
     /// Bytes once held by `wal/blobs.bin`. The WAL is single-file per segment
-    /// with no separate blob shards, so this is always zero. Kept so the
-    /// observability surface stays stable.
+    /// with no separate blob shards, so this is always zero. Legacy gauge kept
+    /// so JSON shape stays stable; ignore it and use `wal_bytes` for log growth.
     #[serde(default)]
     pub wal_blob_bytes: u64,
     /// Valid data bytes currently held by the collection's WAL log. The
@@ -294,7 +297,8 @@ pub struct DiskUsage {
 /// [`crate::metrics::MetricsSnapshot`].
 ///
 /// Returned by `LocalVectorEngine::process_metrics`. Page-fault counters
-/// are process-wide gauges read from the OS (Linux only; `None` elsewhere);
+/// are process-wide monotonic counters (Linux only; `None` elsewhere);
+/// `rss_bytes`, thread and fd counts are point-in-time gauges;
 /// `disk` follows the same `Option` pattern (unix only).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProcessMetrics {
@@ -326,14 +330,70 @@ pub struct ProcessMetrics {
     /// Major (hard) page faults of this process over the OS lifetime.
     #[serde(default)]
     pub page_faults_major: Option<u64>,
+    /// Resident set size in bytes (Linux only; `None` elsewhere).
+    #[serde(default)]
+    pub rss_bytes: Option<u64>,
+    /// Live threads of this process (Linux only; `None` elsewhere).
+    #[serde(default)]
+    pub num_threads: Option<u64>,
+    /// Open file descriptors of this process (Linux only; `None` elsewhere).
+    #[serde(default)]
+    pub open_fds: Option<u64>,
+    /// Sum of `maintenance_error_count` over all loaded collections.
+    #[serde(default)]
+    pub maintenance_error_count: u64,
+    /// Newest `last_maintenance_error_unix_ms` over all collections, 0 when none.
+    #[serde(default)]
+    pub maintenance_last_error_unix_ms: u64,
     /// Disk usage of the engine root filesystem (unix only; `None`
     /// elsewhere, incl. wasm and Windows).
     #[serde(default)]
     pub disk: Option<DiskUsage>,
 }
 
+impl MaintenanceStatus {
+    /// Render durability/health as OpenMetrics gauges/counters. Pure formatting.
+    /// LSNs and byte counts are gauges (current water marks); the error count
+    /// is a counter. Per-segment water marks stay in JSON only to bound cardinality.
+    pub fn to_openmetrics(&self, prefix: &str, labels: &str) -> String {
+        let mut out = String::with_capacity(512);
+        let gauge = |out: &mut String, name: &str, value: f64| {
+            let rendered = if value.fract() == 0.0 && value.abs() < 9.0e15 {
+                format!("{}", value as i64)
+            } else {
+                format!("{value}")
+            };
+            out.push_str(&format!("# TYPE {prefix}_{name} gauge\n"));
+            out.push_str(&format!("{prefix}_{name}{{{labels}}} {rendered}\n"));
+        };
+        let counter = |out: &mut String, name: &str, value: u64| {
+            out.push_str(&format!("# TYPE {prefix}_{name} counter\n"));
+            out.push_str(&format!("{prefix}_{name}_total{{{labels}}} {value}\n"));
+        };
+        gauge(
+            &mut out,
+            "maintenance_healthy",
+            if self.healthy { 1.0 } else { 0.0 },
+        );
+        gauge(&mut out, "maintenance_persisted_lsn", self.persisted_lsn as f64);
+        gauge(&mut out, "maintenance_wal_bytes", self.wal_bytes as f64);
+        gauge(&mut out, "maintenance_gate_wait_ms", self.gate_wait_ms as f64);
+        gauge(&mut out, "maintenance_quota_used_bytes", self.quota_used_bytes as f64);
+        gauge(
+            &mut out,
+            "maintenance_quota_soft_exceeded",
+            if self.quota_soft_exceeded { 1.0 } else { 0.0 },
+        );
+        counter(&mut out, "maintenance_errors", self.maintenance_error_count);
+        out.push_str("# EOF\n");
+        out
+    }
+}
+
 impl ProcessMetrics {
-    /// Render process gauges as OpenMetrics text. Pure formatting.
+    /// Render process gauges/counters as OpenMetrics text. Pure formatting.
+    /// Queue depths, RSS, fds, threads and disk figures are gauges (current
+    /// values); page faults and maintenance errors are monotonic counters.
     pub fn to_openmetrics(&self, prefix: &str, labels: &str) -> String {
         let mut out = String::with_capacity(1024);
         let gauge = |out: &mut String, name: &str, value: f64| {
@@ -346,28 +406,59 @@ impl ProcessMetrics {
             out.push_str(&format!("{prefix}_{name}{{{labels}}} {rendered}\n"));
         };
         let counter = |out: &mut String, name: &str, value: u64| {
-            out.push_str(&format!("# TYPE {prefix}_{name} gauge\n"));
-            out.push_str(&format!("{prefix}_{name}{{{labels}}} {value}\n"));
+            out.push_str(&format!("# TYPE {prefix}_{name} counter\n"));
+            let sample = if name.ends_with("_total") {
+                name.to_string()
+            } else {
+                format!("{name}_total")
+            };
+            out.push_str(&format!("{prefix}_{sample}{{{labels}}} {value}\n"));
         };
         gauge(&mut out, "uptime_seconds", self.uptime_ms as f64 / 1e3);
-        counter(&mut out, "maintenance_jobs_pending", self.maintenance_jobs_pending);
-        counter(&mut out, "maintenance_pending_build", self.maintenance_pending_build);
-        counter(
+        gauge(
+            &mut out,
+            "maintenance_jobs_pending",
+            self.maintenance_jobs_pending as f64,
+        );
+        gauge(
+            &mut out,
+            "maintenance_pending_build",
+            self.maintenance_pending_build as f64,
+        );
+        gauge(
             &mut out,
             "maintenance_pending_checkpoint",
-            self.maintenance_pending_checkpoint,
+            self.maintenance_pending_checkpoint as f64,
         );
-        counter(&mut out, "maintenance_pending_compact", self.maintenance_pending_compact);
-        counter(&mut out, "maintenance_pending_drain", self.maintenance_pending_drain);
+        gauge(
+            &mut out,
+            "maintenance_pending_compact",
+            self.maintenance_pending_compact as f64,
+        );
+        gauge(
+            &mut out,
+            "maintenance_pending_drain",
+            self.maintenance_pending_drain as f64,
+        );
         if let Some(minor) = self.page_faults_minor {
             counter(&mut out, "page_faults_minor", minor);
         }
         if let Some(major) = self.page_faults_major {
             counter(&mut out, "page_faults_major", major);
         }
+        if let Some(rss) = self.rss_bytes {
+            gauge(&mut out, "rss_bytes", rss as f64);
+        }
+        if let Some(threads) = self.num_threads {
+            gauge(&mut out, "num_threads", threads as f64);
+        }
+        if let Some(fds) = self.open_fds {
+            gauge(&mut out, "open_fds", fds as f64);
+        }
+        counter(&mut out, "maintenance_errors", self.maintenance_error_count);
         if let Some(disk) = &self.disk {
-            counter(&mut out, "disk_total_bytes", disk.total_bytes);
-            counter(&mut out, "disk_avail_bytes", disk.avail_bytes);
+            gauge(&mut out, "disk_total_bytes", disk.total_bytes as f64);
+            gauge(&mut out, "disk_avail_bytes", disk.avail_bytes as f64);
             gauge(&mut out, "disk_used_ratio", disk.used_ratio);
         }
         out.push_str("# EOF\n");

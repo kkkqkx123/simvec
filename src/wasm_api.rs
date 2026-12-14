@@ -487,10 +487,11 @@ impl WasmEngine {
         Ok(snapshot.to_openmetrics("simvec", &label))
     }
 
-    /// Engine-level process gauges as OpenMetrics text. OS fields are absent
-    /// in the memory form.
+    /// Engine-level process gauges as OpenMetrics text. The memory form has
+    /// no OS handles, so resource gauges are absent, but the uptime anchor
+    /// is real.
     pub fn process_metrics_openmetrics(&self) -> Result<String, JsValue> {
-        Ok(crate::types::ProcessMetrics::default().to_openmetrics("simvec", ""))
+        Ok(self.inner.process_metrics().to_openmetrics("simvec", ""))
     }
 
     /// Zero a collection's operational metrics and restart its stats window.
@@ -501,9 +502,9 @@ impl WasmEngine {
     }
 
     /// Engine-level process gauges. The memory form has no OS handles, so
-    /// page-fault and disk gauges are `null` and the window anchor is 0.
+    /// page-fault, RSS and disk gauges are `None`; the uptime anchor is real.
     pub fn process_metrics(&self) -> Result<String, JsValue> {
-        let metrics = crate::types::ProcessMetrics::default();
+        let metrics = self.inner.process_metrics();
         serde_json::to_string(&metrics).map_err(err_to_js)
     }
 

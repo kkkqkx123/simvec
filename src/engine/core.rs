@@ -262,9 +262,39 @@ impl LocalVectorEngine {
 
     /// Health snapshot without going through the async trait.
     ///
-    /// A local engine is healthy by construction as long as it is open; the
-    /// value carries the name/version so a caller can log one object.
+    /// A local engine reports unhealthy when any loaded collection is
+    /// poisoned (a failed generation publish left the store read-only until
+    /// reopen) or when the root filesystem crossed the hard disk watermark
+    /// (ENOSPC imminent). Otherwise it is healthy by construction while open;
+    /// the value carries the name/version so a caller can log one object.
     pub fn health(&self) -> crate::types::HealthStatus {
+        for (name, handle) in self.stores.read().iter() {
+            let poisoned = match handle {
+                SpaceHandle::Dense(store) => store.is_poisoned(),
+                SpaceHandle::Named(store) => store.is_poisoned(),
+                SpaceHandle::Kind(store) => store.is_poisoned(),
+            };
+            if poisoned {
+                return crate::types::HealthStatus::unhealthy(
+                    self.engine_name(),
+                    self.engine_version(),
+                    format!("collection {name} is poisoned; reopen the engine"),
+                );
+            }
+        }
+        if let Some(disk) = super::maintenance::read_disk_usage(&self.root_dir) {
+            if disk.watermark == crate::types::DiskWatermark::Hard {
+                return crate::types::HealthStatus::unhealthy(
+                    self.engine_name(),
+                    self.engine_version(),
+                    format!(
+                        "disk hard watermark crossed: {:.1}% used, {} bytes avail",
+                        disk.used_ratio * 100.0,
+                        disk.avail_bytes
+                    ),
+                );
+            }
+        }
         crate::types::HealthStatus::healthy(self.engine_name(), self.engine_version())
     }
 
@@ -617,8 +647,12 @@ impl LocalVectorEngine {
             config.soft_bytes = store.soft_bytes();
             config.max_bytes = store.max_bytes();
             let used = store.memory_bytes();
-            let quota_used = used.saturating_add(store.quota_used_bytes());
+            // Admission is authoritative in `quota_used_bytes` (mapped vectors +
+            // postings + payload + WAL). `memory_bytes` is a separate resident
+            // estimate and must not be added to it.
+            let quota_used = store.quota_used_bytes();
             let soft_hit = store.soft_bytes().is_some_and(|soft| quota_used > soft);
+            let poisoned = store.is_poisoned();
             return Ok(CollectionInfo {
                 name: name.to_string(),
                 vector_count: live,
@@ -626,7 +660,9 @@ impl LocalVectorEngine {
                 points_count: live,
                 segments_count: 0,
                 config,
-                status: if soft_hit {
+                status: if poisoned {
+                    CollectionStatus::Red
+                } else if soft_hit {
                     CollectionStatus::Yellow
                 } else {
                     CollectionStatus::Green
@@ -667,8 +703,10 @@ impl LocalVectorEngine {
                 *space = updated;
             }
             let used = store.memory_bytes();
-            let quota_used = used.saturating_add(store.quota_used_bytes());
+            // See the named branch: admission uses `quota_used_bytes` alone.
+            let quota_used = store.quota_used_bytes();
             let soft_hit = store.soft_bytes().is_some_and(|soft| quota_used > soft);
+            let poisoned = store.is_poisoned();
             return Ok(CollectionInfo {
                 name: name.to_string(),
                 vector_count: live,
@@ -676,7 +714,9 @@ impl LocalVectorEngine {
                 points_count: live,
                 segments_count: 0,
                 config,
-                status: if soft_hit {
+                status: if poisoned {
+                    CollectionStatus::Red
+                } else if soft_hit {
                     CollectionStatus::Yellow
                 } else {
                     CollectionStatus::Green
@@ -712,6 +752,7 @@ impl LocalVectorEngine {
         }
         let used = store.memory_estimate();
         let soft_hit = meta.soft_bytes.is_some_and(|soft| used > soft);
+        let poisoned = store.is_poisoned();
         Ok(CollectionInfo {
             name: meta.collection.clone(),
             vector_count: live,
@@ -719,7 +760,9 @@ impl LocalVectorEngine {
             points_count: live,
             segments_count: segments as u64,
             config,
-            status: if soft_hit {
+            status: if poisoned {
+                CollectionStatus::Red
+            } else if soft_hit {
                 CollectionStatus::Yellow
             } else {
                 CollectionStatus::Green

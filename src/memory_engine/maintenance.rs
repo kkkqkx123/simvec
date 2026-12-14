@@ -45,9 +45,20 @@ impl MemoryEngine {
         self.count(collection)
     }
 
-    /// Metrics snapshot. Memory form reports an empty snapshot.
+    /// Metrics snapshot. Memory form reports the live per-collection counters.
     pub fn collection_metrics(&self, collection: &str) -> Result<MetricsSnapshot> {
         self.with_collection(collection, |c| Ok(c.metrics.snapshot()))
+    }
+
+    /// Engine-level process gauges for the memory form: real uptime anchor,
+    /// no maintenance queue, no OS handles. Page-fault, RSS, thread, fd and
+    /// disk gauges stay `None` here by construction.
+    pub fn process_metrics(&self) -> crate::types::ProcessMetrics {
+        crate::types::ProcessMetrics {
+            started_unix_ms: self.started_unix_ms,
+            uptime_ms: crate::metrics::unix_ms_now().saturating_sub(self.started_unix_ms),
+            ..Default::default()
+        }
     }
 
     /// Zero a collection's operational metrics and restart its stats window.

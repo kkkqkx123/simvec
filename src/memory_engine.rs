@@ -147,10 +147,19 @@ impl MemoryCollection {
 }
 
 /// Session-local engine. All operations are synchronous and apply inline.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MemoryEngine {
     collections: RwLock<HashMap<String, MemoryCollection>>,
     revision: AtomicU64,
+    /// Unix millis when this engine was created; anchors process uptime
+    /// (0 on wasm32, which has no wall clock).
+    started_unix_ms: u64,
+}
+
+impl Default for MemoryEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MemoryEngine {
@@ -168,6 +177,7 @@ impl MemoryEngine {
         Self {
             collections: RwLock::new(HashMap::new()),
             revision: AtomicU64::new(0),
+            started_unix_ms: crate::metrics::unix_ms_now(),
         }
     }
 

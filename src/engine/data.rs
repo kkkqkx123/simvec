@@ -293,12 +293,43 @@ impl LocalVectorEngine {
         }
     }
 
-    /// Fetch a point by id.
+    /// Fetch a point by id. Point-read latency and failures are recorded
+    /// in the collection `Metrics` (`get_total/get_errors/get`).
     pub fn get(&self, collection: &str, point_id: &PointId) -> Result<Option<VectorPoint>> {
         match self.require_handle(collection)? {
-            SpaceHandle::Named(named) => named.get(point_id),
-            SpaceHandle::Kind(kind) => kind.get(point_id),
-            SpaceHandle::Dense(store) => store.get(point_id),
+            SpaceHandle::Named(named) => {
+                let started = std::time::Instant::now();
+                let result = named.get(point_id);
+                let elapsed = started.elapsed();
+                if result.is_ok() {
+                    named.metrics().record_get(elapsed);
+                } else {
+                    named.metrics().record_get_error(elapsed);
+                }
+                result
+            }
+            SpaceHandle::Kind(kind) => {
+                let started = std::time::Instant::now();
+                let result = kind.get(point_id);
+                let elapsed = started.elapsed();
+                if result.is_ok() {
+                    kind.metrics().record_get(elapsed);
+                } else {
+                    kind.metrics().record_get_error(elapsed);
+                }
+                result
+            }
+            SpaceHandle::Dense(store) => {
+                let started = std::time::Instant::now();
+                let result = store.get(point_id);
+                let elapsed = started.elapsed();
+                if result.is_ok() {
+                    store.metrics().record_get(elapsed);
+                } else {
+                    store.metrics().record_get_error(elapsed);
+                }
+                result
+            }
         }
     }
 
@@ -415,7 +446,8 @@ impl LocalVectorEngine {
         }
     }
 
-    /// Paginated scan over live points in slot order.
+    /// Paginated scan over live points in slot order. Page latency and
+    /// failures are recorded in the collection `Metrics` (`scroll_*`).
     ///
     /// Returns up to `limit` points starting after `offset` (the last
     /// point_id from the previous page).
@@ -428,15 +460,46 @@ impl LocalVectorEngine {
         with_vector: Option<bool>,
     ) -> Result<(Vec<VectorPoint>, Option<PointId>)> {
         match self.require_handle(collection)? {
-            SpaceHandle::Named(named) => named.scroll(limit, offset, with_payload, with_vector),
-            SpaceHandle::Kind(kind) => kind.scroll(limit, offset, with_payload, with_vector),
-            SpaceHandle::Dense(store) => store.scroll(limit, offset, with_payload, with_vector),
+            SpaceHandle::Named(named) => {
+                let started = std::time::Instant::now();
+                let result = named.scroll(limit, offset, with_payload, with_vector);
+                let elapsed = started.elapsed();
+                if result.is_ok() {
+                    named.metrics().record_scroll(elapsed);
+                } else {
+                    named.metrics().record_scroll_error(elapsed);
+                }
+                result
+            }
+            SpaceHandle::Kind(kind) => {
+                let started = std::time::Instant::now();
+                let result = kind.scroll(limit, offset, with_payload, with_vector);
+                let elapsed = started.elapsed();
+                if result.is_ok() {
+                    kind.metrics().record_scroll(elapsed);
+                } else {
+                    kind.metrics().record_scroll_error(elapsed);
+                }
+                result
+            }
+            SpaceHandle::Dense(store) => {
+                let started = std::time::Instant::now();
+                let result = store.scroll(limit, offset, with_payload, with_vector);
+                let elapsed = started.elapsed();
+                if result.is_ok() {
+                    store.metrics().record_scroll(elapsed);
+                } else {
+                    store.metrics().record_scroll_error(elapsed);
+                }
+                result
+            }
         }
     }
 
     /// Paginated scan over live points matching `filter`, in slot order.
     /// `limit` counts only matching points; the cursor is the last match.
     /// A short page does not imply exhaustion: page until an empty page.
+    /// Page latency and failures are recorded as `scroll` metrics.
     pub fn scroll_by_filter(
         &self,
         collection: &str,
@@ -448,13 +511,40 @@ impl LocalVectorEngine {
     ) -> Result<(Vec<VectorPoint>, Option<PointId>)> {
         match self.require_handle(collection)? {
             SpaceHandle::Named(named) => {
-                named.scroll_by_filter(filter, limit, offset, with_payload, with_vector)
+                let started = std::time::Instant::now();
+                let result =
+                    named.scroll_by_filter(filter, limit, offset, with_payload, with_vector);
+                let elapsed = started.elapsed();
+                if result.is_ok() {
+                    named.metrics().record_scroll(elapsed);
+                } else {
+                    named.metrics().record_scroll_error(elapsed);
+                }
+                result
             }
             SpaceHandle::Kind(kind) => {
-                kind.scroll_by_filter(filter, limit, offset, with_payload, with_vector)
+                let started = std::time::Instant::now();
+                let result =
+                    kind.scroll_by_filter(filter, limit, offset, with_payload, with_vector);
+                let elapsed = started.elapsed();
+                if result.is_ok() {
+                    kind.metrics().record_scroll(elapsed);
+                } else {
+                    kind.metrics().record_scroll_error(elapsed);
+                }
+                result
             }
             SpaceHandle::Dense(store) => {
-                store.scroll_by_filter(filter, limit, offset, with_payload, with_vector)
+                let started = std::time::Instant::now();
+                let result =
+                    store.scroll_by_filter(filter, limit, offset, with_payload, with_vector);
+                let elapsed = started.elapsed();
+                if result.is_ok() {
+                    store.metrics().record_scroll(elapsed);
+                } else {
+                    store.metrics().record_scroll_error(elapsed);
+                }
+                result
             }
         }
     }

@@ -297,10 +297,10 @@ impl NamedStore {
     }
 
     /// Like [`Self::search`], but also reports how the query executed.
-    /// The dense-space ANN probe leaves `candidates_visited`/`decoded`
-    /// `None` (the per-space graph probe does not expose per-query probe
-    /// counts); `path` reflects the attribution fix — `hnsw` when a trained
-    /// ANN actually served the query, `exact` otherwise.
+    /// The dense-space ANN probe reports layer-0 beam counts in
+    /// `candidates_visited`/`decoded` (summed over widening rounds);
+    /// `path` is `hnsw` when a trained ANN actually served the query,
+    /// `exact` otherwise.
     pub fn search_with_stats(
         &self,
         query: &SearchQuery,
@@ -502,16 +502,22 @@ impl NamedStore {
                     let mut hits: Vec<(f32, u32)> = Vec::new();
                     let mut rounds = 0usize;
                     let mut kept = 0usize;
+                    let mut visited: u64 = 0;
+                    let mut decoded: u64 = 0;
                     let dense_query_norm = crate::distance::query_norm_for_search(metric, values);
                     loop {
-                        hits = match if quant_exact {
-                            index.probe_exact(values, ef, k, access, dense_query_norm)
+                        let probe = if quant_exact {
+                            index.probe_exact_with_stats(values, ef, k, access, dense_query_norm)
                         } else {
-                            index.probe(values, ef, k, access, dense_query_norm)
-                        } {
-                            Ok(h) => h,
+                            index.probe_with_stats(values, ef, k, access, dense_query_norm)
+                        };
+                        let (batch, batch_visited, batch_decoded) = match probe {
+                            Ok(ok) => ok,
                             Err(_) => break,
                         };
+                        visited = visited.saturating_add(batch_visited);
+                        decoded = decoded.saturating_add(batch_decoded);
+                        hits = batch;
                         kept = hits
                             .iter()
                             .filter(|(_, slot)| {
@@ -540,6 +546,13 @@ impl NamedStore {
                     if kept >= target_n {
                         candidates = hits.into_iter().map(|(_score, slot)| (slot, 0.0)).collect();
                         used_ann = true;
+                        self.metrics.record_probe_stats(visited, decoded);
+                        if let Some(s) = sink.as_mut() {
+                            s.candidates_visited =
+                                Some(s.candidates_visited.unwrap_or(0).saturating_add(visited));
+                            s.candidates_decoded =
+                                Some(s.candidates_decoded.unwrap_or(0).saturating_add(decoded));
+                        }
                     }
                     // else: too few filter-passing candidates even after
                     // widening — fall through to a full exact scan below.

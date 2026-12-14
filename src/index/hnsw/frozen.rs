@@ -4,7 +4,7 @@
 //! [`MmapHnswLinks`] range table (plus the [`HnswLinkOverlay`]) instead of
 //! heap `Node` objects, so an untouched frozen segment pays no per-node
 //! `Arc`, no per-layer locks and no reverse edges. The traversal itself
-//! mirrors [`HnswIndex::probe_candidates`] exactly — same greedy descent,
+//! mirrors [`HnswIndex::probe_candidates_with_stats`] exactly — same greedy descent,
 //! same beam discipline, same tombstone/filter/quant handling — so the only
 //! observable difference from the heap path is resident memory, and the
 //! differential test below pins candidate equality.
@@ -602,7 +602,7 @@ mod tests {
                 quant: None,
                 query_norm: None,
             };
-            let want = heap.probe_candidates(24, 10, &ctx).unwrap();
+            let want = heap.probe_candidates_with_stats(24, 10, &ctx).unwrap().0;
             let got = frozen.probe_candidates_with_stats(24, 10, &ctx).unwrap().0;
             assert_eq!(scored_key(&got), scored_key(&want), "plain probe differs");
             let want_it = heap
@@ -657,7 +657,7 @@ mod tests {
             query_norm: None,
         };
         let want = frozen.probe_candidates_with_stats(24, 10, &ctx).unwrap().0;
-        let got = restored.probe_candidates(24, 10, &ctx).unwrap();
+        let got = restored.probe_candidates_with_stats(24, 10, &ctx).unwrap().0;
         assert_eq!(scored_key(&got), scored_key(&want));
     }
 

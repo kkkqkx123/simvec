@@ -21,7 +21,7 @@ pub(super) fn test_insert_and_probe_finds_blobs() {
     for (blob, center) in [[0.0f32; DIM], [50.0; DIM]].iter().enumerate() {
         let q = *center;
         let mut hits = index
-            .probe_candidates(
+            .probe_candidates_with_stats(
                 24,
                 10,
                 &HnswSearchContext {
@@ -35,7 +35,7 @@ pub(super) fn test_insert_and_probe_finds_blobs() {
                     query_norm: None,
                 },
             )
-            .unwrap();
+            .unwrap().0;
         assert!(hits.len() >= 10, "expected results");
         hits.sort_by(|a, b| b.0.total_cmp(&a.0));
         for &(_, slot) in hits.iter().take(10) {
@@ -68,7 +68,7 @@ pub(super) fn test_incremental_insert_reaches_graph() {
     assert_eq!(index.node_count(), data.len() + 1);
 
     let hits = index
-        .probe_candidates(
+        .probe_candidates_with_stats(
             64,
             5,
             &HnswSearchContext {
@@ -82,7 +82,7 @@ pub(super) fn test_incremental_insert_reaches_graph() {
                 query_norm: None,
             },
         )
-        .unwrap();
+        .unwrap().0;
     assert!(
         hits.iter().any(|&(_, s)| s == new_slot),
         "incrementally inserted point must be reachable"
@@ -198,7 +198,7 @@ pub(super) fn test_multiworker_build_registers_all_and_keeps_recall() {
     let truth: HashSet<u32> = exact[..5].iter().map(|&(_, s)| s).collect();
 
     let hits = index
-        .probe_candidates(
+        .probe_candidates_with_stats(
             32,
             5,
             &HnswSearchContext {
@@ -212,7 +212,7 @@ pub(super) fn test_multiworker_build_registers_all_and_keeps_recall() {
                 query_norm: None,
             },
         )
-        .unwrap();
+        .unwrap().0;
     let found = hits.iter().filter(|&&(_, s)| truth.contains(&s)).count();
     assert!(
         found >= 3,
@@ -338,7 +338,7 @@ pub(super) fn test_concurrent_insert_and_probe_exercises_version_reload() {
         let reader = std::thread::spawn(move || {
             while !reader_stop.load(std::sync::atomic::Ordering::Relaxed) {
                 for _ in 0..50 {
-                    let _ = reader_index.probe_candidates(
+                    let _ = reader_index.probe_candidates_with_stats(
                         8,
                         5,
                         &HnswSearchContext {
@@ -369,7 +369,7 @@ pub(super) fn test_concurrent_insert_and_probe_exercises_version_reload() {
         .inject_version_change
         .store(true, std::sync::atomic::Ordering::Release);
     let hits = index
-        .probe_candidates(
+        .probe_candidates_with_stats(
             8,
             5,
             &HnswSearchContext {
@@ -383,7 +383,7 @@ pub(super) fn test_concurrent_insert_and_probe_exercises_version_reload() {
                 query_norm: None,
             },
         )
-        .unwrap();
+        .unwrap().0;
     assert!(hits.iter().all(|(_, slot)| (*slot as usize) < total_slots));
     assert!(
         !index

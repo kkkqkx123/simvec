@@ -130,7 +130,7 @@ simvec> search docs '{"vector":[1,0,0],"limit":5,"with_payload":true}'
 | 导入导出 | `import <c> <path\|-> [--format auto\|json\|jsonl\|csv] …` · `export <c> <path\|-> [--format json\|jsonl\|csv] …` |
 | 事务 | `txn <ops_json>` |
 | 索引/量化 | `build_index` · `build_quant` · `update_index <c> <config_json>` · `has_index` · `has_quant` · `drop_index` · `drop_published` |
-| 维护 | `compact` · `drain_pending` · `bulk_loading <c> on\|off` · `metrics <c> [--openmetrics]` · `reset_metrics <c>` · `maintenance_status` · `process_metrics [--openmetrics]` · `maintenance` |
+| 维护 | `compact` · `drain_pending` · `bulk_loading <c> on\|off` · `metrics <c> [--openmetrics]` · `reset_metrics <c>` · `maintenance_status <c> [--openmetrics]` · `process_metrics [--openmetrics]` · `maintenance` |
 | 快照 | `snapshot` · `snapshot_incremental` · `verify_snapshot` · `restore_snapshot` |
 | 预热/回滚 | `promote <live> <temp> <suffix>` · `restore <live>` · `temps` · `backups <live>` |
 | 引擎默认值 | `set_default_hnsw` / `get_default_hnsw` · `set_default_ivf` / `get_default_ivf` · `set_default_quant` / `get_default_quant` |
@@ -209,7 +209,7 @@ export <c> <path|-> [--format json|jsonl|csv] [--batch-size N] [--limit N]
   有效行数、分数界、过滤与探测参数，命名集合提示用 `spaces` 看分空间详情，并附带维护健康与
   ANN 摘要（`maintenance`/`ann`/`collection_status`/`published_index`，状态查询失败时缺席）；带 `--exec` 则实际执行
   一次检索并在计划上追加 `execution`（实际路径、重试次数、HNSW 探测候选数、耗时）。
-- `metrics <c> --openmetrics` 与 `process_metrics --openmetrics` 输出纯文本 Prometheus/OpenMetrics
+- `metrics <c> --openmetrics`、`maintenance_status <c> --openmetrics` 与 `process_metrics --openmetrics` 输出纯文本 Prometheus/OpenMetrics
   格式（含 trailing 窗口摘要），不跟随 JSON 输出模式；不带该参数仍输出 JSON。
 - 错误、帮助（除显式 `.help`）、计时与统计走 stderr，不跟随 `.output` 重定向。
 

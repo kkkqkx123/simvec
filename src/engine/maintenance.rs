@@ -174,25 +174,62 @@ impl LocalVectorEngine {
     }
 
     /// Engine-level process metrics: stats-window anchor, maintenance
-    /// queue depth by job kind, OS page-fault gauges and root-filesystem
-    /// disk usage.
+    /// queue depth by job kind, OS resource gauges, aggregate maintenance
+    /// failures and root-filesystem disk usage.
     pub fn process_metrics(&self) -> crate::types::ProcessMetrics {
         let (page_faults_minor, page_faults_major) = read_process_faults();
+        let (rss_bytes, num_threads, open_fds) = read_process_resources();
         let guard = self.in_flight.lock();
         let (pending_build, pending_checkpoint, pending_compact, pending_drain) =
             count_maintenance_kinds(&guard);
+        let pending_total = guard.len() as u64;
+        drop(guard);
+        let (maintenance_error_count, maintenance_last_error_unix_ms) =
+            self.aggregate_maintenance_errors();
         crate::types::ProcessMetrics {
             started_unix_ms: self.started_unix_ms,
             uptime_ms: crate::metrics::unix_ms_now().saturating_sub(self.started_unix_ms),
-            maintenance_jobs_pending: guard.len() as u64,
+            maintenance_jobs_pending: pending_total,
             maintenance_pending_build: pending_build,
             maintenance_pending_checkpoint: pending_checkpoint,
             maintenance_pending_compact: pending_compact,
             maintenance_pending_drain: pending_drain,
             page_faults_minor,
             page_faults_major,
+            rss_bytes,
+            num_threads,
+            open_fds,
+            maintenance_error_count,
+            maintenance_last_error_unix_ms,
             disk: read_disk_usage(&self.root_dir),
         }
+    }
+
+    /// Sum maintenance failures over all loaded collections. The per-collection
+    /// detail stays in `maintenance_status`; the process total is what alerts
+    /// on. Returns `(total_count, newest_error_unix_ms)`.
+    fn aggregate_maintenance_errors(&self) -> (u64, u64) {
+        let mut total = 0u64;
+        let mut newest = 0u64;
+        for handle in self.stores.read().values() {
+            let (count, last) = match handle {
+                SpaceHandle::Dense(store) => (
+                    store.maintenance_error_count(),
+                    store.last_maintenance_error_unix_ms(),
+                ),
+                SpaceHandle::Named(store) => (
+                    store.maintenance_error_count(),
+                    store.last_maintenance_error_unix_ms(),
+                ),
+                SpaceHandle::Kind(store) => (
+                    store.maintenance_error_count(),
+                    store.last_maintenance_error_unix_ms(),
+                ),
+            };
+            total = total.saturating_add(count);
+            newest = newest.max(last);
+        }
+        (total, newest)
     }
 
     /// Schedule a background compaction for `collection` once its tombstone
@@ -459,6 +496,34 @@ fn count_maintenance_kinds(keys: &HashSet<String>) -> (u64, u64, u64, u64) {
     (build, checkpoint, compact, drain)
 }
 
+/// Process-wide RSS, thread and fd gauges from `/proc/self` (Linux only).
+///
+/// `rss_bytes` comes from `VmRSS` in `status` (kB to bytes); thread count
+/// from `Threads`; fds from counting `/proc/self/fd`. Returns `None`s where
+/// the files are unavailable (non-Linux, containers without proc, errors).
+fn read_process_resources() -> (Option<u64>, Option<u64>, Option<u64>) {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/self/status").ok();
+        let (mut rss, mut threads) = (None, None);
+        if let Some(text) = text {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    rss = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).map(|kb| kb.saturating_mul(1024));
+                } else if let Some(rest) = line.strip_prefix("Threads:") {
+                    threads = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+                }
+            }
+        }
+        let fds = std::fs::read_dir("/proc/self/fd").ok().map(|entries| entries.count() as u64);
+        (rss, threads, fds)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (None, None, None)
+    }
+}
+
 /// Process-wide page-fault counters from `/proc/self/stat` (Linux only).
 ///
 /// Fields 10 (`minflt`) and 12 (`majflt`) of the stat line; the `comm`
@@ -499,10 +564,11 @@ fn classify_watermark(used_ratio: f64) -> crate::types::DiskWatermark {
 /// Disk usage of the filesystem holding `root` (`statvfs`, unix only).
 ///
 /// `avail_bytes` uses `f_bavail` (unprivileged-available), matching "how
-/// much more can the engine still write". Returns `None` where `statvfs`
-/// is unavailable (wasm, Windows) or on any error.
+/// much more can the engine still write". A `total_bytes` of zero means an
+/// unusable mount and reports `used_ratio` 0 rather than NaN. Returns `None`
+/// where `statvfs` is unavailable (wasm, Windows) or on any error.
 #[cfg(unix)]
-fn read_disk_usage(root: &std::path::Path) -> Option<crate::types::DiskUsage> {
+pub(crate) fn read_disk_usage(root: &std::path::Path) -> Option<crate::types::DiskUsage> {
     let c_root = std::ffi::CString::new(root.as_os_str().as_encoded_bytes()).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c_root.as_ptr(), &mut stat) } != 0 {
@@ -525,7 +591,7 @@ fn read_disk_usage(root: &std::path::Path) -> Option<crate::types::DiskUsage> {
 }
 
 #[cfg(not(unix))]
-fn read_disk_usage(_root: &std::path::Path) -> Option<crate::types::DiskUsage> {
+pub(crate) fn read_disk_usage(_root: &std::path::Path) -> Option<crate::types::DiskUsage> {
     None
 }
 

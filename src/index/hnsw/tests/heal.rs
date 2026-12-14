@@ -34,7 +34,7 @@ fn test_healing_removes_deleted_neighbor_without_rebuild() {
     }
 
     let hits = index
-        .probe_candidates(
+        .probe_candidates_with_stats(
             32,
             8,
             &HnswSearchContext {
@@ -48,7 +48,7 @@ fn test_healing_removes_deleted_neighbor_without_rebuild() {
                 query_norm: None,
             },
         )
-        .unwrap();
+        .unwrap().0;
     assert!(hits.iter().any(|(_, slot)| *slot != removed));
     assert!(!hits.iter().any(|(_, slot)| *slot == removed));
 }

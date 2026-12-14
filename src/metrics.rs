@@ -6,12 +6,19 @@
 //! is serializable so an embedder (sync / server layer) can
 //! forward values into its own observability layer.
 //!
+//! Units: JSON snapshots carry nanoseconds (`*_nanos`, `*_ms` where named)
+//! and plain counts; OpenMetrics renders every latency summary in seconds
+//! (`*_sum` seconds, `*_count` observations, quantiles 0.5/0.95/0.99).
+//! Exact min/max stay JSON-only because OpenMetrics summaries carry no
+//! min/max fields.
+//!
 //! Instrumented paths, per collection:
 //! - mutations: applied transactions, upserted/deleted points, apply latency
 //!   (the in-memory/mmap apply of one transaction on the commit-queue
 //!   worker; the WAL fsync it waits for is billed to the writer instead)
 //! - searches: exact/IVF/HNSW path split, filtered queries, latency, and the
 //!   accuracy-fallback retries that signal recall degradation under filters
+//! - point reads: single-point `get` and paged `scroll` counts, errors and latency
 //! - index lifecycle: build counts and latencies per tier, load-time
 //!   fallbacks to exact scan
 //! - compaction: commits, race retries, contended write-lock fallbacks,
@@ -402,7 +409,9 @@ const ERROR_CATEGORIES: usize = 7;
 ///
 /// Parsed once per process (like `SIMVEC_QUERY_PROFILE`); `None` disables
 /// the check entirely. Logging only records outliers — it never cancels or
-/// retries a legitimately slow query.
+/// retries a legitimately slow query. Stderr lines are throttled to one per
+/// second process-wide so a hot workload cannot flood the log; the counter
+/// still counts every hit and the tracing event still fires per hit.
 fn slow_query_threshold_ms() -> Option<u64> {
     static THRESHOLD: OnceLock<Option<u64>> = OnceLock::new();
     *THRESHOLD.get_or_init(|| {
@@ -411,6 +420,19 @@ fn slow_query_threshold_ms() -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&ms| ms > 0)
     })
+}
+
+/// Whether a slow-query stderr line may fire now (at most one per second).
+fn slow_query_log_due() -> bool {
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = unix_ms_now();
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 1000 {
+        return false;
+    }
+    LAST_MS
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
 }
 
 /// Accuracy fallback triggered because a filter left too few results.
@@ -516,6 +538,20 @@ pub struct Metrics {
     search_candidates_visited: AtomicU64,
     /// Adjacency lists decoded across every HNSW probe pass.
     search_candidates_decoded: AtomicU64,
+    /// Single-point reads (`get`): total calls including misses.
+    get_total: AtomicU64,
+    /// Single-point reads that failed (missing collection is counted at the
+    /// engine boundary before a collection `Metrics` is reachable, so this
+    /// covers store-level failures only).
+    get_errors: AtomicU64,
+    /// Point latency of one `get` call.
+    get_latency: PowerLatencyHistogram,
+    /// Paged scans (`scroll`/`scroll_by_filter`): total page calls.
+    scroll_total: AtomicU64,
+    /// Paged scans that failed at the store.
+    scroll_errors: AtomicU64,
+    /// Point latency of one `scroll` page call.
+    scroll_latency: PowerLatencyHistogram,
     search_latency: PowerLatencyHistogram,
     /// Windowed search latency over the trailing window.
     search_window: WindowedHistogram,
@@ -603,6 +639,12 @@ impl Default for Metrics {
             search_version_reloads: AtomicU64::new(0),
             search_candidates_visited: AtomicU64::new(0),
             search_candidates_decoded: AtomicU64::new(0),
+            get_total: AtomicU64::new(0),
+            get_errors: AtomicU64::new(0),
+            get_latency: PowerLatencyHistogram::new(),
+            scroll_total: AtomicU64::new(0),
+            scroll_errors: AtomicU64::new(0),
+            scroll_latency: PowerLatencyHistogram::new(),
             search_latency: PowerLatencyHistogram::new(),
             search_window: WindowedHistogram::new(window_ms_from_env()),
             search_exact_scan_latency: PowerLatencyHistogram::new(),
@@ -740,8 +782,10 @@ impl Metrics {
     /// Record one completed search with the path it took and its effective
     /// top-K width. Emits a slow-query line when `SIMVEC_SLOW_QUERY_MS` is
     /// set and the query met the threshold (record-only; never cancels).
-    /// Threshold hits also bump the slow-query counter and emit a tracing
-    /// event so structured-log hosts can subscribe without scraping stderr.
+    /// Threshold hits always bump the slow-query counter and emit a tracing
+    /// event; the stderr line is throttled to one per second process-wide.
+    /// Structured fields carry `threshold_ms` so a log scraper can tell a
+    /// barely-over hit from a tail outlier without re-reading the env.
     pub fn record_search(&self, path: SearchPath, filtered: bool, k: usize, elapsed: Duration) {
         self.search_total.fetch_add(1, Ordering::Relaxed);
         match path {
@@ -765,18 +809,50 @@ impl Metrics {
                     path = path.as_str(),
                     filtered,
                     k,
+                    threshold_ms,
                     elapsed_ms = elapsed.as_secs_f64() * 1000.0,
                     "slow query"
                 );
-                eprintln!(
-                    "[simvec-slow-query] path={} filtered={} k={} elapsed_ms={:.2}",
-                    path.as_str(),
-                    filtered,
-                    k,
-                    elapsed.as_secs_f64() * 1000.0
-                );
+                if slow_query_log_due() {
+                    eprintln!(
+                        "[simvec-slow-query] path={} filtered={} k={} threshold_ms={} elapsed_ms={:.2}",
+                        path.as_str(),
+                        filtered,
+                        k,
+                        threshold_ms,
+                        elapsed.as_secs_f64() * 1000.0
+                    );
+                }
             }
         }
+    }
+
+    /// Record one single-point `get`: success or miss counts alike; only
+    /// store-level failures count as errors and must be recorded separately
+    /// via `record_get_error` by the caller.
+    pub fn record_get(&self, elapsed: Duration) {
+        self.get_total.fetch_add(1, Ordering::Relaxed);
+        self.get_latency.record(elapsed.as_nanos() as u64);
+    }
+
+    /// Record one failed `get` at the store (also bumps the total).
+    pub fn record_get_error(&self, elapsed: Duration) {
+        self.get_total.fetch_add(1, Ordering::Relaxed);
+        self.get_errors.fetch_add(1, Ordering::Relaxed);
+        self.get_latency.record(elapsed.as_nanos() as u64);
+    }
+
+    /// Record one paged `scroll`/`scroll_by_filter` page.
+    pub fn record_scroll(&self, elapsed: Duration) {
+        self.scroll_total.fetch_add(1, Ordering::Relaxed);
+        self.scroll_latency.record(elapsed.as_nanos() as u64);
+    }
+
+    /// Record one failed `scroll` page at the store (also bumps the total).
+    pub fn record_scroll_error(&self, elapsed: Duration) {
+        self.scroll_total.fetch_add(1, Ordering::Relaxed);
+        self.scroll_errors.fetch_add(1, Ordering::Relaxed);
+        self.scroll_latency.record(elapsed.as_nanos() as u64);
     }
 
     /// Record the probe cost of one HNSW pass (summed over the segments of
@@ -986,6 +1062,12 @@ impl Metrics {
             search_candidates_visited: self.search_candidates_visited.load(Ordering::Relaxed),
             search_candidates_decoded: self.search_candidates_decoded.load(Ordering::Relaxed),
             slow_queries: self.slow_queries.load(Ordering::Relaxed),
+            get_total: self.get_total.load(Ordering::Relaxed),
+            get_errors: self.get_errors.load(Ordering::Relaxed),
+            get: self.get_latency.summary(),
+            scroll_total: self.scroll_total.load(Ordering::Relaxed),
+            scroll_errors: self.scroll_errors.load(Ordering::Relaxed),
+            scroll: self.scroll_latency.summary(),
             search: self.search_latency.summary(),
             search_window: self.search_window.summary(),
             search_exact_scan: self.search_exact_scan_latency.summary(),
@@ -1070,6 +1152,10 @@ impl Metrics {
             &self.search_version_reloads,
             &self.search_candidates_visited,
             &self.search_candidates_decoded,
+            &self.get_total,
+            &self.get_errors,
+            &self.scroll_total,
+            &self.scroll_errors,
             &self.adjacency_write_locks,
             &self.adjacency_lock_wait_nanos,
             &self.upsert_errors,
@@ -1114,6 +1200,8 @@ impl Metrics {
             &self.search_exact_scan_latency,
             &self.search_exact_merge_latency,
             &self.search_exact_finish_latency,
+            &self.get_latency,
+            &self.scroll_latency,
             &self.hnsw_build_latency,
             &self.ivf_build_latency,
             &self.compaction_latency,
@@ -1187,6 +1275,16 @@ pub struct MetricsSnapshot {
     pub search_candidates_decoded: u64,
     /// Slow-query threshold hits observed while the threshold is configured.
     pub slow_queries: u64,
+    /// Single-point `get` calls (hits, misses and failures).
+    pub get_total: u64,
+    /// Failed `get` calls at the store.
+    pub get_errors: u64,
+    pub get: LatencySummary,
+    /// Paged `scroll` calls (both plain and filtered).
+    pub scroll_total: u64,
+    /// Failed `scroll` pages at the store.
+    pub scroll_errors: u64,
+    pub scroll: LatencySummary,
     pub search: LatencySummary,
     /// Windowed search latency over the trailing window
     /// (`window_ms: 0` when windowing is disabled).
@@ -1291,6 +1389,10 @@ impl MetricsSnapshot {
         om_counter(&mut out, prefix, labels, "search_version_reloads", self.search_version_reloads);
         om_counter(&mut out, prefix, labels, "search_candidates_visited", self.search_candidates_visited);
         om_counter(&mut out, prefix, labels, "search_candidates_decoded", self.search_candidates_decoded);
+        om_counter(&mut out, prefix, labels, "get_total", self.get_total);
+        om_counter(&mut out, prefix, labels, "get_errors", self.get_errors);
+        om_counter(&mut out, prefix, labels, "scroll_total", self.scroll_total);
+        om_counter(&mut out, prefix, labels, "scroll_errors", self.scroll_errors);
         // Lock contention.
         om_counter(&mut out, prefix, labels, "adjacency_write_locks", self.adjacency_write_locks);
         om_counter(&mut out, prefix, labels, "adjacency_lock_wait_nanos", self.adjacency_lock_wait_nanos);
@@ -1351,6 +1453,8 @@ impl MetricsSnapshot {
             ("search_exact_scan", &self.search_exact_scan),
             ("search_exact_merge", &self.search_exact_merge),
             ("search_exact_finish", &self.search_exact_finish),
+            ("get", &self.get),
+            ("scroll", &self.scroll),
             ("hnsw_build", &self.hnsw_build),
             ("ivf_build", &self.ivf_build),
             ("compaction", &self.compaction),

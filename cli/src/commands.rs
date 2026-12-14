@@ -83,8 +83,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "print engine-level process metrics as JSON or OpenMetrics text",
     ),
     (
-        "maintenance_status <collection>",
-        "print per-segment durability and the last maintenance failure",
+        "maintenance_status <collection> [--openmetrics]",
+        "print per-segment durability and the last maintenance failure as JSON or OpenMetrics text",
     ),
     (
         "snapshot <collection> <dest>",
@@ -802,8 +802,22 @@ pub fn execute(engine: &LocalVectorEngine, output: &mut Output, argv: &[String])
             }
         }
         "maintenance_status" => {
-            require(args, 1, 1, "maintenance_status <collection>")?;
-            output.print_json(&engine.maintenance_status(&args[0])?)
+            require(args, 1, 2, "maintenance_status <collection> [--openmetrics]")?;
+            let status = engine.maintenance_status(&args[0])?;
+            match args.get(1).map(String::as_str) {
+                None => output.print_json(&status),
+                Some("--openmetrics") => {
+                    let label = format!(
+                        "collection={}",
+                        serde_json::to_string(&args[0])
+                            .map_err(|err| CliError::json(command, err))?
+                    );
+                    output.print_line(&status.to_openmetrics("simvec", &label))
+                }
+                Some(other) => Err(CliError::usage(format!(
+                    "{command}: unexpected argument {other:?}"
+                ))),
+            }
         }
         "snapshot" => {
             require(args, 2, 2, "snapshot <collection> <dest>")?;
@@ -933,6 +947,19 @@ fn explain_query(
         Some(nprobe) => json!(nprobe),
         None => Value::Null,
     });
+    plan.insert("hnsw_ef".to_string(), match query.hnsw_ef() {
+        Some(ef) => json!(ef),
+        None => Value::Null,
+    });
+    // Threshold validity: non-finite radius/threshold is rejected at every
+    // entry point; surfacing the check here keeps a bad plan from looking
+    // executable.
+    let threshold_valid = query.score_threshold().is_none_or(|b| b.is_finite())
+        && match &query.search_mode {
+            Some(SearchMode::Range { radius, .. }) => radius.is_finite(),
+            _ => true,
+        };
+    plan.insert("threshold_valid".to_string(), json!(threshold_valid));
     plan.insert("with_payload".to_string(), match query.with_payload {
         Some(flag) => json!(flag),
         None => Value::Null,
@@ -974,7 +1001,11 @@ fn explain_query(
                 "persisted_lsn": status.persisted_lsn,
                 "error": status.error,
                 "maintenance_error_count": status.maintenance_error_count,
+                "last_maintenance_error_unix_ms": status.last_maintenance_error_unix_ms,
                 "gate_wait_ms": status.gate_wait_ms,
+                "wal_bytes": status.wal_bytes,
+                "quota_used_bytes": status.quota_used_bytes,
+                "quota_soft_exceeded": status.quota_soft_exceeded,
             }),
         );
         let trained = status.by_space.values().filter(|s| s.ann_trained).count();
@@ -995,16 +1026,43 @@ fn explain_query(
     }
     if let Ok(info) = engine.collection_info(collection) {
         plan.insert("collection_status".to_string(), json!(info.status));
+        plan.insert("quota_soft_exceeded".to_string(), json!(info.quota_soft_exceeded));
         if let Some(index) = info.index {
             plan.insert(
                 "published_index".to_string(),
                 json!({
                     "kind": index.index_kind,
                     "building": index.building,
+                    "built_at_live_count": index.built_at_live_count,
+                    "stale_overwrite_count": index.stale_overwrite_count,
                 }),
             );
         }
     }
+    // Process-wide pressure that a per-collection plan cannot see: disk
+    // watermark and queued maintenance. A `Hard` disk or a stuck queue turns
+    // a healthy plan into a slow one.
+    let process = engine.process_metrics();
+    if let Some(disk) = process.disk {
+        plan.insert(
+            "disk".to_string(),
+            json!({
+                "used_ratio": disk.used_ratio,
+                "watermark": disk.watermark,
+                "avail_bytes": disk.avail_bytes,
+            }),
+        );
+    }
+    plan.insert(
+        "maintenance_pending".to_string(),
+        json!({
+            "jobs_pending": process.maintenance_jobs_pending,
+            "build": process.maintenance_pending_build,
+            "checkpoint": process.maintenance_pending_checkpoint,
+            "compact": process.maintenance_pending_compact,
+            "drain": process.maintenance_pending_drain,
+        }),
+    );
     Ok(Value::Object(plan))
 }
 
