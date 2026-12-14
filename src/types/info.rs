@@ -115,6 +115,13 @@ pub struct MaintenanceStatus {
     pub gate_wait_ms: u64,
     /// Last flush failure, cleared by the next successful checkpoint.
     pub error: Option<String>,
+    /// Maintenance failures observed over the life of the open handle.
+    /// Clearing the message keeps this count so repeated failures stay visible.
+    #[serde(default)]
+    pub maintenance_error_count: u64,
+    /// Unix millis of the last maintenance failure, 0 when none observed.
+    #[serde(default)]
+    pub last_maintenance_error_unix_ms: u64,
     /// Per-segment applied/persisted water marks. Empty for non-dense stores.
     #[serde(default)]
     pub segments: Vec<SegmentDurability>,
@@ -301,6 +308,18 @@ pub struct ProcessMetrics {
     /// Maintenance jobs queued or running, deduplicated by job key.
     #[serde(default)]
     pub maintenance_jobs_pending: u64,
+    /// Queued or running index builds (historical bare-name queue keys).
+    #[serde(default)]
+    pub maintenance_pending_build: u64,
+    /// Queued or running WAL checkpoints.
+    #[serde(default)]
+    pub maintenance_pending_checkpoint: u64,
+    /// Queued or running compactions.
+    #[serde(default)]
+    pub maintenance_pending_compact: u64,
+    /// Queued or running HNSW pending-queue drains.
+    #[serde(default)]
+    pub maintenance_pending_drain: u64,
     /// Minor (soft) page faults of this process over the OS lifetime.
     #[serde(default)]
     pub page_faults_minor: Option<u64>,
@@ -311,6 +330,49 @@ pub struct ProcessMetrics {
     /// elsewhere, incl. wasm and Windows).
     #[serde(default)]
     pub disk: Option<DiskUsage>,
+}
+
+impl ProcessMetrics {
+    /// Render process gauges as OpenMetrics text. Pure formatting.
+    pub fn to_openmetrics(&self, prefix: &str, labels: &str) -> String {
+        let mut out = String::with_capacity(1024);
+        let gauge = |out: &mut String, name: &str, value: f64| {
+            let rendered = if value.fract() == 0.0 && value.abs() < 9.0e15 {
+                format!("{}", value as i64)
+            } else {
+                format!("{value}")
+            };
+            out.push_str(&format!("# TYPE {prefix}_{name} gauge\n"));
+            out.push_str(&format!("{prefix}_{name}{{{labels}}} {rendered}\n"));
+        };
+        let counter = |out: &mut String, name: &str, value: u64| {
+            out.push_str(&format!("# TYPE {prefix}_{name} gauge\n"));
+            out.push_str(&format!("{prefix}_{name}{{{labels}}} {value}\n"));
+        };
+        gauge(&mut out, "uptime_seconds", self.uptime_ms as f64 / 1e3);
+        counter(&mut out, "maintenance_jobs_pending", self.maintenance_jobs_pending);
+        counter(&mut out, "maintenance_pending_build", self.maintenance_pending_build);
+        counter(
+            &mut out,
+            "maintenance_pending_checkpoint",
+            self.maintenance_pending_checkpoint,
+        );
+        counter(&mut out, "maintenance_pending_compact", self.maintenance_pending_compact);
+        counter(&mut out, "maintenance_pending_drain", self.maintenance_pending_drain);
+        if let Some(minor) = self.page_faults_minor {
+            counter(&mut out, "page_faults_minor", minor);
+        }
+        if let Some(major) = self.page_faults_major {
+            counter(&mut out, "page_faults_major", major);
+        }
+        if let Some(disk) = &self.disk {
+            counter(&mut out, "disk_total_bytes", disk.total_bytes);
+            counter(&mut out, "disk_avail_bytes", disk.avail_bytes);
+            gauge(&mut out, "disk_used_ratio", disk.used_ratio);
+        }
+        out.push_str("# EOF\n");
+        out
+    }
 }
 
 impl HealthStatus {

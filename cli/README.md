@@ -206,7 +206,8 @@ export <c> <path|-> [--format json|jsonl|csv] [--batch-size N] [--limit N]
  （含分隔符），超限时从最宽列开始收缩，下限 8 列；默认不限，保持历史布局不变。
 - `.tables` 默认仍是集合名数组，`.tables -v` 输出每集合一行详情（存活数、空间数、示例空间与索引信息），
   走统一输出器渲染，可重定向与切换模式。`explain <c> <query_json>` 只解析不执行，输出检索模式、
-  有效行数、分数界、过滤与探测参数，命名集合提示用 `spaces` 看分空间详情；带 `--exec` 则实际执行
+  有效行数、分数界、过滤与探测参数，命名集合提示用 `spaces` 看分空间详情，并附带维护健康与
+  ANN 摘要（`maintenance`/`ann`/`collection_status`/`published_index`，状态查询失败时缺席）；带 `--exec` 则实际执行
   一次检索并在计划上追加 `execution`（实际路径、重试次数、HNSW 探测候选数、耗时）。
 - 错误、帮助（除显式 `.help`）、计时与统计走 stderr，不跟随 `.output` 重定向。
 

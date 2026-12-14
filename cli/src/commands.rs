@@ -937,6 +937,45 @@ fn explain_query(
             });
         }
     }
+    if let Ok(status) = engine.maintenance_status(collection) {
+        plan.insert(
+            "maintenance".to_string(),
+            json!({
+                "healthy": status.healthy,
+                "persisted_lsn": status.persisted_lsn,
+                "error": status.error,
+                "maintenance_error_count": status.maintenance_error_count,
+                "gate_wait_ms": status.gate_wait_ms,
+            }),
+        );
+        let trained = status.by_space.values().filter(|s| s.ann_trained).count();
+        let rebuild = status
+            .by_space
+            .values()
+            .filter(|s| s.ann_needs_rebuild)
+            .count();
+        let dirty = status.by_space.values().filter(|s| s.ann_dirty).count();
+        plan.insert(
+            "ann".to_string(),
+            json!({
+                "trained_spaces": trained,
+                "needs_rebuild_spaces": rebuild,
+                "dirty_spaces": dirty,
+            }),
+        );
+    }
+    if let Ok(info) = engine.collection_info(collection) {
+        plan.insert("collection_status".to_string(), json!(info.status));
+        if let Some(index) = info.index {
+            plan.insert(
+                "published_index".to_string(),
+                json!({
+                    "kind": index.index_kind,
+                    "building": index.building,
+                }),
+            );
+        }
+    }
     Ok(Value::Object(plan))
 }
 

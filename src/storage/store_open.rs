@@ -250,6 +250,8 @@ impl CollectionStore {
             #[cfg(test)]
             segment_flushes: AtomicU64::new(0),
             maintenance_error: Mutex::new(None),
+            maintenance_error_count: AtomicU64::new(0),
+            last_maintenance_error_unix_ms: AtomicU64::new(0),
             txns_since_last_save: AtomicU64::new(0),
             last_gate_wait_us: AtomicU64::new(0),
             build_inserted: AtomicU64::new(0),
@@ -421,6 +423,8 @@ impl CollectionStore {
             #[cfg(test)]
             segment_flushes: AtomicU64::new(0),
             maintenance_error: Mutex::new(None),
+            maintenance_error_count: AtomicU64::new(0),
+            last_maintenance_error_unix_ms: AtomicU64::new(0),
             txns_since_last_save: AtomicU64::new(0),
             last_gate_wait_us: AtomicU64::new(0),
             build_inserted: AtomicU64::new(0),

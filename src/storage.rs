@@ -431,6 +431,11 @@ pub struct CollectionStore {
     /// Last failed maintenance flush. Reads and writes continue; the WAL
     /// watermark stays put until a later flush succeeds.
     maintenance_error: Mutex<Option<String>>,
+    /// Maintenance failures observed on this handle. Clearing the message
+    /// keeps the count and timestamp so flapping stays visible.
+    maintenance_error_count: AtomicU64,
+    /// Unix millis of the last maintenance failure, 0 when none observed.
+    last_maintenance_error_unix_ms: AtomicU64,
     /// Transactions since the last meta.bin save. Used to amortize fsync
     /// cost; the WAL guarantees crash safety independently.
     txns_since_last_save: AtomicU64,
@@ -626,8 +631,24 @@ impl CollectionStore {
         self.maintenance_error.lock().clone()
     }
 
+    /// Maintenance failures observed on this handle.
+    pub fn maintenance_error_count(&self) -> u64 {
+        self.maintenance_error_count
+            .load(AtomicOrdering::Relaxed)
+    }
+
+    /// Unix millis of the last maintenance failure, 0 when none observed.
+    pub fn last_maintenance_error_unix_ms(&self) -> u64 {
+        self.last_maintenance_error_unix_ms
+            .load(AtomicOrdering::Relaxed)
+    }
+
     pub(crate) fn record_maintenance_error(&self, error: &str) {
         *self.maintenance_error.lock() = Some(error.to_string());
+        self.maintenance_error_count
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        self.last_maintenance_error_unix_ms
+            .store(crate::metrics::unix_ms_now(), AtomicOrdering::Relaxed);
         tracing::warn!(error, collection_dir = %self.dir.display(), "segment flush failed");
     }
 
@@ -663,6 +684,12 @@ impl CollectionStore {
             wal_bytes: self.wal.appended_bytes(),
             gate_wait_ms: self.last_gate_wait_us.load(AtomicOrdering::Relaxed) / 1000,
             error,
+            maintenance_error_count: self
+                .maintenance_error_count
+                .load(AtomicOrdering::Relaxed),
+            last_maintenance_error_unix_ms: self
+                .last_maintenance_error_unix_ms
+                .load(AtomicOrdering::Relaxed),
             segments,
             by_space: std::collections::BTreeMap::new(),
             quota_used_bytes: quota_used,

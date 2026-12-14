@@ -106,6 +106,8 @@ impl LocalVectorEngine {
                 wal_bytes: named.wal_bytes(),
                 gate_wait_ms: named.gate_wait_us() / 1000,
                 error: named.maintenance_error(),
+                maintenance_error_count: named.maintenance_error_count(),
+                last_maintenance_error_unix_ms: named.last_maintenance_error_unix_ms(),
                 segments: Vec::new(),
                 by_space,
                 quota_used_bytes: used,
@@ -130,6 +132,8 @@ impl LocalVectorEngine {
                 wal_bytes: kind.wal_bytes(),
                 gate_wait_ms: kind.gate_wait_us() / 1000,
                 error: kind.maintenance_error(),
+                maintenance_error_count: kind.maintenance_error_count(),
+                last_maintenance_error_unix_ms: kind.last_maintenance_error_unix_ms(),
                 segments: Vec::new(),
                 by_space,
                 quota_used_bytes: used,
@@ -170,13 +174,21 @@ impl LocalVectorEngine {
     }
 
     /// Engine-level process metrics: stats-window anchor, maintenance
-    /// queue depth, OS page-fault gauges and root-filesystem disk usage.
+    /// queue depth by job kind, OS page-fault gauges and root-filesystem
+    /// disk usage.
     pub fn process_metrics(&self) -> crate::types::ProcessMetrics {
         let (page_faults_minor, page_faults_major) = read_process_faults();
+        let guard = self.in_flight.lock();
+        let (pending_build, pending_checkpoint, pending_compact, pending_drain) =
+            count_maintenance_kinds(&guard);
         crate::types::ProcessMetrics {
             started_unix_ms: self.started_unix_ms,
             uptime_ms: crate::metrics::unix_ms_now().saturating_sub(self.started_unix_ms),
-            maintenance_jobs_pending: self.in_flight.lock().len() as u64,
+            maintenance_jobs_pending: guard.len() as u64,
+            maintenance_pending_build: pending_build,
+            maintenance_pending_checkpoint: pending_checkpoint,
+            maintenance_pending_compact: pending_compact,
+            maintenance_pending_drain: pending_drain,
             page_faults_minor,
             page_faults_major,
             disk: read_disk_usage(&self.root_dir),
@@ -422,6 +434,29 @@ impl LocalVectorEngine {
 #[cfg(test)]
 mod worker_tests;
 
+/// Split the deduplicated maintenance queue by job kind. Bare-name keys are
+/// historical build keys; the other classes namespace their keys so jobs for
+/// the same collection do not alias each other.
+fn count_maintenance_kinds(keys: &HashSet<String>) -> (u64, u64, u64, u64) {
+    let mut build = 0u64;
+    let mut checkpoint = 0u64;
+    let mut compact = 0u64;
+    let mut drain = 0u64;
+    for key in keys {
+        if let Some((kind, _)) = key.split_once(':') {
+            match kind {
+                "checkpoint" => checkpoint += 1,
+                "compact" => compact += 1,
+                "drain" => drain += 1,
+                _ => build += 1,
+            }
+        } else if !key.is_empty() {
+            build += 1;
+        }
+    }
+    (build, checkpoint, compact, drain)
+}
+
 /// Process-wide page-fault counters from `/proc/self/stat` (Linux only).
 ///
 /// Fields 10 (`minflt`) and 12 (`majflt`) of the stat line; the `comm`
@@ -517,6 +552,25 @@ mod disk_tests {
             usage.watermark,
             classify_watermark(usage.used_ratio),
             "reported watermark must match the classification"
+        );
+    }
+
+    #[test]
+    fn queue_kinds_split_by_prefix() {
+        let keys: HashSet<String> = [
+            "docs",
+            "compact:docs",
+            "checkpoint:docs",
+            "drain:docs",
+            "checkpoint:other",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(count_maintenance_kinds(&keys), (1, 2, 1, 1));
+        assert_eq!(
+            count_maintenance_kinds(&HashSet::new()),
+            (0, 0, 0, 0)
         );
     }
 }

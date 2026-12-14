@@ -148,6 +148,11 @@ pub struct KindStore {
     checkpoint_gate_wait_us: AtomicU64,
     /// Last maintenance failure reported by a background job.
     maintenance_error: Mutex<Option<String>>,
+    /// Maintenance failures observed on this handle. Clearing the message
+    /// keeps the count and timestamp so flapping stays visible.
+    maintenance_error_count: AtomicU64,
+    /// Unix millis of the last maintenance failure, 0 when none observed.
+    last_maintenance_error_unix_ms: AtomicU64,
     /// Operational counters for the exact-scan path.
     metrics: Metrics,
     /// Published data generation. Its lsn bounds WAL replay.

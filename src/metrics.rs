@@ -495,6 +495,10 @@ pub struct Metrics {
     search_hnsw: AtomicU64,
     search_quantized: AtomicU64,
     search_filtered: AtomicU64,
+    /// Searches at or above the slow-query threshold. Only grows when the
+    /// threshold is configured; the stderr line and tracing event fire
+    /// alongside this count.
+    slow_queries: AtomicU64,
     /// Searches that failed at the engine boundary (validation, corruption).
     ///
     /// Counted in the engine wrappers rather than the store so the op-type
@@ -547,9 +551,13 @@ pub struct Metrics {
     compaction_contended: AtomicU64,
     compaction_space_rejections: AtomicU64,
     compaction_latency: PowerLatencyHistogram,
+    /// Windowed compaction latency over the trailing window.
+    compaction_window: WindowedHistogram,
 
     checkpoints: AtomicU64,
     checkpoint_latency: PowerLatencyHistogram,
+    /// Windowed checkpoint latency over the trailing window.
+    checkpoint_window: WindowedHistogram,
     quota_soft_hits: AtomicU64,
     quota_hard_rejects: AtomicU64,
 
@@ -586,6 +594,7 @@ impl Default for Metrics {
             search_hnsw: AtomicU64::new(0),
             search_quantized: AtomicU64::new(0),
             search_filtered: AtomicU64::new(0),
+            slow_queries: AtomicU64::new(0),
             search_errors: AtomicU64::new(0),
             search_nprobe_retries: AtomicU64::new(0),
             search_iterative_expansions: AtomicU64::new(0),
@@ -615,8 +624,10 @@ impl Default for Metrics {
             compaction_contended: AtomicU64::new(0),
             compaction_space_rejections: AtomicU64::new(0),
             compaction_latency: PowerLatencyHistogram::new(),
+            compaction_window: WindowedHistogram::new(window_ms_from_env()),
             checkpoints: AtomicU64::new(0),
             checkpoint_latency: PowerLatencyHistogram::new(),
+            checkpoint_window: WindowedHistogram::new(window_ms_from_env()),
             quota_soft_hits: AtomicU64::new(0),
             quota_hard_rejects: AtomicU64::new(0),
             wal_flushes: AtomicU64::new(0),
@@ -727,6 +738,8 @@ impl Metrics {
     /// Record one completed search with the path it took and its effective
     /// top-K width. Emits a slow-query line when `SIMVEC_SLOW_QUERY_MS` is
     /// set and the query met the threshold (record-only; never cancels).
+    /// Threshold hits also bump the slow-query counter and emit a tracing
+    /// event so structured-log hosts can subscribe without scraping stderr.
     pub fn record_search(&self, path: SearchPath, filtered: bool, k: usize, elapsed: Duration) {
         self.search_total.fetch_add(1, Ordering::Relaxed);
         match path {
@@ -745,6 +758,14 @@ impl Metrics {
         if let Some(threshold_ms) = slow_query_threshold_ms() {
             let elapsed_ms = elapsed.as_millis() as u64;
             if elapsed_ms >= threshold_ms {
+                self.slow_queries.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    path = path.as_str(),
+                    filtered,
+                    k,
+                    elapsed_ms = elapsed.as_secs_f64() * 1000.0,
+                    "slow query"
+                );
                 eprintln!(
                     "[simvec-slow-query] path={} filtered={} k={} elapsed_ms={:.2}",
                     path.as_str(),
@@ -862,7 +883,9 @@ impl Metrics {
     /// Record one committed compaction.
     pub fn record_compaction(&self, elapsed: Duration) {
         self.compactions.fetch_add(1, Ordering::Relaxed);
-        self.compaction_latency.record(elapsed.as_nanos() as u64);
+        let nanos = elapsed.as_nanos() as u64;
+        self.compaction_latency.record(nanos);
+        self.compaction_window.record(nanos);
     }
 
     /// Record a discarded compaction commit attempt (a concurrent write
@@ -898,7 +921,9 @@ impl Metrics {
     /// truncated).
     pub fn record_checkpoint(&self, elapsed: Duration) {
         self.checkpoints.fetch_add(1, Ordering::Relaxed);
-        self.checkpoint_latency.record(elapsed.as_nanos() as u64);
+        let nanos = elapsed.as_nanos() as u64;
+        self.checkpoint_latency.record(nanos);
+        self.checkpoint_window.record(nanos);
     }
 
     /// Record one group-commit flush: `txns` transactions shared a single
@@ -953,6 +978,7 @@ impl Metrics {
             search_version_reloads: self.search_version_reloads.load(Ordering::Relaxed),
             search_candidates_visited: self.search_candidates_visited.load(Ordering::Relaxed),
             search_candidates_decoded: self.search_candidates_decoded.load(Ordering::Relaxed),
+            slow_queries: self.slow_queries.load(Ordering::Relaxed),
             search: self.search_latency.summary(),
             search_window: self.search_window.summary(),
             search_exact_scan: self.search_exact_scan_latency.summary(),
@@ -979,9 +1005,11 @@ impl Metrics {
             compaction_contended: self.compaction_contended.load(Ordering::Relaxed),
             compaction_space_rejections: self.compaction_space_rejections.load(Ordering::Relaxed),
             compaction: self.compaction_latency.summary(),
+            compaction_window: self.compaction_window.summary(),
 
             checkpoints: self.checkpoints.load(Ordering::Relaxed),
             checkpoint: self.checkpoint_latency.summary(),
+            checkpoint_window: self.checkpoint_window.summary(),
             quota_soft_hits: self.quota_soft_hits.load(Ordering::Relaxed),
             quota_hard_rejects: self.quota_hard_rejects.load(Ordering::Relaxed),
 
@@ -1026,6 +1054,7 @@ impl Metrics {
             &self.search_hnsw,
             &self.search_quantized,
             &self.search_filtered,
+            &self.slow_queries,
             &self.search_errors,
             &self.search_nprobe_retries,
             &self.search_iterative_expansions,
@@ -1083,9 +1112,11 @@ impl Metrics {
         ] {
             histogram.reset();
         }
-        // Restart both trailing windows from now.
+        // Restart trailing windows from now.
         self.search_window.reset();
         self.apply_txn_window.reset();
+        self.compaction_window.reset();
+        self.checkpoint_window.reset();
     }
 }
 
@@ -1145,6 +1176,8 @@ pub struct MetricsSnapshot {
     pub search_candidates_visited: u64,
     /// Adjacency lists decoded across every HNSW probe pass, summed.
     pub search_candidates_decoded: u64,
+    /// Slow-query threshold hits observed while the threshold is configured.
+    pub slow_queries: u64,
     pub search: LatencySummary,
     /// Windowed search latency over the trailing window
     /// (`window_ms: 0` when windowing is disabled).
@@ -1189,10 +1222,14 @@ pub struct MetricsSnapshot {
     /// for the temp files.
     pub compaction_space_rejections: u64,
     pub compaction: LatencySummary,
+    /// Windowed compaction latency over the trailing window.
+    pub compaction_window: WindowedSummary,
 
     // WAL checkpoints.
     pub checkpoints: u64,
     pub checkpoint: LatencySummary,
+    /// Windowed checkpoint latency over the trailing window.
+    pub checkpoint_window: WindowedSummary,
     /// Soft quota crossings observed (writes still succeeded).
     pub quota_soft_hits: u64,
     /// Hard quota rejections observed (growth refused).
@@ -1235,6 +1272,7 @@ impl MetricsSnapshot {
         om_counter(&mut out, prefix, labels, "search_hnsw", self.search_hnsw);
         om_counter(&mut out, prefix, labels, "search_quantized", self.search_quantized);
         om_counter(&mut out, prefix, labels, "search_filtered", self.search_filtered);
+        om_counter(&mut out, prefix, labels, "slow_queries", self.slow_queries);
         om_counter(&mut out, prefix, labels, "search_errors", self.search_errors);
         om_counter(&mut out, prefix, labels, "search_nprobe_retries", self.search_nprobe_retries);
         om_counter(&mut out, prefix, labels, "search_iterative_expansions", self.search_iterative_expansions);
@@ -1598,5 +1636,26 @@ mod tests {
         assert_eq!(s.search_total, 0);
         assert_eq!(s.search_window.summary.count, 0);
         assert_eq!(s.apply_txn_window.summary.count, 0);
+    }
+
+    #[test]
+    fn maintenance_windows_track_records() {
+        let m = Metrics::default();
+        m.record_checkpoint(Duration::from_micros(40));
+        m.record_compaction(Duration::from_micros(50));
+        let s = m.snapshot();
+        assert_eq!(s.checkpoints, 1);
+        assert_eq!(s.compactions, 1);
+        assert_eq!(s.checkpoint_window.summary.count, 1);
+        assert_eq!(s.compaction_window.summary.count, 1);
+        assert_eq!(s.slow_queries, 0);
+        let text = s.to_openmetrics("simvec", "collection=\"c\"");
+        assert!(text.contains("simvec_slow_queries{collection=\"c\"} 0"));
+        m.reset();
+        let s = m.snapshot();
+        assert_eq!(s.checkpoints, 0);
+        assert_eq!(s.compactions, 0);
+        assert_eq!(s.checkpoint_window.summary.count, 0);
+        assert_eq!(s.compaction_window.summary.count, 0);
     }
 }

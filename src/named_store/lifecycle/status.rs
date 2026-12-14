@@ -43,6 +43,12 @@ impl NamedStore {
     /// Record a maintenance failure for operational status.
     pub(crate) fn record_maintenance_error(&self, message: &str) {
         *self.maintenance_error.lock() = Some(message.to_string());
+        self.maintenance_error_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.last_maintenance_error_unix_ms.store(
+            crate::metrics::unix_ms_now(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Clear the recorded maintenance failure after a successful job.
@@ -53,6 +59,18 @@ impl NamedStore {
     /// Recorded maintenance failure, if any.
     pub(crate) fn maintenance_error(&self) -> Option<String> {
         self.maintenance_error.lock().clone()
+    }
+
+    /// Maintenance failures observed on this handle.
+    pub(crate) fn maintenance_error_count(&self) -> u64 {
+        self.maintenance_error_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Unix millis of the last maintenance failure, 0 when none observed.
+    pub(crate) fn last_maintenance_error_unix_ms(&self) -> u64 {
+        self.last_maintenance_error_unix_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Rebuild each dense space's ANN from the authoritative columnar blob
