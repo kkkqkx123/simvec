@@ -25,6 +25,7 @@ pub enum VectorDataType {
 }
 
 impl VectorDataType {
+    /// Canonical lowercase name, as serialized in the schema.
     pub fn as_name(self) -> &'static str {
         match self {
             Self::F32 => "f32",
@@ -55,6 +56,7 @@ impl VectorDataType {
         }
     }
 
+    /// Decodes the on-disk tag byte back into a dtype.
     pub fn from_tag(tag: u8) -> Result<Self> {
         match tag {
             0 => Ok(Self::F32),

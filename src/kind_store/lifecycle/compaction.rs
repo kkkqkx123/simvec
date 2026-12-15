@@ -3,6 +3,7 @@
 use super::*;
 
 impl KindStore {
+    /// Rewrites the whole generation and returns the new generation id.
     pub fn compact(&self) -> Result<u64> {
         self.ensure_not_poisoned()?;
         let started = std::time::Instant::now();

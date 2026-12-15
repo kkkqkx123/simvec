@@ -3,6 +3,7 @@
 use super::*;
 
 impl KindStore {
+    /// Flushes kind spaces and advances the persisted checkpoint.
     pub fn checkpoint(&self) -> Result<()> {
         self.ensure_not_poisoned()?;
         let started = std::time::Instant::now();

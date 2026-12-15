@@ -121,5 +121,6 @@ fn bench_concurrent_search(c: &mut Criterion) {
     group.finish();
 }
 
+/// Bench entry point: registers the concurrent search benchmarks.
 criterion_group!(benches, bench_concurrent_search);
 criterion_main!(benches);

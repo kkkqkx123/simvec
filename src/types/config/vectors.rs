@@ -19,9 +19,12 @@ pub const SPARSE_DIM_BOUND: usize = u32::MAX as usize + 1;
 /// storage pipeline; sparse spaces use the inverted index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum VectorKind {
+    /// Dense fixed-dimension vectors (default).
     #[default]
     Dense,
+    /// Open-id sparse vectors served by the inverted index.
     Sparse,
+    /// Multi-vector (MaxSim) spaces.
     Multi,
 }
 
@@ -45,12 +48,15 @@ impl VectorKind {
 /// remains consistent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SparseModifier {
+    /// Keep raw query weights (historical behaviour).
     #[default]
     None,
+    /// Multiply each query weight by its IDF factor.
     Idf,
 }
 
 impl SparseModifier {
+    /// Human-readable name used in diagnostics and unsupported errors.
     pub fn as_name(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -69,13 +75,17 @@ impl SparseModifier {
 /// change. Derived data — switching back to `MutableRam` needs no migration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SparseIndexType {
+    /// Heap-resident mutable dictionary (default).
     #[default]
     MutableRam,
+    /// Memory-mapped dictionary file; cold opens skip materializing terms.
     Mmap,
+    /// Memory-resident dictionary published in the fixed mmap file shape.
     ImmutableRam,
 }
 
 impl SparseIndexType {
+    /// Human-readable name used in diagnostics and unsupported errors.
     pub fn as_name(self) -> &'static str {
         match self {
             Self::MutableRam => "mutable_ram",
@@ -101,7 +111,9 @@ impl SparseIndexType {
 /// its own value.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SparseDtypeParams {
+    /// Affine scale factor in `value = (q - zero_point) * scale`.
     pub scale: f32,
+    /// Zero point subtracted from the stored byte before scaling.
     pub zero_point: f32,
 }
 
@@ -124,6 +136,7 @@ pub struct MultiConfig {
 }
 
 impl MultiConfig {
+    /// Caps sub-vectors at `max_vectors_per_point`.
     pub fn new(max_vectors_per_point: usize) -> Self {
         Self {
             max_vectors_per_point,
@@ -142,9 +155,13 @@ impl MultiConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum VectorSpaceConfig {
+    /// Dense vector space with HNSW/flat serving.
     Dense {
+        /// Dense dimension of this space.
         vector_size: usize,
+        /// Distance used to score this space.
         distance: DistanceMetric,
+        /// Multi-vector parameters; must be set for multi spaces.
         #[serde(default)]
         multi_config: Option<MultiConfig>,
         /// Element encoding. Defaults to f32 for backwards compatibility.
@@ -164,7 +181,9 @@ pub enum VectorSpaceConfig {
         #[serde(default)]
         memory: Option<Memory>,
     },
+    /// Sparse space of posting lists over named fields.
     Sparse {
+        /// Distance used to compare sparse postings.
         distance: DistanceMetric,
         /// Query-term weighting. Defaults to raw weights for backward
         /// compatibility with configurations written before this field.
@@ -197,6 +216,7 @@ pub enum VectorSpaceConfig {
 }
 
 impl VectorSpaceConfig {
+    /// A dense f32 space with the given dimension and metric.
     pub fn dense(vector_size: usize, distance: DistanceMetric) -> Self {
         Self::Dense {
             vector_size,
@@ -226,6 +246,7 @@ impl VectorSpaceConfig {
         }
     }
 
+    /// A dense multi-vector space with the given sub-vector cap.
     pub fn multi(vector_size: usize, distance: DistanceMetric, config: MultiConfig) -> Self {
         Self::Dense {
             vector_size,
@@ -238,6 +259,7 @@ impl VectorSpaceConfig {
         }
     }
 
+    /// A sparse (postings-based) space with the given metric.
     pub fn sparse(distance: DistanceMetric) -> Self {
         Self::Sparse {
             distance,
@@ -302,6 +324,7 @@ impl VectorSpaceConfig {
         }
     }
 
+    /// The space's scoring metric.
     pub fn distance(&self) -> DistanceMetric {
         match self {
             Self::Dense { distance, .. } | Self::Sparse { distance, .. } => *distance,
@@ -340,6 +363,7 @@ impl VectorSpaceConfig {
         }
     }
 
+    /// The multi-vector cap of a dense space, when configured.
     pub fn multi_config(&self) -> Option<MultiConfig> {
         match self {
             Self::Dense { multi_config, .. } => *multi_config,

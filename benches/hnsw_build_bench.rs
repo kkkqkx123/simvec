@@ -98,5 +98,6 @@ fn bench_hnsw_build(c: &mut Criterion) {
     group.finish();
 }
 
+/// Bench entry point: registers the HNSW build benchmarks.
 criterion_group!(benches, bench_hnsw_build);
 criterion_main!(benches);

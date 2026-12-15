@@ -1,6 +1,6 @@
 use super::*;
 use crate::error::{Result, VectorSearchError};
-use crate::types::{CollectionConfig, DistanceMetric, VectorPoint};
+use crate::types::{CollectionConfig, DistanceMetric, PointId, VectorPoint};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 

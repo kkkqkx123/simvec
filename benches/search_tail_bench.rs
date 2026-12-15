@@ -120,5 +120,6 @@ fn search_tail(c: &mut Criterion) {
     group.finish();
 }
 
+/// Bench entry point: registers the search-tail latency benchmarks.
 criterion_group!(benches, search_tail);
 criterion_main!(benches);

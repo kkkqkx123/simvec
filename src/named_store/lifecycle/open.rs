@@ -4,6 +4,7 @@ use super::*;
 use parking_lot::RwLock;
 
 impl NamedStore {
+    /// Creates a named store with the given spaces and opens it for use.
     pub fn create(
         dir: &Path,
         name: &str,

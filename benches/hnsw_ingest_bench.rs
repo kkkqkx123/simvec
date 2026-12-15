@@ -104,5 +104,6 @@ fn bench_hnsw_ingest(c: &mut Criterion) {
     group.finish();
 }
 
+/// Bench entry point: registers the HNSW ingest benchmarks.
 criterion_group!(benches, bench_hnsw_ingest);
 criterion_main!(benches);

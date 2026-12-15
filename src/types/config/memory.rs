@@ -11,9 +11,12 @@ use crate::error::{Result, VectorSearchError};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Memory {
+    /// Stays on disk and pages in on demand.
     Cold,
+    /// Default placement; primes the page cache on load but may be evicted.
     #[default]
     Cached,
+    /// Locked in RAM; the component must fit in memory at all times.
     Pinned,
 }
 

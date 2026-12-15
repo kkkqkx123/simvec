@@ -288,5 +288,6 @@ fn bench_persist_crc(c: &mut Criterion) {
     group.finish();
 }
 
+/// Bench entry point: registers the persistence CRC overhead benchmark.
 criterion_group!(benches, bench_persist_crc);
 criterion_main!(benches);

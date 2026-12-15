@@ -547,6 +547,7 @@ impl LocalVectorEngine {
             .ok_or_else(|| VectorSearchError::CollectionNotFound(collection.to_string()))
     }
 
+    /// Returns the named store behind `collection`, or `CollectionNotFound`.
     pub fn named_store(
         &self,
         collection: &str,

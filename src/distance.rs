@@ -31,14 +31,21 @@
 //! - `Neon`    (aarch64, 4 x f32 Q, `neon` baseline)
 //! - `Portable` (`std::simd` 8-wide, feature `simd_portable`, any arch)
 
+/// AVX2 kernels (x86_64 runtime dispatch target).
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
+/// AVX-512 kernels (x86_64 runtime dispatch target).
 #[cfg(target_arch = "x86_64")]
 pub mod avx512;
+/// Typed (f16/uint8/binary) encode-decode helpers for quantized storage.
 pub mod dtype;
+/// Runtime kernel selection over the available implementations.
 pub mod kernel;
+/// Scalar correctness baseline every kernel must agree with within 1e-4.
 pub mod naive;
+/// NEON kernels (aarch64).
 pub mod neon;
+/// Portable `std::simd` placeholder; currently delegates to [`naive`].
 pub mod portable;
 
 use crate::types::DistanceMetric;

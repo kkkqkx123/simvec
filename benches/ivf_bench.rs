@@ -229,6 +229,7 @@ fn ivf_upsert_overhead(c: &mut Criterion) {
     group.finish();
 }
 
+/// Bench entry point: registers the IVF build, recall and upsert benchmarks.
 criterion_group!(
     benches,
     build_time,

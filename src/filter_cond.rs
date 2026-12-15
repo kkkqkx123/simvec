@@ -14,7 +14,7 @@ use crate::error::VectorSearchError;
 /// Payload attached to a vector point: a JSON object keyed by field name.
 pub type Payload = HashMap<String, serde_json::Value>;
 
-/// A scalar payload value (alias of `serde_json::Value`).
+/// A single payload value (alias of `serde_json::Value`).
 pub type PayloadValue = serde_json::Value;
 
 /// Point identifier: numeric or UUID-shaped string.
@@ -32,7 +32,9 @@ pub type PayloadValue = serde_json::Value;
 )]
 #[serde(untagged)]
 pub enum PointId {
+    /// Numeric point id.
     Num(u64),
+    /// UUID-shaped string point id.
     Uuid(String),
 }
 
@@ -76,6 +78,7 @@ impl PointId {
     /// intermediate `String` is skipped so k=100 result assembly pays one
     /// allocation per UUID instead of one per hit.
     #[inline]
+    /// Builds a `Keyword` id from a uuid-shaped string or raw text.
     pub fn from_key_str(s: &str) -> Self {
         if let Ok(n) = s.parse::<u64>() {
             Self::Num(n)
@@ -90,17 +93,26 @@ impl PointId {
     Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema,
 )]
 pub enum PayloadSchemaType {
+    /// String keyword field (exact match).
     Keyword,
+    /// Signed 64-bit integer field.
     Integer,
+    /// 64-bit float field.
     Float,
+    /// Free-text field.
     Text,
+    /// Boolean field.
     Bool,
+    /// Geographic point field (`lat`, `lon`).
     Geo,
+    /// RFC3339 datetime field.
     Datetime,
+    /// UUID field.
     Uuid,
 }
 
 impl PayloadSchemaType {
+    /// Canonical snake_case name, as serialized in the schema.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Keyword => "keyword",
@@ -118,11 +130,14 @@ impl PayloadSchemaType {
 /// Geographic point (`lat`, `lon` in degrees).
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 pub struct GeoPoint {
+    /// Latitude in degrees.
     pub lat: f64,
+    /// Longitude in degrees.
     pub lon: f64,
 }
 
 impl GeoPoint {
+    /// Builds a point identifier from latitude and longitude in degrees.
     pub fn new(lat: f64, lon: f64) -> Self {
         Self { lat, lon }
     }
@@ -131,12 +146,14 @@ impl GeoPoint {
 /// Radius filter around a geographic center.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 pub struct GeoRadius {
+    /// Center of the radius filter.
     pub center: GeoPoint,
     /// Radius in meters.
     pub radius: f64,
 }
 
 impl GeoRadius {
+    /// Builds a radius filter from a center point and a radius in meters.
     pub fn new(center: GeoPoint, radius: f64) -> Self {
         Self { center, radius }
     }
@@ -145,11 +162,14 @@ impl GeoRadius {
 /// Lat/lon bounding-box filter.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 pub struct GeoBoundingBox {
+    /// Upper-left corner of the box.
     pub top_left: GeoPoint,
+    /// Lower-right corner of the box.
     pub bottom_right: GeoPoint,
 }
 
 impl GeoBoundingBox {
+    /// Builds a bounding box from its corner points.
     pub fn new(top_left: GeoPoint, bottom_right: GeoPoint) -> Self {
         Self {
             top_left,
@@ -161,13 +181,18 @@ impl GeoBoundingBox {
 /// Range bound on the number of values an array field holds.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 pub struct ValuesCountCondition {
+    /// Field must have more than this many values.
     pub gt: Option<u64>,
+    /// Field must have at least this many values.
     pub gte: Option<u64>,
+    /// Field must have fewer than this many values.
     pub lt: Option<u64>,
+    /// Field must have at most this many values.
     pub lte: Option<u64>,
 }
 
 impl ValuesCountCondition {
+    /// Unbounded count condition; chain `gt`/`gte`/`lt`/`lte` to add bounds.
     pub fn new() -> Self {
         Self {
             gt: None,
@@ -177,21 +202,25 @@ impl ValuesCountCondition {
         }
     }
 
+    /// Requires more than `value` elements.
     pub fn gt(mut self, value: u64) -> Self {
         self.gt = Some(value);
         self
     }
 
+    /// Requires at least `value` elements.
     pub fn gte(mut self, value: u64) -> Self {
         self.gte = Some(value);
         self
     }
 
+    /// Requires fewer than `value` elements.
     pub fn lt(mut self, value: u64) -> Self {
         self.lt = Some(value);
         self
     }
 
+    /// Requires at most `value` elements.
     pub fn lte(mut self, value: u64) -> Self {
         self.lte = Some(value);
         self
@@ -208,13 +237,18 @@ impl Default for ValuesCountCondition {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[schema(no_recursion)]
 pub struct VectorFilter {
+    /// Conditions every point must satisfy (AND).
     pub must: Option<Vec<FilterCondition>>,
+    /// Conditions no point may satisfy (negated OR).
     pub must_not: Option<Vec<FilterCondition>>,
+    /// Conditions at least one of which must be satisfied (OR).
     pub should: Option<Vec<FilterCondition>>,
+    /// Optional `should` group with an explicit minimum match count.
     pub min_should: Option<MinShouldCondition>,
 }
 
 impl VectorFilter {
+    /// Empty filter: every point passes; chain `must`/`should`/`must_not`.
     pub fn new() -> Self {
         Self::default()
     }
@@ -224,6 +258,8 @@ impl VectorFilter {
     /// filters so every read path agrees without its own walk. The
     /// evaluator re-checks as a backstop for paths that take bare
     /// filters without query validation.
+    /// Validates every range in the filter (uniform bound kinds, no mixed
+    /// number/datetime/uuid bounds).
     pub fn validate_ranges(&self) -> crate::error::Result<()> {
         for conditions in [&self.must, &self.must_not, &self.should]
             .into_iter()
@@ -252,16 +288,19 @@ impl VectorFilter {
         }
     }
 
+    /// Adds an all-must-match clause.
     pub fn must(mut self, condition: FilterCondition) -> Self {
         self.must.get_or_insert_with(Vec::new).push(condition);
         self
     }
 
+    /// Adds a negated clause: points matching it are excluded.
     pub fn must_not(mut self, condition: FilterCondition) -> Self {
         self.must_not.get_or_insert_with(Vec::new).push(condition);
         self
     }
 
+    /// Adds an optional clause; see [`MinShouldCondition`] for the match count.
     pub fn should(mut self, condition: FilterCondition) -> Self {
         self.should.get_or_insert_with(Vec::new).push(condition);
         self
@@ -272,7 +311,9 @@ impl VectorFilter {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[schema(no_recursion)]
 pub struct MinShouldCondition {
+    /// Candidate conditions of the `should` group.
     pub conditions: Vec<FilterCondition>,
+    /// Minimum number of conditions a point must match.
     pub min_count: usize,
 }
 
@@ -280,11 +321,14 @@ pub struct MinShouldCondition {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[schema(no_recursion)]
 pub struct FilterCondition {
+    /// Payload field the predicate applies to.
     pub field: String,
+    /// Predicate over the field value.
     pub condition: ConditionType,
 }
 
 impl FilterCondition {
+    /// Builds a condition from a field name and a predicate.
     pub fn new(field: impl Into<String>, condition: ConditionType) -> Self {
         Self {
             field: field.into(),
@@ -292,6 +336,7 @@ impl FilterCondition {
         }
     }
 
+    /// Exact string match on the field's string form.
     pub fn match_value(field: impl Into<String>, value: impl Into<String>) -> Self {
         Self::new(
             field,
@@ -301,38 +346,47 @@ impl FilterCondition {
         )
     }
 
+    /// Matches when the field equals any of the given values.
     pub fn match_any(field: impl Into<String>, values: Vec<PayloadValue>) -> Self {
         Self::new(field, ConditionType::MatchAny { values })
     }
 
+    /// Numeric, datetime or uuid range over the field.
     pub fn range(field: impl Into<String>, range: RangeCondition) -> Self {
         Self::new(field, ConditionType::Range(range))
     }
 
+    /// Matches when the field is missing or an empty array.
     pub fn is_empty(field: impl Into<String>) -> Self {
         Self::new(field, ConditionType::IsEmpty)
     }
 
+    /// Matches when the field is present but JSON `null`.
     pub fn is_null(field: impl Into<String>) -> Self {
         Self::new(field, ConditionType::IsNull)
     }
 
+    /// Restricts the query to the given point ids.
     pub fn has_id(ids: Vec<PointId>) -> Self {
         Self::new("_id", ConditionType::HasId { ids })
     }
 
+    /// Matches points whose field coordinates lie within `radius` meters of a center.
     pub fn geo_radius(field: impl Into<String>, radius: GeoRadius) -> Self {
         Self::new(field, ConditionType::GeoRadius(radius))
     }
 
+    /// Matches points whose field coordinates fall inside the box.
     pub fn geo_bounding_box(field: impl Into<String>, bbox: GeoBoundingBox) -> Self {
         Self::new(field, ConditionType::GeoBoundingBox(bbox))
     }
 
+    /// Range over the number of array elements in the field.
     pub fn values_count(field: impl Into<String>, count: ValuesCountCondition) -> Self {
         Self::new(field, ConditionType::ValuesCount(count))
     }
 
+    /// Matches when the field's string form contains `value`.
     pub fn contains(field: impl Into<String>, value: impl Into<String>) -> Self {
         Self::new(
             field,
@@ -352,13 +406,21 @@ impl FilterCondition {
 #[serde(untagged)]
 #[schema(no_recursion)]
 pub enum FilterValue {
+    /// JSON `null`.
     Null,
+    /// Boolean value.
     Bool(bool),
+    /// Signed integer value.
     Integer(i64),
+    /// Unsigned integer value.
     UInteger(u64),
+    /// Float value.
     Float(f64),
+    /// String value.
     String(String),
+    /// Array of values.
     Array(Vec<FilterValue>),
+    /// Object of keyed values.
     Object(std::collections::HashMap<String, FilterValue>),
 }
 
@@ -368,35 +430,50 @@ pub enum FilterValue {
 pub enum ConditionType {
     /// Match a scalar field value.
     Match {
+        /// Expected string form of the field value.
         value: String,
     },
     /// Match any of the given values (OR semantics).
     MatchAny {
         #[schema(value_type = Vec<FilterValue>)]
+        /// Accepted values for the field.
         values: Vec<PayloadValue>,
     },
     /// Range over the field value: numbers, datetimes, or uuids.
     Range(RangeCondition),
+    /// Field is absent or holds an empty array.
     IsEmpty,
+    /// Field is present and holds JSON `null`.
     IsNull,
+    /// Point id is in the given set.
     HasId {
+        /// Allowed point ids.
         ids: Vec<PointId>,
     },
+    /// Nested filter applied to a subfield tree.
     Nested {
+        /// The nested filter.
         filter: Box<VectorFilter>,
     },
+    /// Field is a geo point within the given radius.
     GeoRadius(GeoRadius),
+    /// Field is a geo point inside the given bounding box.
     GeoBoundingBox(GeoBoundingBox),
+    /// Field is an array whose length satisfies the count condition.
     ValuesCount(ValuesCountCondition),
+    /// Field value contains the given substring.
     Contains {
+        /// Substring the field value must contain.
         value: String,
     },
     /// String prefix over the field value; arrays match on any string element.
     StartsWith {
+        /// Prefix the field value must start with.
         prefix: String,
     },
     /// Negation of one nested condition for OR branches.
     Not {
+        /// Condition to negate.
         condition: Box<FilterCondition>,
     },
 }
@@ -412,8 +489,11 @@ pub enum ConditionType {
 /// strings.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RangeBound {
+    /// Numeric endpoint.
     Num(f64),
+    /// Datetime endpoint in microseconds since the epoch.
     Datetime(i64),
+    /// Canonical uuid endpoint.
     Uuid(String),
 }
 
@@ -591,12 +671,16 @@ pub(crate) fn canonical_uuid(s: &str) -> Option<String> {
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 pub struct RangeCondition {
     #[schema(value_type = Option<RangeBoundSchema>)]
+    /// Exclusive upper bound: field must be greater than this.
     pub gt: Option<RangeBound>,
     #[schema(value_type = Option<RangeBoundSchema>)]
+    /// Inclusive lower bound: field must be at least this.
     pub gte: Option<RangeBound>,
     #[schema(value_type = Option<RangeBoundSchema>)]
+    /// Exclusive lower bound: field must be less than this.
     pub lt: Option<RangeBound>,
     #[schema(value_type = Option<RangeBoundSchema>)]
+    /// Inclusive upper bound: field must be at most this.
     pub lte: Option<RangeBound>,
 }
 
@@ -627,6 +711,8 @@ impl<'de> serde::Deserialize<'de> for RangeCondition {
 }
 
 impl RangeCondition {
+    /// Empty numeric range; chain `gt`/`gte`/`lt`/`lte` (or the `_bound`
+    /// variants for datetime/uuid endpoints) to add bounds.
     pub fn new() -> Self {
         Self {
             gt: None,
@@ -660,41 +746,49 @@ impl RangeCondition {
         Ok(())
     }
 
+    /// Requires values strictly greater than `value`.
     pub fn gt(mut self, value: f64) -> Self {
         self.gt = Some(RangeBound::Num(value));
         self
     }
 
+    /// Requires values greater than or equal to `value`.
     pub fn gte(mut self, value: f64) -> Self {
         self.gte = Some(RangeBound::Num(value));
         self
     }
 
+    /// Requires values strictly less than `value`.
     pub fn lt(mut self, value: f64) -> Self {
         self.lt = Some(RangeBound::Num(value));
         self
     }
 
+    /// Requires values less than or equal to `value`.
     pub fn lte(mut self, value: f64) -> Self {
         self.lte = Some(RangeBound::Num(value));
         self
     }
 
+    /// Lower-exclusive bound of any [`RangeBound`] kind.
     pub fn gt_bound(mut self, bound: RangeBound) -> Self {
         self.gt = Some(bound);
         self
     }
 
+    /// Lower-inclusive bound of any [`RangeBound`] kind.
     pub fn gte_bound(mut self, bound: RangeBound) -> Self {
         self.gte = Some(bound);
         self
     }
 
+    /// Upper-exclusive bound of any [`RangeBound`] kind.
     pub fn lt_bound(mut self, bound: RangeBound) -> Self {
         self.lt = Some(bound);
         self
     }
 
+    /// Upper-inclusive bound of any [`RangeBound`] kind.
     pub fn lte_bound(mut self, bound: RangeBound) -> Self {
         self.lte = Some(bound);
         self
@@ -710,7 +804,9 @@ impl Default for RangeCondition {
 /// Returned-payload projection for search results.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 pub struct PayloadSelector {
+    /// Fields to keep; `None` keeps everything.
     pub include: Option<Vec<String>>,
+    /// Fields to drop; ignored when `include` is set.
     pub exclude: Option<Vec<String>>,
 }
 
@@ -734,6 +830,7 @@ impl PayloadSelector {
         out
     }
 
+    /// Keeps only the listed fields in returned payloads.
     pub fn include(fields: Vec<String>) -> Self {
         Self {
             include: Some(fields),
@@ -741,6 +838,7 @@ impl PayloadSelector {
         }
     }
 
+    /// Removes the listed fields from returned payloads.
     pub fn exclude(fields: Vec<String>) -> Self {
         Self {
             include: None,
@@ -748,6 +846,7 @@ impl PayloadSelector {
         }
     }
 
+    /// Returns the full payload unchanged.
     pub fn all() -> Self {
         Self {
             include: None,

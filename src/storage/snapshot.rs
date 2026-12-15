@@ -133,11 +133,15 @@ pub struct SnapshotFile {
 /// copied generation does not contain without reaching into the live store.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SnapshotInfo {
+    /// Manifest format version.
     pub version: u32,
+    /// Generation that produced this snapshot.
     pub generation: u64,
+    /// Replay floor at copy time; the WAL below it is not needed.
     pub lsn: u64,
     /// Files linked from a verified base snapshot instead of copied.
     pub reused_files: usize,
+    /// Every file belonging to this snapshot, relative to the root.
     pub files: Vec<SnapshotFile>,
 }
 

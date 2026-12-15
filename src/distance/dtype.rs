@@ -12,7 +12,9 @@ use crate::types::{DistanceMetric, VectorDataType};
 /// Quantization parameters for a space: affine `value = (q - zero_point) * scale`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QuantParams {
+    /// Affine scale: decoded value = (q - zero_point) * scale.
     pub scale: f32,
+    /// Zero point of the quantized range.
     pub zero_point: f32,
 }
 

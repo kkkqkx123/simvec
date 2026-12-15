@@ -126,14 +126,19 @@ impl PowerLatencyHistogram {
 /// Aggregate view of one latency histogram.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct LatencySummary {
+    /// Number of observations recorded.
     pub count: u64,
+    /// Sum of all observations, in nanoseconds.
     pub total_nanos: u64,
     /// Smallest observation, or `None` when nothing was recorded.
     pub min_nanos: Option<u64>,
     /// Largest observation, or `None` when nothing was recorded.
     pub max_nanos: Option<u64>,
+    /// 50th percentile, in nanoseconds.
     pub p50_nanos: Option<u64>,
+    /// 95th percentile, in nanoseconds.
     pub p95_nanos: Option<u64>,
+    /// 99th percentile, in nanoseconds.
     pub p99_nanos: Option<u64>,
 }
 

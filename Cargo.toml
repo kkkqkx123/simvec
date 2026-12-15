@@ -35,6 +35,18 @@ rust-version = "1.97"
 license = "Apache-2.0"
 repository = "https://github.com/kkkqkx123/simvec"
 
+[workspace.lints.rust]
+# Public API must carry doc comments: docs.rs renders only what is documented.
+# Enforced via `#![warn(missing_docs)]` in src/lib.rs rather than here, so the
+# lint scopes to the library crate alone and never fires on benches/CLI.
+
+[workspace.lints.rustdoc]
+# Keep intra-doc links valid so the docs.rs pages never render broken links.
+broken_intra_doc_links = "warn"
+
+[lints]
+workspace = true
+
 [workspace.dependencies]
 # The shell depends on the engine by path; `cargo publish` turns this into a
 # registry dependency and strips the path. Cargo refuses to package a path
