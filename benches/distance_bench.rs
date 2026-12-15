@@ -36,6 +36,5 @@ fn bench_selected_kernel(c: &mut Criterion) {
     group.finish();
 }
 
-/// Bench entry point: registers the distance-kernel benchmarks.
 criterion_group!(benches, bench_selected_kernel);
 criterion_main!(benches);

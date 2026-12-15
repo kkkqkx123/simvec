@@ -182,12 +182,8 @@ impl UuidIndex {
                 }
                 let mut mask = BitVec::repeat(false, self.capacity);
                 for value in values {
-                    let Some(text) = value.as_str() else {
-                        return None;
-                    };
-                    let Some(id) = canonical_uuid(text) else {
-                        return None;
-                    };
+                    let text = value.as_str()?;
+                    let id = canonical_uuid(text)?;
                     if let Some((lo, hi)) = self.equal_range(&id) {
                         for &slot in &self.slots[lo..=hi] {
                             self.set_bit(&mut mask, slot);

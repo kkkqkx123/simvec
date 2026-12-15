@@ -22,6 +22,18 @@ pub(super) struct ExactScoring<'a> {
     pub query_norm: Option<f32>,
 }
 
+/// Per-segment scan context shared by every slot evaluation of one exact
+/// segment scan: heap width, the segment's vector mapping, the scoring
+/// bundle and the shared snapshot. One reference replaces five loose
+/// arguments on the hot per-slot call, and the scoring bundle is built once
+/// per segment instead of once per slot.
+pub(super) struct ExactScanEnv<'a, 'q> {
+    pub k: usize,
+    pub mapping: &'a std::sync::Arc<memmap2::Mmap>,
+    pub snap: &'a SearchSnapshot<'a>,
+    pub scoring: ExactScoring<'q>,
+}
+
 impl CollectionStore {
     /// Parallel exact scan with streaming top-K over every live slot.
     /// The parallel heap avoids materializing the full (score, slot) set,
@@ -61,6 +73,16 @@ impl CollectionStore {
                 }
                 let mapping = &snap.vsnap[seg];
                 let local_end = (next_slot - start).min(mapping.len() as u64 / stride as u64);
+                let env = ExactScanEnv {
+                    k,
+                    mapping,
+                    snap,
+                    scoring: ExactScoring {
+                        metric,
+                        query,
+                        query_norm,
+                    },
+                };
                 let mut acc = BinaryHeap::with_capacity(k);
                 for local in 0..local_end {
                     let slot = (start + local) as u32;
@@ -71,19 +93,7 @@ impl CollectionStore {
                     // the filter mask and the payload view; the ANN segment
                     // slices are never touched, so the shared snapshot is
                     // passed through instead of being rebuilt per slot.
-                    self.exact_scan_step(
-                        &mut acc,
-                        slot,
-                        local,
-                        mapping,
-                        k,
-                        &ExactScoring {
-                            metric,
-                            query,
-                            query_norm,
-                        },
-                        snap,
-                    );
+                    self.exact_scan_step(&mut acc, slot, local, &env);
                 }
                 Some(acc)
             })
@@ -141,12 +151,13 @@ impl CollectionStore {
         heap: &mut BinaryHeap<std::cmp::Reverse<ScoredSlot>>,
         slot: u32,
         local: u64,
-        mapping: &std::sync::Arc<memmap2::Mmap>,
-        k: usize,
-        scoring: &ExactScoring<'_>,
-        snap: &SearchSnapshot<'_>,
+        env: &ExactScanEnv<'_, '_>,
     ) {
-        let ExactScoring { query, .. } = scoring;
+        let ExactScoring { query, .. } = &env.scoring;
+        let mapping = env.mapping;
+        let k = env.k;
+        let snap = env.snap;
+        let scoring = &env.scoring;
         let SearchSnapshot {
             keysnap,
             payload_view,

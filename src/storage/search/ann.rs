@@ -29,11 +29,17 @@ fn query_profile_enabled() -> bool {
     })
 }
 
-/// Emit one profiler line. `merge_ms` covers pending merge plus exact
-/// rescore (rescore only runs with quantization); `stage` names the pass
+/// One segment's probe output: candidate (score, segment-local id) pairs
+/// plus the beam stats collected while probing.
+type SegmentHits = (Vec<(f32, u32)>, HnswProbeStats);
+
+/// One profiler line for a single HNSW pass. Bundles the same-typed widths
+/// and timings so a call site cannot transpose them positionally.
+/// `merge_ms` covers pending merge plus exact rescore (rescore only runs
+/// with quantization); `stage` names the pass
 /// (`probe`, `iterative`, `ef-doubling`).
-fn log_query_profile(
-    stage: &str,
+struct ProfileEvent<'a> {
+    stage: &'a str,
     segments: usize,
     ef: usize,
     k: usize,
@@ -42,12 +48,16 @@ fn log_query_profile(
     probe_ms: f64,
     merge_ms: f64,
     finish_ms: f64,
-) {
+}
+
+/// Emit one profiler line. Diagnostic only.
+fn log_query_profile(ev: ProfileEvent<'_>) {
     eprintln!(
-        "[simvec-query-profile] stage={stage} segments={segments} ef={ef} k={k} \
-         candidates={candidates} visited={} decoded={} \
-         probe_ms={probe_ms:.2} merge_ms={merge_ms:.2} finish_ms={finish_ms:.2}",
-        stats.visited, stats.decoded,
+        "[simvec-query-profile] stage={} segments={} ef={} k={} \
+         candidates={} visited={} decoded={} \
+         probe_ms={:.2} merge_ms={:.2} finish_ms={:.2}",
+        ev.stage, ev.segments, ev.ef, ev.k, ev.candidates, ev.stats.visited,
+        ev.stats.decoded, ev.probe_ms, ev.merge_ms, ev.finish_ms,
     );
 }
 
@@ -135,7 +145,7 @@ impl CollectionStore {
         // Thread-local traversal scratch keeps per-thread capacity. Beam
         // counts ride along with each segment so the profiler can sum them
         // with two integer adds per segment.
-        let per_segment: Result<Vec<(Vec<(f32, u32)>, HnswProbeStats)>> = snap
+        let per_segment: Result<Vec<SegmentHits>> = snap
             .hnsw_segments
             .par_iter()
             .map(|segment| {
@@ -206,7 +216,7 @@ impl CollectionStore {
         // snapshot and merges in segment order, the same as the serial loop.
         // Beam counts ride along with each segment (two integer adds per
         // segment when summed below).
-        let per_segment: Result<Vec<(Vec<(f32, u32)>, HnswProbeStats)>> = snap
+        let per_segment: Result<Vec<SegmentHits>> = snap
             .hnsw_segments
             .par_iter()
             .map(|segment| {
@@ -312,23 +322,23 @@ impl CollectionStore {
         let candidates = self.merge_pending(candidates, pending, query, snap);
         let candidates = self.rescore_exact(candidates, do_rescore, query, snap);
         let merge_ms = merge_started.map(|t| t.elapsed().as_secs_f64() * 1000.0);
-        let merged = profile.then(|| candidates.len());
+        let merged = profile.then_some(candidates.len());
         let finish_started = profile.then(Instant::now);
         let results = self.finish_candidates(candidates, query, snap)?;
         if profile {
-            log_query_profile(
-                "probe",
+            log_query_profile(ProfileEvent {
+                stage: "probe",
                 segments,
                 ef,
-                query.effective_limit(),
-                merged.unwrap_or(results.len()),
+                k: query.effective_limit(),
+                candidates: merged.unwrap_or(results.len()),
                 stats,
-                probe_ms.unwrap_or(0.0),
-                merge_ms.unwrap_or(0.0),
-                finish_started
+                probe_ms: probe_ms.unwrap_or(0.0),
+                merge_ms: merge_ms.unwrap_or(0.0),
+                finish_ms: finish_started
                     .map(|t| t.elapsed().as_secs_f64() * 1000.0)
                     .unwrap_or(0.0),
-            );
+            });
         }
         let wanted = query.effective_limit();
         if query.filter.is_none()
@@ -363,23 +373,23 @@ impl CollectionStore {
         let candidates = self.merge_pending(candidates, pending, query, snap);
         let candidates = self.rescore_exact(candidates, do_rescore, query, snap);
         let merge_ms = merge_started.map(|t| t.elapsed().as_secs_f64() * 1000.0);
-        let merged = profile.then(|| candidates.len());
+        let merged = profile.then_some(candidates.len());
         let finish_started = profile.then(Instant::now);
         let results = self.finish_candidates(candidates, query, snap)?;
         if profile {
-            log_query_profile(
-                "iterative",
+            log_query_profile(ProfileEvent {
+                stage: "iterative",
                 segments,
                 ef,
-                query.effective_limit(),
-                merged.unwrap_or(results.len()),
+                k: query.effective_limit(),
+                candidates: merged.unwrap_or(results.len()),
                 stats,
-                probe_ms.unwrap_or(0.0),
-                merge_ms.unwrap_or(0.0),
-                finish_started
+                probe_ms: probe_ms.unwrap_or(0.0),
+                merge_ms: merge_ms.unwrap_or(0.0),
+                finish_ms: finish_started
                     .map(|t| t.elapsed().as_secs_f64() * 1000.0)
                     .unwrap_or(0.0),
-            );
+            });
         }
         if results.len() >= wanted || ef >= snap.hnsw_segments[0].graph.node_count() {
             self.metrics.record_search(
@@ -393,7 +403,7 @@ impl CollectionStore {
         ef = (ef * 2).min(snap.hnsw_segments[0].graph.node_count().max(1));
         let probe_started = profile.then(Instant::now);
         let (candidates, stats) = self.probe_segmented_hnsw(query, ef, snap, quant)?;
-        if let Some(s) = sink.as_deref_mut() {
+        if let Some(s) = sink {
             s.candidates_visited = Some(s.candidates_visited.unwrap_or(0) + stats.visited as u64);
             s.candidates_decoded = Some(s.candidates_decoded.unwrap_or(0) + stats.decoded as u64);
         }
@@ -404,23 +414,23 @@ impl CollectionStore {
         let candidates = self.merge_pending(candidates, pending, query, snap);
         let candidates = self.rescore_exact(candidates, do_rescore, query, snap);
         let merge_ms = merge_started.map(|t| t.elapsed().as_secs_f64() * 1000.0);
-        let merged = profile.then(|| candidates.len());
+        let merged = profile.then_some(candidates.len());
         let finish_started = profile.then(Instant::now);
         let results = self.finish_candidates(candidates, query, snap)?;
         if profile {
-            log_query_profile(
-                "ef-doubling",
+            log_query_profile(ProfileEvent {
+                stage: "ef-doubling",
                 segments,
                 ef,
-                query.effective_limit(),
-                merged.unwrap_or(results.len()),
+                k: query.effective_limit(),
+                candidates: merged.unwrap_or(results.len()),
                 stats,
-                probe_ms.unwrap_or(0.0),
-                merge_ms.unwrap_or(0.0),
-                finish_started
+                probe_ms: probe_ms.unwrap_or(0.0),
+                merge_ms: merge_ms.unwrap_or(0.0),
+                finish_ms: finish_started
                     .map(|t| t.elapsed().as_secs_f64() * 1000.0)
                     .unwrap_or(0.0),
-            );
+            });
         }
         self.metrics.record_search(
             SearchPath::Hnsw,

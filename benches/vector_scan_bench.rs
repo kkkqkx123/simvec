@@ -354,7 +354,6 @@ fn upsert_wal(c: &mut Criterion) {
     group.finish();
 }
 
-/// Bench entry point: registers the vector-scan latency and scaling benchmarks.
 criterion_group!(
     benches,
     scan_latency,

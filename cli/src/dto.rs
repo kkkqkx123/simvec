@@ -290,7 +290,7 @@ fn multi_vector(command: &str, value: &Value) -> Result<VectorData> {
 }
 
 fn split_flat(flat: &[f32], dim: usize) -> Result<Vec<Vec<f32>>> {
-    if dim == 0 || flat.len() % dim != 0 {
+    if dim == 0 || !flat.len().is_multiple_of(dim) {
         return Err(CliError::invalid(format!(
             "multi flat length {} is not a multiple of dim {dim}",
             flat.len()

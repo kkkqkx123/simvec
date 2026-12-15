@@ -627,12 +627,10 @@ pub(crate) fn parse_datetime_micros(s: &str) -> Option<i64> {
 /// bounds. Values outside the representable datetime range saturate to
 /// the nearer extreme instead of failing.
 pub(crate) fn format_datetime_micros(micros: i64) -> String {
-    let dt = chrono::DateTime::from_timestamp_micros(micros).unwrap_or_else(|| {
-        if micros < 0 {
-            chrono::DateTime::<chrono::Utc>::MIN_UTC
-        } else {
-            chrono::DateTime::<chrono::Utc>::MAX_UTC
-        }
+    let dt = chrono::DateTime::from_timestamp_micros(micros).unwrap_or(if micros < 0 {
+        chrono::DateTime::<chrono::Utc>::MIN_UTC
+    } else {
+        chrono::DateTime::<chrono::Utc>::MAX_UTC
     });
     dt.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
 }

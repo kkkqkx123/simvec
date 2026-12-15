@@ -34,7 +34,7 @@ pub(super) fn run(engine: &LocalVectorEngine, output: &mut Output, command: &str
         "process_metrics" => {
             require(args, 0, 1, "process_metrics [--openmetrics]")?;
             let metrics = engine.process_metrics();
-            match args.get(0).map(String::as_str) {
+            match args.first().map(String::as_str) {
                 None => output.print_json(&metrics),
                 Some("--openmetrics") => {
                     output.print_line(&metrics.to_openmetrics("simvec", ""))

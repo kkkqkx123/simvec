@@ -13,8 +13,9 @@ pub fn distance(left: &str, right: &str) -> usize {
     for (i, row) in table.iter_mut().enumerate() {
         row[0] = i;
     }
-    for j in 0..=right.len() {
-        table[0][j] = j;
+    let first_row = &mut table[0];
+    for (j, cell) in first_row.iter_mut().enumerate() {
+        *cell = j;
     }
     for i in 1..=left.len() {
         for j in 1..=right.len() {

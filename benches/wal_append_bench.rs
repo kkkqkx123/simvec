@@ -95,6 +95,5 @@ fn bench_wal_append(c: &mut Criterion) {
     group.finish();
 }
 
-/// Bench entry point: registers the WAL append-throughput benchmarks.
 criterion_group!(benches, bench_wal_append);
 criterion_main!(benches);

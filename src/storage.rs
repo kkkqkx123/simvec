@@ -350,7 +350,6 @@ impl CollectionStore {
         on_copy(self);
         let generation_rel = format!("{}/g{:020}", generation::GENERATIONS_DIR, generation.id());
         copy(&generation.path(), &generation_rel)?;
-        drop(copy);
         // The log file is copied to its valid prefix and bound to the
         // current generation id like every other file.
         let wal_dir = self.dir.join("wal");

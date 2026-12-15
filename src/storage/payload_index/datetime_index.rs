@@ -177,12 +177,8 @@ impl DatetimeIndex {
                 }
                 let mut mask = BitVec::repeat(false, self.capacity);
                 for value in values {
-                    let Some(text) = value.as_str() else {
-                        return None;
-                    };
-                    let Some(t) = parse_datetime_micros(text) else {
-                        return None;
-                    };
+                    let text = value.as_str()?;
+                    let t = parse_datetime_micros(text)?;
                     if let Some((lo, hi)) = self.equal_range(t) {
                         for &slot in &self.slots[lo..=hi] {
                             self.set_bit(&mut mask, slot);

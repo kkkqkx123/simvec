@@ -167,6 +167,9 @@ pub(super) fn open_or_create_file(dir: &Path, capacity: u64) -> Result<OpenedLog
         .read(true)
         .write(true)
         .create(true)
+        // Existing content must survive reopening: the header check below
+        // decides whether this is a fresh log.
+        .truncate(false)
         .open(&path)?;
     if !existed {
         file.set_len(capacity)?;
@@ -284,7 +287,7 @@ pub(super) fn compact_prefix(
     }
     tmp.sync_all()?;
     drop(tmp);
-    std::fs::rename(&tmp_path, &log_path(dir))?;
+    std::fs::rename(&tmp_path, log_path(dir))?;
     sync_dir(dir)?;
     let file = OpenOptions::new()
         .read(true)
