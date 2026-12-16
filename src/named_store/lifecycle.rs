@@ -72,19 +72,15 @@ struct CompactionPlan {
 
 #[cfg(test)]
 mod stage_probe {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Whether *some* compaction is between plan and publish. Global rather
     /// than thread-local because the observation is cross-thread by nature:
-    /// a reader must be able to tell that the compactor is staging. Bumped
-    /// into an epoch as well so a test can wait for a transition instead of
-    /// sleeping.
+    /// a reader must be able to tell that the compactor is staging.
     static STAGE_ACTIVE: AtomicBool = AtomicBool::new(false);
-    static STAGE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
     pub(crate) fn enter() {
         STAGE_ACTIVE.store(true, Ordering::Release);
-        STAGE_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn leave() {
@@ -94,20 +90,11 @@ mod stage_probe {
     pub(crate) fn active() -> bool {
         STAGE_ACTIVE.load(Ordering::Acquire)
     }
-
-    pub(crate) fn epoch() -> u64 {
-        STAGE_EPOCH.load(Ordering::Acquire)
-    }
 }
 
 #[cfg(test)]
 pub(crate) fn compaction_stage_active() -> bool {
     stage_probe::active()
-}
-
-#[cfg(test)]
-pub(crate) fn compaction_stage_epoch() -> u64 {
-    stage_probe::epoch()
 }
 
 #[cfg(test)]

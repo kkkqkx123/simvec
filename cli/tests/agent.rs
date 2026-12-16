@@ -6,7 +6,7 @@ use common::{script, seed_dense, simvec, simvec_env, simvec_with};
 use tempfile::tempdir;
 
 fn seed_many(root: &std::path::Path, name: &str, count: usize) {
-    let config = format!("'{{\"vector_size\":2,\"distance\":\"Cosine\",\"index\":\"Flat\"}}'");
+    let config = "{\"vector_size\":2,\"distance\":\"Cosine\",\"index\":\"Flat\"}";
     simvec(root, &format!("create {name} {config}")).ok();
     let mut points = Vec::new();
     for index in 0..count {

@@ -6,13 +6,16 @@ use crate::error::{Result, VectorSearchError};
 use crate::filter_cond::PointId;
 use crate::types::config::{VectorKind, DEFAULT_VECTOR_NAME};
 
+/// JSON payload attached to a point.
 pub type Payload = std::collections::HashMap<String, serde_json::Value>;
 
 /// Flattened multi-vector payload. Keeping sub-vectors contiguous avoids one
 /// allocation per token and lets scoring walk a single slice.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MultiVector {
+    /// Sub-vectors concatenated back to back.
     pub flat: Vec<f32>,
+    /// Dimension of each sub-vector.
     pub dim: usize,
 }
 
@@ -43,10 +46,12 @@ impl MultiVector {
         Self::try_new(vectors).expect("invalid multi vector")
     }
 
+    /// Iterates the sub-vectors of the flattened storage.
     pub fn vectors(&self) -> impl Iterator<Item = &[f32]> {
         self.flat.chunks_exact(self.dim)
     }
 
+    /// Number of sub-vectors.
     pub fn count(&self) -> usize {
         self.flat.len() / self.dim
     }
@@ -55,12 +60,21 @@ impl MultiVector {
 /// Payload of one vector space.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum VectorData {
+    /// Dense vector of floats.
     Dense(Vec<f32>),
-    Sparse { indices: Vec<u32>, values: Vec<f32> },
+    /// Sparse vector with sorted non-zero indices and paired values.
+    Sparse {
+        /// Sorted non-zero dimension indices.
+        indices: Vec<u32>,
+        /// Non-zero values paired with `indices`.
+        values: Vec<f32>,
+    },
+    /// Flattened multi-vector payload.
     Multi(MultiVector),
 }
 
 impl VectorData {
+    /// The [`VectorKind`] this payload shape maps to.
     pub fn kind(&self) -> VectorKind {
         match self {
             VectorData::Dense(_) => VectorKind::Dense,
@@ -69,10 +83,12 @@ impl VectorData {
         }
     }
 
+    /// Wraps a dense vector.
     pub fn dense(vector: Vec<f32>) -> Self {
         Self::Dense(vector)
     }
 
+    /// Wraps a sparse vector from parallel index/value lists.
     pub fn sparse(indices: Vec<u32>, values: Vec<f32>) -> Self {
         Self::Sparse { indices, values }
     }
@@ -82,6 +98,7 @@ impl VectorData {
         Ok(Self::Multi(MultiVector::try_new(vectors)?))
     }
 
+    /// Convenience wrapper for [`MultiVector::new`]; panics on malformed data.
     pub fn multi(vectors: Vec<Vec<f32>>) -> Self {
         Self::Multi(MultiVector::new(vectors))
     }
@@ -197,18 +214,26 @@ fn validate_finite(values: &[f32]) -> Result<()> {
 /// converts back at the API boundary, where an owned value is required.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VectorView<'a> {
+    /// Borrowed dense vector.
     Dense(&'a [f32]),
+    /// Borrowed sparse vector.
     Sparse {
+        /// Sorted non-zero dimension indices.
         indices: &'a [u32],
+        /// Non-zero values paired with `indices`.
         values: &'a [f32],
     },
+    /// Borrowed flattened multi-vector.
     Multi {
+        /// Contiguous sub-vectors of `dim` elements each.
         flat: &'a [f32],
+        /// Dimension of each sub-vector.
         dim: usize,
     },
 }
 
 impl<'a> VectorView<'a> {
+    /// The [`VectorKind`] this view shape maps to.
     pub fn kind(&self) -> VectorKind {
         match self {
             VectorView::Dense(_) => VectorKind::Dense,
@@ -250,6 +275,7 @@ impl<'a> VectorView<'a> {
         }
     }
 
+    /// True when the view holds no vector data.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -260,12 +286,16 @@ impl<'a> VectorView<'a> {
 /// collections simply add more entries to the same map.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VectorPoint {
+    /// Unique point identifier.
     pub id: PointId,
+    /// One vector payload per declared space, keyed by space name.
     pub vectors: BTreeMap<String, VectorData>,
+    /// Optional JSON payload attached to the point.
     pub payload: Option<Payload>,
 }
 
 impl VectorPoint {
+    /// Build a dense single-space point.
     pub fn new(id: impl Into<PointId>, vector: Vec<f32>) -> Self {
         Self::with_data(id, VectorData::Dense(vector))
     }
@@ -339,17 +369,20 @@ impl VectorPoint {
             .map(VectorData::kind)
     }
 
+    /// Replaces the whole payload map.
     pub fn with_payload(mut self, payload: Payload) -> Self {
         self.payload = Some(payload);
         self
     }
 
+    /// Adds or overwrites one payload field.
     pub fn with_payload_kv(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
         let payload = self.payload.get_or_insert_with(HashMap::new);
         payload.insert(key.into(), value);
         self
     }
 
+    /// Dense dimension of the default space, or the multi sub-vector width; 0 otherwise.
     pub fn dimension(&self) -> usize {
         match self.vectors.get(DEFAULT_VECTOR_NAME) {
             Some(VectorData::Dense(vector)) => vector.len(),
@@ -359,20 +392,25 @@ impl VectorPoint {
     }
 }
 
+/// A batch of points for one apply/snapshot call.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VectorPoints {
+    /// Points included in this batch.
     pub points: Vec<VectorPoint>,
 }
 
 impl VectorPoints {
+    /// Wraps a batch.
     pub fn new(points: Vec<VectorPoint>) -> Self {
         Self { points }
     }
 
+    /// True when the batch is empty.
     pub fn is_empty(&self) -> bool {
         self.points.is_empty()
     }
 
+    /// Number of points in the batch.
     pub fn len(&self) -> usize {
         self.points.len()
     }

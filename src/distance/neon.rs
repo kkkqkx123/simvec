@@ -244,18 +244,23 @@ mod imp_fallback {
     pub fn distance_l2(a: &[f32], b: &[f32]) -> f32 {
         naive::distance_l2(a, b)
     }
+    /// Fallback for squared Euclidean distance (see [`distance_l2`]).
     pub fn inner_product(a: &[f32], b: &[f32]) -> f32 {
         naive::inner_product(a, b)
     }
+    /// Fallback for cosine distance (see [`distance_l2`]).
     pub fn distance_cosine(a: &[f32], b: &[f32]) -> f32 {
         naive::distance_cosine(a, b)
     }
+    /// Fallback for cosine distance with a precomputed query norm.
     pub fn distance_cosine_with_query_norm(a: &[f32], b: &[f32], query_norm: f32) -> f32 {
         naive::distance_cosine_with_query_norm(a, b, query_norm)
     }
+    /// Fallback for L1 (Manhattan) distance.
     pub fn distance_l1(a: &[f32], b: &[f32]) -> f32 {
         naive::distance_l1(a, b)
     }
+    /// Fallback dispatcher over all metrics.
     pub fn distance(metric: DistanceMetric, a: &[f32], b: &[f32]) -> f32 {
         naive::distance(metric, a, b)
     }

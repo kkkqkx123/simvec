@@ -28,6 +28,7 @@ fn test_warm_mmap_touches_pages_without_error() {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&path)
         .unwrap();
     file.set_len(8192).unwrap();

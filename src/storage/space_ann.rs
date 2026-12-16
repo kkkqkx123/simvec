@@ -24,6 +24,10 @@ use crate::index::persist::{load_hnsw_at, save_hnsw_at};
 use crate::index::VectorAccess;
 use crate::types::{DistanceMetric, HnswConfig, IndexConfig};
 
+/// One probe result: `(score, slot)` candidates plus the beam counts
+/// (visited, decoded) collected during traversal.
+type ProbeStats = (Vec<(f32, u32)>, u64, u64);
+
 use super::space_quant::SpaceQuant;
 use super::spaces_meta;
 
@@ -547,7 +551,7 @@ impl SpaceAnn {
         k: usize,
         access: &dyn VectorAccess,
         query_norm: Option<f32>,
-    ) -> Result<(Vec<(f32, u32)>, u64, u64)> {
+    ) -> Result<ProbeStats> {
         self.probe_impl_with_stats(query, ef, k, access, true, query_norm)
     }
 
@@ -559,7 +563,7 @@ impl SpaceAnn {
         k: usize,
         access: &dyn VectorAccess,
         query_norm: Option<f32>,
-    ) -> Result<(Vec<(f32, u32)>, u64, u64)> {
+    ) -> Result<ProbeStats> {
         self.probe_impl_with_stats(query, ef, k, access, false, query_norm)
     }
 
@@ -571,7 +575,7 @@ impl SpaceAnn {
         access: &dyn VectorAccess,
         use_quant: bool,
         query_norm: Option<f32>,
-    ) -> Result<(Vec<(f32, u32)>, u64, u64)> {
+    ) -> Result<ProbeStats> {
         let guard = self.index.load_full();
         let Some(index) = guard.as_ref() else {
             return Ok((Vec::new(), 0, 0));

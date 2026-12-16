@@ -15,6 +15,7 @@ use crate::types::{PointId, VectorData, VectorPoint};
 use super::*;
 
 impl CollectionStore {
+    /// On-disk directory holding this collection's files.
     pub fn dir(&self) -> &Path {
         &self.dir
     }

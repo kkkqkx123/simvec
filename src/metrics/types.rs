@@ -9,9 +9,13 @@ use super::histogram::unix_ms_now;
 /// Search execution path taken for a query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum SearchPath {
+    /// Brute-force scan over all live slots.
     Exact,
+    /// IVF cluster index serving the query.
     Ivf,
+    /// HNSW graph index serving the query.
     Hnsw,
+    /// Quantized (compressed-vector) index serving the query.
     Quantized,
 }
 
@@ -37,6 +41,7 @@ impl SearchPath {
 pub struct SearchExecStats {
     /// Serving path actually taken (`exact`/`ivf`/`hnsw`/`quantized`).
     pub path: String,
+    /// Whether a filter predicate was applied to the query.
     pub filtered: bool,
     /// Effective top-K width the query ran with.
     pub k: usize,
@@ -45,20 +50,30 @@ pub struct SearchExecStats {
     /// Accuracy fallback passes taken (nprobe doubling, iterative
     /// expansion, ef doubling).
     pub retries: u64,
+    /// Probe statistics across every accuracy-retry pass.
     pub candidates_visited: Option<u64>,
+    /// Decoded vectors across every accuracy-retry pass.
     pub candidates_decoded: Option<u64>,
+    /// Wall-clock duration of the whole query, in milliseconds.
     pub elapsed_ms: f64,
 }
 
 /// Per-category error counts for one operation type.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct ErrorBreakdown {
+    /// Failures caused by invalid configuration.
     pub invalid_config: u64,
+    /// Failures caused by a missing point or resource.
     pub not_found: u64,
+    /// Failures caused by a full collection or index capacity.
     pub capacity: u64,
+    /// Failures caused by exhausted disk or memory space.
     pub insufficient_space: u64,
+    /// Failures caused by corrupted persisted data.
     pub corrupt_data: u64,
+    /// Failures caused by I/O errors.
     pub io: u64,
+    /// Failures that do not fit any other category.
     pub other: u64,
 }
 
@@ -121,6 +136,8 @@ pub enum SearchRetry {
 /// ANN index tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexTier {
+    /// HNSW graph index.
     Hnsw,
+    /// IVF cluster index.
     Ivf,
 }

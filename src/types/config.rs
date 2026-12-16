@@ -16,6 +16,7 @@ pub use self::quantization::*;
 pub use self::storage::*;
 pub use self::vectors::*;
 
+/// Collection name as carried by the engine APIs.
 pub type CollectionName = String;
 
 /// Largest dense dimension accepted at creation. Oversized configs fail
@@ -28,15 +29,20 @@ pub const MAX_VECTOR_SIZE: usize = 65536;
 /// thread as separate parameters; `None` on either side means no limit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuotaLimits {
+    /// Soft byte quota. Crossing it only warns. `None` = no soft limit.
     #[serde(default)]
     pub soft_bytes: Option<u64>,
+    /// Hard byte quota. Crossing it fails growth. `None` = no hard limit.
     #[serde(default)]
     pub max_bytes: Option<u64>,
 }
 
+/// Top-level collection configuration shared by all store kinds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CollectionConfig {
+    /// Dense dimension of the default space.
     pub vector_size: usize,
+    /// Distance used for scoring in every space.
     pub distance: DistanceMetric,
     /// Collection vector kind; defaults to `Dense` for configs created
     /// before the field existed.
@@ -51,7 +57,9 @@ pub struct CollectionConfig {
     /// (and only when) `kind` is `Multi`.
     #[serde(default)]
     pub multi_config: Option<MultiConfig>,
+    /// ANN index tier configuration for the collection.
     pub index: IndexConfig,
+    /// Optional quantization settings for the ANN index.
     pub quantization_config: Option<QuantizationConfig>,
     /// Optional admission cap on live points. When set, an upsert that would
     /// grow the live set past this limit fails with
@@ -70,6 +78,7 @@ pub struct CollectionConfig {
 }
 
 impl CollectionConfig {
+    /// A dense single-space collection config with the given dimension and metric.
     pub fn new(vector_size: usize, distance: DistanceMetric) -> Self {
         Self {
             vector_size,
@@ -375,11 +384,13 @@ impl CollectionConfig {
         Ok(())
     }
 
+    /// Selects IVF with the given config.
     pub fn with_ivf(mut self, ivf_config: IvfConfig) -> Self {
         self.index = IndexConfig::Ivf(Some(ivf_config));
         self
     }
 
+    /// Selects an index kind with default parameters.
     pub fn with_index_type(mut self, index_type: IndexType) -> Self {
         self.index = match index_type {
             IndexType::HNSW => IndexConfig::Hnsw(HnswConfig::default()),
@@ -389,15 +400,18 @@ impl CollectionConfig {
         self
     }
 
+    /// Selects HNSW with the given config.
     pub fn with_hnsw(mut self, hnsw_config: HnswConfig) -> Self {
         self.index = IndexConfig::Hnsw(hnsw_config);
         self
     }
 
+    /// The active index kind.
     pub fn index_type(&self) -> IndexType {
         self.index.index_type()
     }
 
+    /// Enables HNSW quantization with the given config.
     pub fn with_quantization(mut self, quantization_config: QuantizationConfig) -> Self {
         self.quantization_config = Some(quantization_config);
         self

@@ -325,11 +325,11 @@ fn named_dense_tier_update_rebuilds_through_checkpoint() {
     assert_eq!(baseline.len(), 5);
 
     let mut new = engine.collection_config("c").unwrap().unwrap();
-    new.vectors.get_mut("d").map(|space| {
+    if let Some(space) = new.vectors.get_mut("d") {
         *space = VectorSpaceConfig::dense(DIM, DistanceMetric::Cosine)
             .with_index(IndexConfig::Hnsw(hnsw(8, 32)))
             .with_quantization(QuantizationConfig::scalar(0.99));
-    });
+    }
     engine.update_index_and_quantization("c", &new).unwrap();
 
     // New per-space declaration, no trained graph yet, exact fallback.
@@ -378,20 +378,20 @@ fn named_rejects_sparse_multi_and_scope_misuse() {
 
     // Touching the sparse threshold is misuse.
     let mut bad = current.clone();
-    bad.vectors.get_mut("s").map(|space| {
+    if let Some(space) = bad.vectors.get_mut("s") {
         *space = VectorSpaceConfig::sparse(DistanceMetric::Dot).with_sparse_full_scan_threshold(10);
-    });
+    }
     assert!(engine.update_index_and_quantization("c", &bad).is_err());
     // Sparse spaces cannot gain a graph or quantization.
     let mut bad = current.clone();
-    bad.vectors.get_mut("m").map(|space| {
+    if let Some(space) = bad.vectors.get_mut("m") {
         *space = VectorSpaceConfig::multi(
             DIM,
             DistanceMetric::Cosine,
             simvec::types::MultiConfig::new(4),
         )
         .with_quantization(QuantizationConfig::scalar(0.99));
-    });
+    }
     assert!(engine.update_index_and_quantization("c", &bad).is_err());
     // The collection tier stays Flat for named layouts.
     let mut bad = current.clone();
@@ -424,10 +424,10 @@ fn named_update_crash_serves_new_decl_without_old_graph() {
         let query = SearchQuery::with_named("d", VectorData::dense(query_vec()), 5);
         baseline = top_ids(&engine.search("c", &query).unwrap());
         let mut new = engine.collection_config("c").unwrap().unwrap();
-        new.vectors.get_mut("d").map(|space| {
+        if let Some(space) = new.vectors.get_mut("d") {
             *space = VectorSpaceConfig::dense(DIM, DistanceMetric::Cosine)
                 .with_index(IndexConfig::Hnsw(hnsw(8, 32)));
-        });
+        }
         engine.update_index_and_quantization("c", &new).unwrap();
     }
     // Reopening serves the new declaration in both interleavings: either the
@@ -476,8 +476,10 @@ fn dense_flat_to_ivf_is_exact_then_rebuilt() {
     let baseline = engine
         .search("c", &SearchQuery::new(query_vec(), 5))
         .unwrap();
-    let mut ivf = simvec::types::IvfConfig::default();
-    ivf.min_build_points = 1;
+    let ivf = simvec::types::IvfConfig {
+        min_build_points: 1,
+        ..Default::default()
+    };
     let mut new = engine.collection_config("c").unwrap().unwrap();
     new.index = IndexConfig::Ivf(Some(ivf));
     engine.update_index_and_quantization("c", &new).unwrap();
@@ -570,8 +572,10 @@ fn named_per_space_ivf_update_rebuilds_through_checkpoint() {
         .unwrap();
     let query = SearchQuery::with_named("d", VectorData::dense(query_vec()), 5);
     let baseline = engine.search("c", &query).unwrap();
-    let mut ivf = simvec::types::IvfConfig::default();
-    ivf.min_build_points = 1;
+    let ivf = simvec::types::IvfConfig {
+        min_build_points: 1,
+        ..Default::default()
+    };
     let mut new = engine.collection_config("c").unwrap().unwrap();
     if let Some(space) = new.vectors.get_mut("d") {
         *space = VectorSpaceConfig::dense(DIM, DistanceMetric::Cosine)

@@ -128,7 +128,9 @@ impl ErrorFormat {
 }
 
 /// Re-exported for tests and shell status; single source lives in `agent`.
-
+// The `Run(Options)` variant dominates in steady state; boxing it would put an
+// indirection on the hot path, so keep the layout as-is.
+#[allow(clippy::large_enum_variant)]
 enum Invocation {
     Help,
     Version,
@@ -175,7 +177,7 @@ fn run_shell(options: Options) -> i32 {
     } else {
         detected_env.is_some() && !stdout_is_tty
     };
-    let agent_auto = agent_on && options.agent.is_none() && !agent::env_forces_agent_on() && mode_explicit == false;
+    let agent_auto = agent_on && options.agent.is_none() && !agent::env_forces_agent_on() && !mode_explicit;
     shell.set_agent_mode(agent_on);
     shell.set_agent_env(detected_env.clone());
     shell.set_agent_auto_detected(agent_auto);

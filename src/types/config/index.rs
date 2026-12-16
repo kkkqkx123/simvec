@@ -2,16 +2,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VectorSearchError};
 
+/// Distance metric used to score vectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, utoipa::ToSchema)]
 pub enum DistanceMetric {
+    /// Cosine distance (`1 - cos(a, b)`), the default metric.
     #[default]
     Cosine,
+    /// Squared Euclidean distance (`Σ(a-b)²`).
     Euclid,
+    /// Negative inner product (`-Σa·b`).
     Dot,
     /// Manhattan distance (`Σ|a-b|`).
     Manhattan,
 }
 
+/// HNSW graph parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HnswConfig {
     /// Maximum connections per layer above the ground layer; the ground
@@ -74,6 +79,7 @@ impl Default for HnswConfig {
 }
 
 impl HnswConfig {
+    /// Builds an HNSW config from the two core knobs.
     pub fn new(m: usize, ef_construct: usize) -> Self {
         Self {
             m,
@@ -107,37 +113,44 @@ impl HnswConfig {
         Ok(())
     }
 
+    /// Sets the exact-scan-to-ANN promotion threshold in live points.
     pub fn with_full_scan_threshold(mut self, threshold: usize) -> Self {
         self.full_scan_threshold = Some(threshold);
         self
     }
 
+    /// Caps graph-build parallelism; see the field docs for the exact semantics.
     pub fn with_max_indexing_threads(mut self, threads: usize) -> Self {
         self.max_indexing_threads = Some(threads);
         self
     }
 
+    /// Sets the collection-level default `ef_search` for queries.
     pub fn with_ef_search(mut self, ef_search: usize) -> Self {
         self.ef_search = ef_search;
         self
     }
 
+    /// Sets the staleness ratio that triggers a whole-graph repair.
     pub fn with_stale_rebuild_ratio(mut self, ratio: f64) -> Self {
         self.stale_rebuild_ratio = Some(ratio);
         self
     }
 
+    /// Caps the rounds of iterative index builds per maintenance cycle.
     pub fn with_iterative_max_rounds(mut self, rounds: usize) -> Self {
         self.iterative_max_rounds = Some(rounds);
         self
     }
 
+    /// Bounds the candidate scan effort per query in tuple visits.
     pub fn with_max_scan_tuples(mut self, tuples: u64) -> Self {
         self.max_scan_tuples = Some(tuples);
         self
     }
 }
 
+/// ANN index tier of a collection or space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum IndexType {
     /// Default local ANN tier. The primary index; exposes `m`,
@@ -146,22 +159,28 @@ pub enum IndexType {
     HNSW,
     /// Exact scan only; no ANN structure is built or consulted.
     FLAT,
-    /// IVFFlat alternative tier. Kept as an explicit opt-in; clustering
     /// semantics need bulk training and rebuild maintenance that suit
     /// large batch-oriented collections better than OLTP workloads.
     IVF,
 }
 
+/// Quantization target expressed as a ratio of the original f32 size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CompressionRatio {
+    /// 4x compression relative to f32.
     X4,
+    /// 8x compression relative to f32.
     X8,
+    /// 16x compression relative to f32.
     X16,
+    /// 32x compression relative to f32.
     X32,
+    /// 64x compression relative to f32.
     X64,
 }
 
 impl CompressionRatio {
+    /// The ratio as a plain multiplier (4, 8, 16, 32 or 64).
     pub fn as_u32(self) -> u32 {
         match self {
             CompressionRatio::X4 => 4,
@@ -197,6 +216,7 @@ impl CompressionRatio {
         }
     }
 
+    /// PQ subspace width: `dim` divided by [`Self::pq_m`].
     pub fn sub_dim(self, dim: usize) -> usize {
         let m = self.pq_m(dim);
         dim / m.max(1)
@@ -289,6 +309,7 @@ impl IvfConfig {
         cap.clamp(1, lists.max(1))
     }
 
+    /// Caps how many IVF clusters a query probes.
     pub fn with_max_probes(mut self, max_probes: usize) -> Self {
         self.max_probes = Some(max_probes);
         self
@@ -303,8 +324,11 @@ impl IvfConfig {
 /// yet trained, which behaves as exact scan until a build publishes lists.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum IndexConfig {
+    /// Exact-scan only configuration.
     Flat,
+    /// HNSW graph index with the given parameters.
     Hnsw(HnswConfig),
+    /// IVF index; `None` while the tier is selected but not yet trained.
     Ivf(Option<IvfConfig>),
 }
 
@@ -315,6 +339,7 @@ impl Default for IndexConfig {
 }
 
 impl IndexConfig {
+    /// The active index kind.
     pub fn index_type(&self) -> IndexType {
         match self {
             Self::Flat => IndexType::FLAT,

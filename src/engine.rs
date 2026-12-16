@@ -25,12 +25,16 @@ use crate::types::{HnswConfig, IvfConfig, PointId, StorageConfig, VectorPoint};
 pub enum TxnOp {
     /// Upsert a point into a collection.
     Upsert {
+        /// Target collection name.
         collection: String,
+        /// Point payload (id, vector, payload) to write.
         point: VectorPoint,
     },
     /// Delete a point by id from a collection.
     Delete {
+        /// Target collection name.
         collection: String,
+        /// Id of the point to remove.
         point_id: PointId,
     },
 }
@@ -96,6 +100,7 @@ const HNSW_PROMOTION_DEFAULT: usize = 10_000;
 /// for a multi-second synchronous graph insert.
 const PENDING_DRAIN_ENQUEUE: usize = 4096;
 
+/// The public engine API: the [`VectorEngine`](api) trait and transaction ops.
 pub mod api;
 mod core;
 mod data;
@@ -121,8 +126,11 @@ pub use self::api::VectorEngine;
 /// enum instead of probing three independent maps.
 #[derive(Clone)]
 pub enum SpaceHandle {
+    /// Dense collection store backed by HNSW/IVF with exact-scan fallback.
     Dense(Arc<CollectionStore>),
+    /// Kind store: multi-space typed collections.
     Kind(Arc<crate::kind_store::KindStore>),
+    /// Named store: multi-space named collections.
     Named(Arc<crate::named_store::NamedStore>),
 }
 
@@ -136,6 +144,7 @@ impl SpaceHandle {
         }
     }
 
+    /// Downcasts the handle to a named multi-space store.
     pub fn as_named(&self) -> Option<&Arc<crate::named_store::NamedStore>> {
         match self {
             Self::Named(store) => Some(store),
@@ -143,6 +152,7 @@ impl SpaceHandle {
         }
     }
 
+    /// Downcasts the handle to a dense collection store.
     pub fn as_kind(&self) -> Option<&Arc<crate::kind_store::KindStore>> {
         match self {
             Self::Kind(store) => Some(store),
@@ -173,6 +183,8 @@ impl std::fmt::Debug for SpaceHandle {
 /// The single collection registry. A name maps to exactly one handle.
 pub type StoreRegistry = Arc<RwLock<HashMap<String, SpaceHandle>>>;
 
+/// The persistent local engine: collections, WAL durability, ANN indexes,
+/// maintenance and snapshots under one `root_dir`.
 pub struct LocalVectorEngine {
     root_dir: PathBuf,
     /// Unix millis when this engine instance was created; anchors the

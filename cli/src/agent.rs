@@ -289,7 +289,7 @@ pub fn render_agent(value: &Value, caps: &AgentCaps) -> AgentRendered {
         }
         let hash_line = format!("| {} |", hash_cells.join(" | "));
         total_hash = fnv1a(hash_line.as_bytes(), total_hash);
-        total_hash = fnv1a(&[b'\n'], total_hash);
+        total_hash = fnv1a(b"\n", total_hash);
         display_rows.push(format!("| {} |", display_cells.join(" | ")));
     }
     let rendered_bytes: u64 = display_rows.iter().map(|line| line.len() as u64 + 1).sum();

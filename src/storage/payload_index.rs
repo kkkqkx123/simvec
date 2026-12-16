@@ -52,6 +52,9 @@ use crate::types::{
     ConditionType, FilterCondition, Payload, PayloadSchemaType, PointId, VectorFilter,
 };
 
+/// Caller-provided resolver mapping a point id to its live slot.
+type IdResolver<'a> = Option<&'a dyn Fn(&PointId) -> Option<u32>>;
+
 /// A persisted payload index definition (`payload_indexes.json`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PayloadIndexDef {
@@ -514,7 +517,7 @@ impl PayloadIndexManager {
         &self,
         cond: &FilterCondition,
         capacity: usize,
-        resolve_id: Option<&dyn Fn(&PointId) -> Option<u32>>,
+        resolve_id: IdResolver<'_>,
     ) -> Option<BitVec> {
         if let ConditionType::HasId { ids } = &cond.condition {
             let resolve = resolve_id?;
@@ -578,7 +581,7 @@ impl PayloadIndexManager {
         conditions: &[FilterCondition],
         min_count: usize,
         capacity: usize,
-        resolve_id: Option<&dyn Fn(&PointId) -> Option<u32>>,
+        resolve_id: IdResolver<'_>,
     ) -> Option<BitVec> {
         if conditions.is_empty() {
             return None;
@@ -636,7 +639,7 @@ impl PayloadIndexManager {
         &self,
         filter: &VectorFilter,
         capacity: usize,
-        resolve_id: Option<&dyn Fn(&PointId) -> Option<u32>>,
+        resolve_id: IdResolver<'_>,
     ) -> FilterPlan {
         let mut plan = FilterPlan {
             pre_mask: None,

@@ -150,7 +150,7 @@ fn cut_offset_in(
         }
         let mut len_le = [0u8; 4];
         len_le.copy_from_slice(&bytes[offset as usize..offset as usize + 4]);
-        let pad = (framed - super::RECORD_HEADER_LEN - record_len as u64) as usize;
+        let pad = (framed - super::RECORD_HEADER_LEN - record_len) as usize;
         crc = super::record::chain_crc(crc, &len_le, &bytes[data_start..data_end], pad);
         offset += framed;
     }

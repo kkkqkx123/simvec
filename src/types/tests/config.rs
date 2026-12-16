@@ -408,17 +408,17 @@ fn test_tier_update_rejects_sparse_multi_and_named_misuse() {
     };
     let current = CollectionConfig::with_named(spaces());
     let mut new = CollectionConfig::with_named(spaces());
-    new.vectors.get_mut("d").map(|space| {
+    if let Some(space) = new.vectors.get_mut("d") {
         *space = VectorSpaceConfig::dense(8, DistanceMetric::Cosine)
             .with_index(IndexConfig::Hnsw(HnswConfig::new(16, 100)))
             .with_quantization(QuantizationConfig::scalar(0.99));
-    });
+    }
     assert!(new.validate_tier_update(&current).is_ok());
     // Touching the sparse space is misuse.
     let mut bad = CollectionConfig::with_named(spaces());
-    bad.vectors.get_mut("s").map(|space| {
+    if let Some(space) = bad.vectors.get_mut("s") {
         *space = VectorSpaceConfig::sparse(DistanceMetric::Dot).with_sparse_full_scan_threshold(10);
-    });
+    }
     assert!(bad.validate_tier_update(&current).is_err());
     // Collection-level tiers stay Flat for named layouts.
     let mut bad = new.clone();

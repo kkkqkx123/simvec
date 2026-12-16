@@ -64,10 +64,12 @@ impl Hasher {
         Self(!initial)
     }
 
+    /// Absorbs more bytes into the running CRC.
     pub fn update(&mut self, bytes: &[u8]) {
         self.0 = update(self.0, bytes);
     }
 
+    /// Returns the final CRC32C digest.
     pub fn finalize(self) -> u32 {
         !self.0
     }

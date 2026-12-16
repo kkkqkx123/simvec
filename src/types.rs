@@ -1,8 +1,12 @@
 //! Shared vector types.
 
+/// Collection configuration types (storage, index, quantization, dtypes).
 pub mod config;
+/// Status and health reporting types.
 pub mod info;
+/// Point values: vectors, payloads and their dtypes.
 pub mod point;
+/// Search requests and responses.
 pub mod query;
 
 pub use self::config::*;

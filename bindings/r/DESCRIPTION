@@ -1,5 +1,5 @@
 Package: simvec
-Version: 0.1.0
+Version: 0.2.2
 Title: Local Vector Search Engine Binding
 Description: Thin R binding over the simvec C API (bring your own
     libsimvec). Covers collections, writes, payloads, transactions,

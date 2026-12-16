@@ -11,7 +11,9 @@ use crate::types::VectorPoint;
 /// One transaction: a batch of operations applied atomically to a collection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalTxn {
+    /// Monotonic transaction id assigned by the WAL.
     pub txn_id: u64,
+    /// Operations applied atomically in this transaction.
     pub ops: Vec<WalRecord>,
 }
 
@@ -20,13 +22,17 @@ pub struct WalTxn {
 /// `serde_json::Value`) — same choice as `keys.bin`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalPoint {
+    /// External point id.
     pub id: String,
+    /// Dense vector in the default vector space.
     pub vector: Vec<f32>,
     /// JSON-encoded payload.
     pub payload: Option<String>,
 }
 
 impl WalPoint {
+    /// Build a WAL point from an in-memory `VectorPoint`, validating that it
+    /// carries exactly the default vector space and JSON-encoding the payload.
     pub fn from_point(point: &VectorPoint) -> Result<Self> {
         if point.vectors.len() != 1
             || !point
@@ -48,6 +54,8 @@ impl WalPoint {
         })
     }
 
+    /// Restore an in-memory `VectorPoint` from the stored fields, decoding
+    /// the JSON payload.
     pub fn to_point(&self) -> Result<VectorPoint> {
         let payload = match &self.payload {
             Some(s) => Some(serde_json::from_str(s)?),
@@ -70,13 +78,19 @@ impl WalPoint {
 /// cannot disagree about which slot a payload belongs to.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WalRecord {
+    /// Full-point dense upsert.
     Upsert {
+        /// The point to upsert.
         point: WalPoint,
     },
+    /// Deletes a single point by external id.
     Delete {
+        /// External point id of the point to delete.
         point_id: String,
     },
+    /// Deletes many points in one batch.
     DeleteBatch {
+        /// External point ids of the points to delete.
         point_ids: Vec<String>,
     },
     /// Checkpoint marker written after the data files are durable. Replay
@@ -91,13 +105,17 @@ pub enum WalRecord {
     /// Replace the entire payload for a point. The payload is JSON-encoded
     /// because postcard cannot encode `serde_json::Value` (untagged enum).
     SetPayload {
+        /// External point id of the point to update.
         point_id: String,
+        /// JSON-encoded replacement payload; `None` clears the payload.
         payload: Option<String>,
     },
     /// Remove specific keys from a point's payload. The remaining keys are
     /// preserved; if the point has no payload this is a no-op.
     DeletePayloadKeys {
+        /// External point id of the point to update.
         point_id: String,
+        /// Payload keys to remove.
         keys: Vec<String>,
     },
     /// Set a single key on a point's payload (merge semantics). A missing
@@ -105,15 +123,20 @@ pub enum WalRecord {
     /// preserved. The value is JSON-encoded because postcard cannot encode
     /// `serde_json::Value` (untagged enum).
     SetPayloadField {
+        /// External point id of the point to update.
         point_id: String,
+        /// Payload key to set.
         key: String,
+        /// JSON-encoded value to store under `key`.
         value: String,
     },
     /// Upsert a point with one or more named vector spaces. Kind collections
     /// require exactly the default space; named collections accept the full
     /// declared map. The dense store rejects this variant.
     UpsertVectors {
+        /// External point id of the point being upserted.
         id: String,
+        /// Named vector spaces carried by the point.
         vectors: BTreeMap<String, crate::types::VectorData>,
         /// JSON-encoded payload.
         payload: Option<String>,
@@ -121,7 +144,9 @@ pub enum WalRecord {
     /// Replace selected named spaces of an existing point, preserving all
     /// other spaces and the point's slot.
     PatchNamedVectors {
+        /// External point id of the point being patched.
         id: String,
+        /// Named spaces to replace, preserving all others.
         vectors: BTreeMap<String, crate::types::VectorData>,
     },
 }

@@ -7,8 +7,11 @@ use super::config::CollectionConfig;
 /// Published index tier backing a collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexKind {
+    /// Brute-force exact scan without an ANN index.
     ExactScan,
+    /// IVF clustering index.
     Ivf,
+    /// HNSW graph index.
     Hnsw,
 }
 
@@ -18,6 +21,7 @@ pub enum IndexKind {
 /// parameters; fields that do not apply to the active kind stay zeroed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexInfo {
+    /// Published index tier backing the collection.
     pub index_kind: IndexKind,
     /// IVF only: number of clusters.
     pub lists: u32,
@@ -29,6 +33,7 @@ pub struct IndexInfo {
     pub ef_construct: usize,
     /// HNSW only: default layer-0 search width.
     pub ef_search_default: usize,
+    /// Points present in the collection when the index was built.
     pub built_at_live_count: u64,
     /// HNSW only: overwrite upserts observed since the graph was built (or
     /// reloaded). Combined with `built_at_live_count` this yields the stale
@@ -52,15 +57,24 @@ pub struct IndexInfo {
     pub build_points_total: u64,
 }
 
+/// Point counts, quota state and per-space status of a collection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectionInfo {
+    /// Collection name.
     pub name: String,
+    /// Number of points stored in the collection.
     pub vector_count: u64,
+    /// Number of points covered by the published ANN index.
     pub indexed_vector_count: u64,
+    /// Total number of points, matching the Qdrant-style alias.
     pub points_count: u64,
+    /// Number of dense segments currently composing the collection.
     pub segments_count: u64,
+    /// Effective collection configuration.
     pub config: CollectionConfig,
+    /// Health traffic light for the collection.
     pub status: CollectionStatus,
+    /// Published ANN index state, `None` while no index is published.
     pub index: Option<IndexInfo>,
     /// Estimated resident index footprint in bytes (vectors, payload pages,
     /// pointer table, directory files, ANN graph and the current WAL), so
@@ -94,6 +108,7 @@ pub struct SegmentDurability {
 /// Durability state of the per-segment flush worker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaintenanceStatus {
+    /// Whether the flush/maintenance worker reports a healthy state.
     pub healthy: bool,
     /// Lowest LSN durable in every segment (the WAL ACK floor before pins).
     pub persisted_lsn: u64,
@@ -210,11 +225,17 @@ fn default_quantization_state() -> String {
     "off".to_string()
 }
 
+/// Health traffic light: `Green` normal, `Yellow` soft quota crossed, `Red`
+/// poisoned store, `Grey` unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CollectionStatus {
+    /// Normal operation.
     Green,
+    /// Soft quota crossed; writes still succeed.
     Yellow,
+    /// Hard quota or poisoned state; writes are rejected.
     Red,
+    /// State unknown.
     Grey,
 }
 
@@ -222,14 +243,20 @@ pub enum CollectionStatus {
 /// time and point counts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexMetadata {
+    /// Collection name this metadata belongs to.
     pub name: String,
+    /// Collection configuration at registration time.
     pub config: CollectionConfig,
+    /// UTC timestamp when the collection was registered.
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Number of points stored in the collection.
     pub vector_count: u64,
+    /// Named index inside the collection, when one is attached.
     pub index_name: Option<String>,
 }
 
 impl IndexMetadata {
+    /// Registers metadata stamped with the current UTC time.
     pub fn new(name: String, config: CollectionConfig) -> Self {
         Self {
             name,
@@ -240,6 +267,7 @@ impl IndexMetadata {
         }
     }
 
+    /// Like [`Self::new`] but records a named index inside the collection.
     pub fn with_index_name(name: String, config: CollectionConfig, index_name: String) -> Self {
         Self {
             name,
@@ -251,11 +279,16 @@ impl IndexMetadata {
     }
 }
 
+/// Engine-level health report: liveness, identity and a human message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthStatus {
+    /// Whether the engine considers itself live and serving requests.
     pub is_healthy: bool,
+    /// Human-readable engine product name.
     pub engine_name: String,
+    /// Engine build/version string.
     pub engine_version: String,
+    /// Optional human message, e.g. the failure reason when unhealthy.
     pub message: Option<String>,
 }
 
@@ -479,6 +512,7 @@ impl ProcessMetrics {
 }
 
 impl HealthStatus {
+    /// A healthy report with no message.
     pub fn healthy(engine_name: impl Into<String>, engine_version: impl Into<String>) -> Self {
         Self {
             is_healthy: true,
@@ -488,6 +522,7 @@ impl HealthStatus {
         }
     }
 
+    /// An unhealthy report carrying the failure `message`.
     pub fn unhealthy(
         engine_name: impl Into<String>,
         engine_version: impl Into<String>,
@@ -502,21 +537,29 @@ impl HealthStatus {
     }
 }
 
+/// Outcome of an upsert: optional operation id plus its durability status.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 
 pub struct UpsertResult {
+    /// Operation id when the engine assigned one, `None` otherwise.
     pub operation_id: Option<u64>,
+    /// Durability status of the upsert.
     pub status: UpsertStatus,
 }
 
+/// `Completed` is durably committed; `Acknowledged` is queued in the WAL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpsertStatus {
+    /// Write is durably committed and visible in every segment.
     Completed,
+    /// Write is queued in the WAL but not yet flushed to segments.
     Acknowledged,
 }
 
+/// Outcome of a delete: optional operation id plus the deleted count.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteResult {
+    /// Operation id echoed back when the write was acknowledged durably.
     pub operation_id: Option<u64>,
     /// Best-effort estimate of the number of deleted points.
     ///

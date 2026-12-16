@@ -7,6 +7,7 @@ use crate::types::IndexConfig;
 use std::sync::Arc;
 
 impl NamedStore {
+    /// Flushes named spaces and advances the persisted checkpoint.
     pub fn checkpoint(&self) -> Result<()> {
         self.ensure_not_poisoned()?;
         let started = std::time::Instant::now();

@@ -8,28 +8,39 @@ use super::{CompressionRatio, Memory};
 /// the main storage placement.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum QuantizationType {
+    /// Per-dimension scalar (int8) quantization.
     Scalar {
+        /// Quantile clip used before scaling; `None` uses the full range.
         quantile: Option<f32>,
+        /// Memory placement of the quantized data; `None` follows storage.
         #[serde(default)]
         memory: Option<Memory>,
     },
+    /// Product quantization with a fixed compression ratio.
     Product {
+        /// Target compression ratio (e.g. x8, x16).
         compression: CompressionRatio,
+        /// Memory placement of the quantized data; `None` follows storage.
         #[serde(default)]
         memory: Option<Memory>,
     },
+    /// One-bit binary quantization.
     Binary {
+        /// Memory placement of the quantized data; `None` follows storage.
         #[serde(default)]
         memory: Option<Memory>,
     },
 }
 
+/// HNSW quantization settings: scalar, product or binary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuantizationConfig {
+    /// Which quantization method to apply.
     pub quant_type: QuantizationType,
 }
 
 impl QuantizationConfig {
+    /// Scalar quantization with the given quantile.
     pub fn scalar(quantile: f32) -> Self {
         Self {
             quant_type: QuantizationType::Scalar {
@@ -39,6 +50,7 @@ impl QuantizationConfig {
         }
     }
 
+    /// Product quantization with the given compression ratio.
     pub fn product(compression: CompressionRatio) -> Self {
         Self {
             quant_type: QuantizationType::Product {
@@ -48,12 +60,14 @@ impl QuantizationConfig {
         }
     }
 
+    /// One-bit-per-dimension binary quantization.
     pub fn binary() -> Self {
         Self {
             quant_type: QuantizationType::Binary { memory: None },
         }
     }
 
+    /// Sets the quantized-data placement tier.
     pub fn with_memory(mut self, memory: Memory) -> Self {
         match &mut self.quant_type {
             QuantizationType::Scalar { memory: m, .. }
@@ -71,6 +85,7 @@ impl QuantizationConfig {
             | QuantizationType::Binary { memory } => *memory,
         }
     }
+    /// The scalar quantile, defaulting to 0.99 when unset.
     pub fn quantile_or_default(&self) -> f32 {
         match &self.quant_type {
             QuantizationType::Scalar { quantile, .. } => quantile.unwrap_or(0.99),
@@ -78,6 +93,7 @@ impl QuantizationConfig {
         }
     }
 
+    /// Checks the quantile range and PQ divisibility for `dim`.
     pub fn validate(&self, dim: usize) -> Result<()> {
         match &self.quant_type {
             QuantizationType::Scalar { quantile, .. } => {
@@ -102,6 +118,7 @@ impl QuantizationConfig {
         Ok(())
     }
 
+    /// Compressed bytes each vector occupies under this scheme.
     pub fn quant_bytes_per_vector(&self, dim: usize) -> usize {
         match &self.quant_type {
             QuantizationType::Scalar { .. } => dim,
@@ -110,6 +127,7 @@ impl QuantizationConfig {
         }
     }
 
+    /// True for product quantization.
     pub fn is_product(&self) -> bool {
         matches!(self.quant_type, QuantizationType::Product { .. })
     }

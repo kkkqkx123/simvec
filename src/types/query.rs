@@ -7,8 +7,10 @@ use crate::filter_cond::{PayloadSelector, PointId, VectorFilter};
 use crate::types::config::DEFAULT_VECTOR_NAME;
 use crate::types::point::{Payload, VectorData};
 
+/// Default for `with_payload`: payloads are echoed unless opted out.
 pub const DEFAULT_WITH_PAYLOAD: bool = true;
 
+/// Result-count semantics of a search.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SearchMode {
     /// Exactly `k` results, ignoring every score threshold. Equivalent to
@@ -16,9 +18,18 @@ pub enum SearchMode {
     /// collections it is simply an alias of `KNN`.
     TopK(usize),
     /// HNSW-style kNN search with an optional per-query `ef_search` recall knob.
-    KNN { k: usize, ef_search: Option<usize> },
+    KNN {
+        /// Number of results to return.
+        k: usize,
+        /// Per-query HNSW search width overriding the collection default.
+        ef_search: Option<usize>,
+    },
+    /// Radius search: all points whose (higher-is-better) score is at least
+    /// `radius`, capped at `max_results` (falling back to `limit`).
     Range {
+        /// Minimum (higher-is-better) score a hit must reach.
         radius: f32,
+        /// Optional cap on returned hits (falls back to `limit`).
         max_results: Option<usize>,
     },
 }
@@ -26,13 +37,18 @@ pub enum SearchMode {
 /// Per-search quantization controls.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct QuantizationSearchParams {
+    /// Bypass quantized traversal entirely for this query.
     pub ignore: bool,
+    /// Force the exact-scan path instead of ANN.
     pub exact: bool,
+    /// Rescore ANN candidates with authoritative vectors (default true).
     pub rescore: Option<bool>,
+    /// Candidate multiplier applied during quantized traversal.
     pub oversampling: Option<f64>,
 }
 
 impl QuantizationSearchParams {
+    /// Whether ANN candidates should be rescored with exact vectors.
     pub fn default_rescore(&self, _quant_type: &crate::types::QuantizationType) -> bool {
         // Quantized traversal is only a candidate generator; survivors are
         // rescored with exact vectors unless the caller explicitly opts out,
@@ -44,10 +60,13 @@ impl QuantizationSearchParams {
 /// One query vector and the space it targets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NamedVectorQuery {
+    /// Target space name (e.g. [`DEFAULT_VECTOR_NAME`] for dense collections).
     pub space: String,
+    /// Query vector data for the target space.
     pub data: VectorData,
 }
 
+/// Default RRF smoothing constant.
 pub const DEFAULT_RRF_K: usize = 2;
 
 /// How multiple target rankings are fused into one result list.
@@ -56,14 +75,17 @@ pub enum FusionConfig {
     /// Reciprocal rank fusion. Weights are per target; a missing weight
     /// defaults to 1.0. `k` defaults to [`DEFAULT_RRF_K`] when omitted.
     Rrf {
+        /// RRF smoothing constant; defaults to [`DEFAULT_RRF_K`].
         #[serde(default)]
         k: Option<usize>,
+        /// Per-target weights; a missing weight defaults to 1.0.
         #[serde(default)]
         weights: Vec<f32>,
     },
     /// Distribution-based score fusion: each list is normalized to [0,1]
     /// using mean ± 3σ, then the (optionally weighted) scores are summed.
     Dbsf {
+        /// Optional per-target weights applied to the normalized scores.
         #[serde(default)]
         weights: Vec<f32>,
     },
@@ -186,20 +208,31 @@ fn normalize_distr(mut list: Vec<SearchResult>) -> Vec<SearchResult> {
     list
 }
 
+/// One search request against one or more named spaces.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchQuery {
     /// Query vectors, one per targeted space. Single-space collections carry
     /// exactly one entry for [`DEFAULT_VECTOR_NAME`].
     pub vectors: Vec<NamedVectorQuery>,
+    /// Maximum results to return; see [`Self::effective_limit`] for the mode-aware value.
     pub limit: usize,
+    /// Number of results to skip for pagination.
     pub offset: Option<usize>,
+    /// Minimum (higher-is-better) score; ignored by `TopK`.
     pub score_threshold: Option<f32>,
+    /// Payload filter applied before scoring.
     pub filter: Option<VectorFilter>,
+    /// Echo payloads in results (default true).
     pub with_payload: Option<bool>,
+    /// Echo vectors in results.
     pub with_vector: Option<bool>,
+    /// IVF probe count; dense collections only.
     pub nprobe: Option<usize>,
+    /// Result-count mode: `TopK`, `KNN` or `Range`.
     pub search_mode: Option<SearchMode>,
+    /// Structured payload selector overriding `with_payload` when set.
     pub payload_selector: Option<PayloadSelector>,
+    /// Per-query quantization controls; `None` uses engine defaults.
     pub quantization: Option<QuantizationSearchParams>,
     /// How multiple target rankings are combined. Defaults to weighted RRF
     /// when absent. Serde-defaulted to keep the JSON boundary compatible.
@@ -230,6 +263,7 @@ impl SearchQuery {
         }
     }
 
+    /// Build a dense query against the default space.
     pub fn new(vector: Vec<f32>, limit: usize) -> Self {
         Self::empty(
             vec![NamedVectorQuery {
@@ -341,26 +375,31 @@ impl SearchQuery {
         }
     }
 
+    /// Sets a result offset for pagination.
     pub fn with_offset(mut self, offset: usize) -> Self {
         self.offset = Some(offset);
         self
     }
 
+    /// Sets the minimum (higher-is-better) score.
     pub fn with_score_threshold(mut self, threshold: f32) -> Self {
         self.score_threshold = Some(threshold);
         self
     }
 
+    /// Attaches a payload filter.
     pub fn with_filter(mut self, filter: VectorFilter) -> Self {
         self.filter = Some(filter);
         self
     }
 
+    /// Controls payload echoing in results.
     pub fn with_payload(mut self, with_payload: bool) -> Self {
         self.with_payload = Some(with_payload);
         self
     }
 
+    /// Controls vector echoing in results.
     pub fn with_vector(mut self, with_vector: bool) -> Self {
         self.with_vector = Some(with_vector);
         self
@@ -378,22 +417,26 @@ impl SearchQuery {
         self
     }
 
+    /// Sets the IVF probe count (dense collections only).
     pub fn with_nprobe(mut self, nprobe: usize) -> Self {
         self.nprobe = Some(nprobe);
         self
     }
 
+    /// Configures per-query quantization controls.
     pub fn with_quantization_params(mut self, params: QuantizationSearchParams) -> Self {
         self.quantization = Some(params);
         self
     }
 
+    /// Forces the exact-scan path when true (quantization `exact`).
     pub fn with_exact(mut self, exact: bool) -> Self {
         let params = self.quantization.get_or_insert_with(Default::default);
         params.exact = exact;
         self
     }
 
+    /// Keeps only the listed payload fields in results.
     pub fn with_payload_include(mut self, fields: Vec<String>) -> Self {
         let mut sel = self.payload_selector.take().unwrap_or_default();
         sel.include = Some(fields);
@@ -401,11 +444,13 @@ impl SearchQuery {
         self
     }
 
+    /// Sets a full payload projection.
     pub fn with_payload_selector(mut self, selector: PayloadSelector) -> Self {
         self.payload_selector = Some(selector);
         self
     }
 
+    /// Drops the listed payload fields from results.
     pub fn with_payload_exclude(mut self, fields: Vec<String>) -> Self {
         let mut sel = self.payload_selector.take().unwrap_or_default();
         sel.exclude = Some(fields);
@@ -413,6 +458,8 @@ impl SearchQuery {
         self
     }
 
+    /// The mode-aware result cap: `Range.max_results` when set, else the
+    /// `TopK`/`KNN` `k`, else the raw `limit`.
     pub fn effective_limit(&self) -> usize {
         match &self.search_mode {
             Some(SearchMode::Range {
@@ -425,6 +472,7 @@ impl SearchQuery {
         }
     }
 
+    /// The per-query `ef_search` knob of the `KNN` mode, when set.
     pub fn hnsw_ef(&self) -> Option<usize> {
         match &self.search_mode {
             Some(SearchMode::KNN { ef_search, .. }) => *ef_search,
@@ -432,6 +480,8 @@ impl SearchQuery {
         }
     }
 
+    /// The effective score bound: `radius` on `Range`, `None` on `TopK`,
+    /// otherwise the `score_threshold` field.
     pub fn score_threshold(&self) -> Option<f32> {
         match &self.search_mode {
             Some(SearchMode::Range { radius, .. }) => Some(*radius),
@@ -443,17 +493,20 @@ impl SearchQuery {
         }
     }
 
+    /// Sets the raw search mode.
     pub fn with_search_mode(mut self, mode: SearchMode) -> Self {
         self.search_mode = Some(mode);
         self
     }
 
+    /// kNN search for `k` results with an optional `ef_search` recall knob.
     pub fn with_knn(mut self, k: usize, ef_search: Option<usize>) -> Self {
         self.search_mode = Some(SearchMode::KNN { k, ef_search });
         self.limit = k;
         self
     }
 
+    /// Radius search: keep scores at or above `radius`, capped at `max_results`.
     pub fn with_range(mut self, radius: f32, max_results: Option<usize>) -> Self {
         self.search_mode = Some(SearchMode::Range {
             radius,
@@ -467,13 +520,18 @@ impl SearchQuery {
     }
 }
 
+/// One hit of a search: point id, higher-is-better score and optional echoes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
+    /// Id of the matched point.
     pub id: PointId,
+    /// Higher-is-better similarity score.
     pub score: f32,
+    /// Payload echo when `with_payload` was requested.
     pub payload: Option<Payload>,
     /// Dense payload for FFI convenience. Named results also carry `vectors`.
     pub vector: Option<Vec<f32>>,
+    /// Full [`VectorData`] echo, set by [`Self::with_data`].
     #[serde(default)]
     pub data: Option<VectorData>,
     /// Full named vector map echoed back when `with_vector` is requested.
@@ -482,6 +540,7 @@ pub struct SearchResult {
 }
 
 impl SearchResult {
+    /// Builds a hit with only id and score set.
     pub fn new(id: impl Into<PointId>, score: f32) -> Self {
         Self {
             id: id.into(),
@@ -493,21 +552,25 @@ impl SearchResult {
         }
     }
 
+    /// Attaches the point payload.
     pub fn with_payload(mut self, payload: Payload) -> Self {
         self.payload = Some(payload);
         self
     }
 
+    /// Attaches the dense vector echo.
     pub fn with_vector(mut self, vector: Vec<f32>) -> Self {
         self.vector = Some(vector);
         self
     }
 
+    /// Attaches the full [`VectorData`] echo.
     pub fn with_data(mut self, data: VectorData) -> Self {
         self.data = Some(data);
         self
     }
 
+    /// Registers one named vector echo under `space`.
     pub fn with_named_vector(mut self, space: impl Into<String>, data: VectorData) -> Self {
         self.vectors.insert(space.into(), data);
         self
@@ -557,22 +620,28 @@ pub(crate) fn reject_exact_query_controls(query: &SearchQuery) -> crate::error::
     Ok(())
 }
 
+/// A search response: one page of hits plus an optional total count.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResults {
+    /// Hits of this page, ordered by descending score.
     pub results: Vec<SearchResult>,
+    /// Total matching count when the engine can report it.
     pub total: Option<u64>,
 }
 
 impl SearchResults {
+    /// Builds a response, setting `total` to the number of hits.
     pub fn new(results: Vec<SearchResult>) -> Self {
         let total = Some(results.len() as u64);
         Self { results, total }
     }
 
+    /// True when the response contains no hits.
     pub fn is_empty(&self) -> bool {
         self.results.is_empty()
     }
 
+    /// Number of hits in this page.
     pub fn len(&self) -> usize {
         self.results.len()
     }
@@ -584,12 +653,15 @@ impl From<Vec<SearchResult>> for SearchResults {
     }
 }
 
+/// Batch of independent searches submitted in one call.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchSearchQuery {
+    /// Independent search queries executed in one call.
     pub queries: Vec<SearchQuery>,
 }
 
 impl BatchSearchQuery {
+    /// Creates a batch from independent search queries.
     pub fn new(queries: Vec<SearchQuery>) -> Self {
         Self { queries }
     }

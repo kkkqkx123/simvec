@@ -278,7 +278,7 @@ fn within<T: PartialOrd>(
     lte: Option<T>,
 ) -> bool {
     if let Some(gt) = gt {
-        if !(value > gt) {
+        if !matches!(value.partial_cmp(&gt), Some(std::cmp::Ordering::Greater)) {
             return false;
         }
     }
@@ -288,7 +288,7 @@ fn within<T: PartialOrd>(
         }
     }
     if let Some(lt) = lt {
-        if !(value < lt) {
+        if !matches!(value.partial_cmp(&lt), Some(std::cmp::Ordering::Less)) {
             return false;
         }
     }

@@ -11,8 +11,11 @@ pub struct MetricsSnapshot {
     /// Milliseconds since `started_unix_ms` at snapshot time.
     pub uptime_ms: u64,
     // Mutations.
+    /// Transactions applied to the store since start.
     pub txns_applied: u64,
+    /// Points upserted since start.
     pub points_upserted: u64,
+    /// Points deleted since start.
     pub points_deleted: u64,
     /// Apply latency of one transaction on the commit-queue worker. The WAL
     /// fsync that precedes it is shared by the whole batch and is billed to
@@ -37,11 +40,17 @@ pub struct MetricsSnapshot {
     pub apply_upsert_index: LatencySummary,
 
     // Searches.
+    /// Total searches served across all paths.
     pub search_total: u64,
+    /// Searches served by the exact (brute-force) path.
     pub search_exact: u64,
+    /// Searches served by the IVF path.
     pub search_ivf: u64,
+    /// Searches served by the HNSW path.
     pub search_hnsw: u64,
+    /// Searches served by the quantized path.
     pub search_quantized: u64,
+    /// Searches that ran with a filter predicate applied.
     pub search_filtered: u64,
     /// Searches that failed at the engine boundary.
     pub search_errors: u64,
@@ -65,12 +74,15 @@ pub struct MetricsSnapshot {
     pub get_total: u64,
     /// Failed `get` calls at the store.
     pub get_errors: u64,
+    /// Single-point `get` latency.
     pub get: LatencySummary,
     /// Paged `scroll` calls (both plain and filtered).
     pub scroll_total: u64,
     /// Failed `scroll` pages at the store.
     pub scroll_errors: u64,
+    /// `scroll` page latency (failed pages excluded).
     pub scroll: LatencySummary,
+    /// End-to-end search latency across all serving paths.
     pub search: LatencySummary,
     /// Windowed search latency over the trailing window
     /// (`window_ms: 0` when windowing is disabled).
@@ -100,28 +112,38 @@ pub struct MetricsSnapshot {
     pub delete_errors_by_kind: ErrorBreakdown,
 
     // Index lifecycle.
+    /// HNSW indexes built (initial build or rebuild).
     pub hnsw_builds: u64,
+    /// IVF indexes built (initial build or rebuild).
     pub ivf_builds: u64,
     /// ANN builds scheduled by maintenance that failed.
     pub index_build_failures: u64,
     /// Persisted indexes rejected on open, degrading to exact scan.
     pub index_load_fallbacks: u64,
+    /// Duration of one whole HNSW index build.
     pub hnsw_build: LatencySummary,
+    /// Duration of one whole IVF index build.
     pub ivf_build: LatencySummary,
 
     // Compaction.
+    /// Compactions that ran to completion.
     pub compactions: u64,
+    /// Compactions lost to a racing compact/segment swap and re-run.
     pub compaction_race_retries: u64,
+    /// Compactions that observed contention with writes while running.
     pub compaction_contended: u64,
     /// Compactions refused up front because the target volume lacked space
     /// for the temp files.
     pub compaction_space_rejections: u64,
+    /// Duration of one whole compaction run.
     pub compaction: LatencySummary,
     /// Windowed compaction latency over the trailing window.
     pub compaction_window: WindowedSummary,
 
     // WAL checkpoints.
+    /// Checkpoints completed since store start.
     pub checkpoints: u64,
+    /// One checkpoint (data files made durable, WAL trimmed).
     pub checkpoint: LatencySummary,
     /// Windowed checkpoint latency over the trailing window.
     pub checkpoint_window: WindowedSummary,

@@ -71,6 +71,12 @@ pub struct Output {
     bytes: usize,
 }
 
+impl Default for Output {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Output {
     pub fn new() -> Self {
         Self {
