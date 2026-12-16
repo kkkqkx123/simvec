@@ -21,3 +21,7 @@ vec-bench/results/
 vec-bench/results-devs/
 vec-bench/work/
 wheelhouse*/
+
+# GitHub Release staging: archives assembled locally from devs builds,
+# uploaded manually at release time (see docs/dev/github-releases.md).
+/releases/

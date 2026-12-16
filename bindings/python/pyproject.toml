@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "simvec"
-version = "0.1.0"
+version = "0.2.2"
 description = "Python ctypes binding for the simvec local vector engine (bring your own libsimvec)"
 readme = "README.md"
 requires-python = ">=3.9"
