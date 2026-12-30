@@ -148,6 +148,16 @@ impl KindStore {
     /// Open an existing kind collection: map the vector file, load the posting
     /// dictionary, then replay whatever the snapshot does not cover.
     pub fn open(dir: &Path, storage: &crate::types::StorageConfig) -> Result<Arc<Self>> {
+        Self::open_with_warm(dir, storage, true)
+    }
+
+    /// Internal open with explicit control over page-cache warming. The engine
+    /// defers warming until the shared memory account is populated.
+    pub(crate) fn open_with_warm(
+        dir: &Path,
+        storage: &crate::types::StorageConfig,
+        warm_on_open: bool,
+    ) -> Result<Arc<Self>> {
         let dir_lock = CollectionLock::acquire(dir)?;
         let generation = Generation::open(dir)?;
         let data_dir = generation.path();
@@ -226,22 +236,6 @@ impl KindStore {
         // snapshot; otherwise every live point has to be re-inverted from its
         // blob (a crash between the two files, or a first-ever open).
         let rebuild_postings = !postings.was_restored();
-        // Prime the page cache with the vector column whose placement
-        // requests it. The multi arena rides along; postings and payloads
-        // stay demand-paged regardless of placement.
-        if space
-            .memory
-            .is_some_and(|placement| placement.populate_on_open())
-        {
-            for mapping in blobs.mappings() {
-                crate::storage::warm_mmap(&mapping);
-            }
-            if let Some(arena) = multi.as_ref() {
-                if let Some(mapping) = arena.map() {
-                    crate::storage::warm_mmap(&mapping);
-                }
-            }
-        }
         let store = Arc::new(Self {
             dir: dir.to_path_buf(),
             _dir_lock: dir_lock,
@@ -294,6 +288,9 @@ impl KindStore {
         // payloads. Replay-time incremental sync above was a no-op until the
         // defs existed, so this full pass is what makes the index complete.
         store.rebuild_payload_indexes();
+        if warm_on_open {
+            store.prefetch_if_cached(None);
+        }
         Ok(store)
     }
 

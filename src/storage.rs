@@ -560,13 +560,20 @@ impl CollectionStore {
     /// faulting on first use so large rarely queried collections never pay
     /// an open-time stall. Graph files stay heap-resident by construction
     /// and need no warming here.
-    pub(crate) fn prefetch_if_cached(&self) {
-        if self.quota_soft_exceeded()
-            || self
+    pub(crate) fn prefetch_if_cached(
+        &self,
+        account: Option<&crate::engine::memory::MemoryAccount>,
+    ) {
+        let budget_exceeded = match account {
+            Some(account) => account
+                .budget()
+                .is_some_and(|budget| account.total_locked() > budget),
+            None => self
                 .storage
                 .memory_budget_bytes
-                .is_some_and(|budget| self.quota_used_bytes() > budget)
-        {
+                .is_some_and(|budget| self.quota_used_bytes() > budget),
+        };
+        if self.quota_soft_exceeded() || budget_exceeded {
             let collection = self.inner.read().meta.collection.clone();
             tracing::info!(
                 collection = %collection,

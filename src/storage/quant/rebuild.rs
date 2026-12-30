@@ -62,15 +62,32 @@ impl QuantStore {
         dtype: crate::storage::vectors::VectorDtypeMeta,
         sample_budget_bytes: u64,
     ) -> Result<()> {
+        if sample_budget_bytes == 0
+            && !matches!(self.config.quant_type, QuantizationType::Binary { .. })
+        {
+            return Err(VectorSearchError::InsufficientSpace {
+                operation: "quantization training sample".to_string(),
+                needed: 1,
+                available: 0,
+            });
+        }
         match &self.config.quant_type {
             QuantizationType::Scalar { quantile, .. } => {
                 let quantile = quantile.unwrap_or(0.99);
                 // Stride-sample slots so calibration values stay bounded
                 // by both the historical value cap and the byte budget.
+                // Never round a zero byte budget up to one sample.
                 let max_values = (sample_budget_bytes / 4)
-                    .max(1)
                     .min(SCALAR_SAMPLE_VALUES as u64) as usize;
-                let sample_slots = stride_sample(live_slots, max_values / dim.max(1));
+                let max_slots = max_values / dim.max(1);
+                if max_slots == 0 {
+                    return Err(VectorSearchError::InsufficientSpace {
+                        operation: "scalar quantization training sample".to_string(),
+                        needed: (dim.max(1) as u64).saturating_mul(4),
+                        available: sample_budget_bytes,
+                    });
+                }
+                let sample_slots = stride_sample(live_slots, max_slots);
                 let mut values: Vec<f32> = Vec::with_capacity(sample_slots.len() * dim);
                 for &slot in &sample_slots {
                     if let Some(v) = crate::storage::vectors::Vectors::read_slot_cow(
@@ -175,8 +192,14 @@ impl QuantStore {
                 // (one gather pass instead of one per chunk), bounded by bytes.
                 let subdim_bytes = (subdim.max(1) as u64).saturating_mul(4);
                 let max_train = (sample_budget_bytes / subdim_bytes)
-                    .max(1)
                     .min(PQ_TRAIN_SAMPLE as u64) as usize;
+                if max_train == 0 {
+                    return Err(VectorSearchError::InsufficientSpace {
+                        operation: "product quantization training sample".to_string(),
+                        needed: subdim_bytes,
+                        available: sample_budget_bytes,
+                    });
+                }
                 let train_slots = stride_sample(live_slots, max_train);
                 let mut codebook: Vec<f32> = Vec::with_capacity(m * PQ_KMEANS_K * subdim);
                 for s in 0..m {
@@ -362,13 +385,29 @@ impl QuantStore {
         stopped: &AtomicBool,
         sample_budget_bytes: u64,
     ) -> Result<()> {
+        if sample_budget_bytes == 0
+            && !matches!(self.config.quant_type, QuantizationType::Binary { .. })
+        {
+            return Err(VectorSearchError::InsufficientSpace {
+                operation: "quantization training sample".to_string(),
+                needed: 1,
+                available: 0,
+            });
+        }
         match &self.config.quant_type {
             QuantizationType::Scalar { quantile, .. } => {
                 let quantile = quantile.unwrap_or(0.99);
                 let max_values = (sample_budget_bytes / 4)
-                    .max(1)
                     .min(SCALAR_SAMPLE_VALUES as u64) as usize;
-                let sample_slots = stride_sample(slots, max_values / dim.max(1));
+                let max_slots = max_values / dim.max(1);
+                if max_slots == 0 {
+                    return Err(VectorSearchError::InsufficientSpace {
+                        operation: "scalar quantization training sample".to_string(),
+                        needed: (dim.max(1) as u64).saturating_mul(4),
+                        available: sample_budget_bytes,
+                    });
+                }
+                let sample_slots = stride_sample(slots, max_slots);
                 let mut values: Vec<f32> = Vec::with_capacity(sample_slots.len() * dim);
                 for slot in &sample_slots {
                     if let Some(vector) = access.get(u64::from(*slot)) {

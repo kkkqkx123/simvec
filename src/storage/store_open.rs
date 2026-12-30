@@ -267,6 +267,17 @@ impl CollectionStore {
 
     /// Open an existing collection with explicit engine-level storage tuning.
     pub fn open_with_storage(dir: impl AsRef<Path>, storage: &StorageConfig) -> Result<Arc<Self>> {
+        Self::open_with_warm(dir, storage, true)
+    }
+
+    /// Internal open with explicit control over page-cache warming. The engine
+    /// defers warming until after all collections are loaded and the shared
+    /// memory account is populated, so cross-collection budget limits apply.
+    pub(crate) fn open_with_warm(
+        dir: impl AsRef<Path>,
+        storage: &StorageConfig,
+        warm_on_open: bool,
+    ) -> Result<Arc<Self>> {
         storage.validate()?;
         let dir = dir.as_ref();
         let dir_lock = CollectionLock::acquire(dir)?;
@@ -453,7 +464,9 @@ impl CollectionStore {
         }
         store.replay_wal()?;
         store.load_index()?;
-        store.prefetch_if_cached();
+        if warm_on_open {
+            store.prefetch_if_cached(None);
+        }
         Ok(store)
     }
 

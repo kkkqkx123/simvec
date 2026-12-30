@@ -230,9 +230,26 @@ impl CollectionStore {
         let _compact_guard = self.compact_mutex.lock();
         let _guard = self.build_mutex.lock();
         let dim_preview = self.inner.read().meta.vector_size;
-        let sample = crate::storage::build_budget::sample_budget_bytes(&self.storage);
-        let codebook = 256u64.saturating_mul(dim_preview as u64).saturating_mul(4);
-        let _build_guard = match self.begin_build(sample.saturating_add(codebook)) {
+        let sample_bytes = crate::storage::build_budget::sample_budget_bytes(
+            &self.storage,
+            self.quota_used_bytes(),
+            self.memory_account().as_ref(),
+        );
+        let needs_sample = !matches!(qc.quant_type, crate::types::QuantizationType::Binary { .. });
+        if needs_sample && sample_bytes == 0 {
+            tracing::info!(
+                collection = %self.inner.read().meta.collection.clone(),
+                "no sample budget left; skipping quantization build"
+            );
+            return Ok(false);
+        }
+        let sample_bytes = if needs_sample { sample_bytes } else { 0 };
+        let plan = crate::storage::build_budget::quant_plan(
+            &qc.quant_type,
+            dim_preview,
+            sample_bytes,
+        );
+        let guard = match self.begin_build(plan) {
             Some(guard) => guard,
             None => return Ok(false),
         };
@@ -283,7 +300,7 @@ impl CollectionStore {
             dim,
             &stopped,
             data.vectors.dtype_meta(),
-            crate::storage::build_budget::sample_budget_bytes(&self.storage),
+            guard.sample_bytes,
         )?;
         Ok(true)
     }

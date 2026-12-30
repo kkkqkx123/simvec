@@ -75,33 +75,12 @@ pub(super) fn run_job(
             // `compact()`; the named/kind variants reuse the same
             // staging→publish→poison→switch→truncate sequence as the
             // manual `compact_collection` path, under the same commit gate.
+            // A soft-quota-crossed collection still gets automatic compaction:
+            // reclaiming dead slots is the main way its estimate can fall back
+            // below `soft_bytes`. Automatic Build stays gated by the soft quota
+            // (counted in `quota_soft_degraded`) and compaction's derived-index
+            // rebuild remains gated by the build budget.
             let handle = stores.read().get(&name).cloned();
-            let soft = match &handle {
-                Some(SpaceHandle::Dense(store)) => {
-                    store.quota_soft_exceeded().then(|| {
-                        store.metrics().record_quota_soft_degraded();
-                    })
-                }
-                Some(SpaceHandle::Named(store)) => {
-                    store.quota_soft_exceeded().then(|| {
-                        store.metrics().record_quota_soft_degraded();
-                    })
-                }
-                Some(SpaceHandle::Kind(store)) => {
-                    store.quota_soft_exceeded().then(|| {
-                        store.metrics().record_quota_soft_degraded();
-                    })
-                }
-                None => None,
-            };
-            if soft.is_some() {
-                tracing::info!(
-                    collection = %name,
-                    "soft byte quota exceeded; skipping automatic compaction"
-                );
-                finish_job(in_flight, executing, &MaintenanceJob::Compact(name));
-                return;
-            }
             let result = match handle {
                 Some(SpaceHandle::Dense(store)) => store.compact(),
                 Some(SpaceHandle::Named(store)) => store.compact(),

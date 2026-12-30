@@ -177,7 +177,8 @@ pub enum VectorSpaceConfig {
         #[serde(default)]
         quantization: Option<QuantizationConfig>,
         /// Memory placement of the vector column. `None` follows the
-        /// engine default; pinned placement is rejected at validation.
+        /// engine default; `Pinned` is rejected for dense spaces at
+        /// validation (elsewhere it is a `Cached` compatibility alias).
         #[serde(default)]
         memory: Option<Memory>,
     },

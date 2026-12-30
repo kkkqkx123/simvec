@@ -97,22 +97,40 @@ impl NamedStore {
             );
             return Ok(());
         }
-        let sample = crate::storage::build_budget::sample_budget_bytes(&self.storage);
-        let extra = inner
-            .live_count
-            .saturating_mul(128)
-            .saturating_add(sample);
-        let _build_guard = match crate::storage::build_budget::begin_build(
+        let ann = self.ann.load();
+        let sample_bytes = crate::storage::build_budget::sample_budget_bytes(
+            &self.storage,
+            self.quota_used_bytes(),
+            self.memory_account().as_ref(),
+        );
+        let mut plan = crate::storage::build_budget::BuildPlan::default();
+        for space_ann in ann.values() {
+            plan.accumulate(
+                crate::storage::build_budget::hnsw_plan(
+                    space_ann.graph_config(),
+                    inner.live_count as u64,
+                )
+                .with_sample(sample_bytes),
+            );
+        }
+        if sample_bytes == 0 {
+            tracing::info!(
+                collection = %self.name,
+                "no sample budget left; skipping named ANN rebuild"
+            );
+            return Ok(());
+        }
+        let build_guard = match crate::storage::build_budget::begin_build(
             self.quota_used_bytes(),
             &self.storage,
             self.memory_account(),
             &self.name,
-            extra,
+            plan,
         ) {
             Some(guard) => guard,
             None => return Ok(()),
         };
-        let ann = self.ann.load();
+        let sample = build_guard.sample_bytes;
         for (name, index) in ann.iter() {
             let build_started = std::time::Instant::now();
             let Some((space_idx, dim, dtype, qparams)) = self.vector_access_params(name) else {
@@ -135,9 +153,23 @@ impl NamedStore {
                     slots.push(slot as u32);
                 }
             }
-            if index.rebuild_from_access_with_budget(&slots, &access, sample)? {
-                self.metrics()
-                    .record_index_build(crate::metrics::IndexTier::Hnsw, build_started.elapsed());
+            match index.rebuild_from_access_with_budget(&slots, &access, sample) {
+                Ok(rebuilt) => {
+                    if rebuilt {
+                        self.metrics().record_index_build(
+                            crate::metrics::IndexTier::Hnsw,
+                            build_started.elapsed(),
+                        );
+                    }
+                }
+                Err(VectorSearchError::InsufficientSpace { .. }) => {
+                    tracing::info!(
+                        collection = %self.name,
+                        space = %name,
+                        "sample budget exceeded; skipping space ANN rebuild"
+                    );
+                }
+                Err(e) => return Err(e),
             }
         }
         Ok(())

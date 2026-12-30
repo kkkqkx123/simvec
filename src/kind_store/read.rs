@@ -96,6 +96,43 @@ impl KindStore {
             .is_some_and(|soft| self.quota_used_bytes() > soft)
     }
 
+    /// Prime the page cache with the vector column whose placement requests
+    /// it, unless a soft quota or the engine budget is already exceeded.
+    /// Postings and payload pages stay demand-paged.
+    pub(crate) fn prefetch_if_cached(
+        &self,
+        account: Option<&crate::engine::memory::MemoryAccount>,
+    ) {
+        let budget_exceeded = match account {
+            Some(account) => account
+                .budget()
+                .is_some_and(|budget| account.total_locked() > budget),
+            None => self
+                .storage
+                .memory_budget_bytes
+                .is_some_and(|budget| self.quota_used_bytes() > budget),
+        };
+        if self.quota_soft_exceeded() || budget_exceeded {
+            tracing::info!(
+                collection = %self.name,
+                "soft quota or engine budget exceeded; skipping page-cache warming"
+            );
+            return;
+        }
+        if !self.memory.is_some_and(|p| p.populate_on_open()) {
+            return;
+        }
+        let blobs = self.blobs.load();
+        for mapping in blobs.mappings() {
+            crate::storage::warm_mmap(&mapping);
+        }
+        if let Some(arena) = self.multi.load().as_ref() {
+            if let Some(mapping) = arena.map() {
+                crate::storage::warm_mmap(&mapping);
+            }
+        }
+    }
+
     /// Bind the engine-wide admission account.
     pub(crate) fn bind_memory_account(&self, account: Arc<crate::engine::memory::MemoryAccount>) {
         *self.memory_account.write() = Some(account);

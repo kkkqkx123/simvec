@@ -463,6 +463,9 @@ fn test_storage_config_memory_and_query_caps_validate() {
     cfg.max_query_ef_search = Some(32);
     assert_eq!(cfg.cap_ef_search(64), 32);
     assert_eq!(cfg.cap_ef_search(8), 8);
+    // Oversampling and retry doubling are clamped through the same cap.
+    assert_eq!(cfg.cap_ef_search(cfg.cap_ef_search(16) * 4), 32);
+    assert_eq!(cfg.cap_ef_search(cfg.cap_ef_search(32) * 2), 32);
 }
 
 #[test]
@@ -480,4 +483,16 @@ fn test_memory_default_is_cold() {
     assert_eq!(Memory::default(), Memory::Cold);
     assert!(Memory::Cached.populate_on_open());
     assert!(!Memory::Cold.populate_on_open());
+}
+
+#[test]
+fn test_memory_pinned_is_cached_compat_alias_and_rejected_for_dense() {
+    for raw in ["\"pinned\"", "\"Pinned\""] {
+        let memory: Memory = serde_json::from_str(raw).unwrap();
+        assert_eq!(memory, Memory::Pinned);
+        assert!(memory.populate_on_open());
+        assert!(validate_dense_vector_memory(&memory).is_err());
+    }
+    assert!(validate_dense_vector_memory(&Memory::Cached).is_ok());
+    assert!(validate_dense_vector_memory(&Memory::Cold).is_ok());
 }

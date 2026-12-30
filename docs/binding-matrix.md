@@ -22,6 +22,12 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 符号说明：表格中用“有”表示该层已封装可用，用“缺”表示该层未封装，
 用“内部”表示仅在绑定实现内部使用、不对调用者暴露。
 
+引擎级内存与查询上限（`StorageConfig` 的 `memory_budget_bytes`、`build_memory_budget_bytes`、
+`max_query_limit`、`max_query_ef_search`、`max_payload_bytes`）仅由 Rust API 与命令行
+`--storage` / `--storage-file` 配置；C ABI、五绑定与 wasm 的打开接口不传该结构，一律使用缺省不设限。
+`process_metrics` JSON 中的 `memory_budget_bytes`、`memory_used_bytes`、`memory_reserved_bytes`、
+`memory_over_budget` 以及 `collection_metrics` JSON 中的 `quota_soft_degraded` 随现有观测接口在原样透传的绑定中可见，不新增 C ABI 符号。
+
 ## 生命周期与错误原语
 
 | 能力 | C API | Python Engine | JS Engine | Go Engine | Java Engine | R | 备注 |

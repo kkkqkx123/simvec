@@ -421,17 +421,35 @@ impl CollectionStore {
         // staging the authoritative data without rebuilding the heap graphs
         // keeps the peak bounded by the live data rewrite. Skipped graphs
         // surface through the existing rebuild marker with no extra status.
-        let sample = crate::storage::build_budget::sample_budget_bytes(&self.storage);
-        let extra = match &meta.index {
-            IndexConfig::Hnsw(config) => {
-                let per_node =
-                    64u64.saturating_add((2u64 * config.m as u64 + 1).saturating_mul(4));
-                meta.next_slot.saturating_mul(per_node).saturating_add(sample)
+        let live = self.count() as u64;
+        let sample_bytes = crate::storage::build_budget::sample_budget_bytes(
+            &self.storage,
+            self.quota_used_bytes(),
+            self.memory_account().as_ref(),
+        );
+        let step = meta.segment_slots.max(1) as u64;
+        let boundary_segments = ((u64::from(meta.next_slot) + step - 1) / step) as usize;
+        let build_plan = match &meta.index {
+            IndexConfig::Hnsw(config) => crate::storage::build_budget::hnsw_plan(config, live),
+            IndexConfig::Ivf(Some(config)) => {
+                if sample_bytes == 0 {
+                    return Ok(StagedIndex {
+                        ivf: Vec::new(),
+                        hnsw: Vec::new(),
+                    });
+                }
+                crate::storage::build_budget::ivf_plan(
+                    config,
+                    meta.distance,
+                    meta.vector_size,
+                    live,
+                    boundary_segments,
+                    sample_bytes,
+                )
             }
-            IndexConfig::Ivf(Some(_)) => sample.saturating_mul(2),
-            _ => 0,
+            _ => crate::storage::build_budget::BuildPlan::default(),
         };
-        let _build_guard = match self.begin_build(extra) {
+        let guard = match self.begin_build(build_plan) {
             Some(guard) => guard,
             None => {
                 return Ok(StagedIndex {
@@ -448,9 +466,13 @@ impl CollectionStore {
             _ => Vec::new(),
         };
         let ivf = match &meta.index {
-            IndexConfig::Ivf(Some(config)) => {
-                self.stage_ivf_segments(dir, &meta, config, plan.meta_dtype)?
-            }
+            IndexConfig::Ivf(Some(config)) => self.stage_ivf_segments(
+                dir,
+                &meta,
+                config,
+                plan.meta_dtype,
+                guard.sample_bytes,
+            )?,
             _ => Vec::new(),
         };
         Ok(StagedIndex { ivf, hnsw })
@@ -617,6 +639,7 @@ impl CollectionStore {
         meta: &Meta,
         config: &IvfConfig,
         dtype: crate::storage::vectors::VectorDtypeMeta,
+        sample_budget: u64,
     ) -> Result<Vec<SegmentIvf>> {
         let boundary = segments::immutable_end(meta.next_slot, meta.segment_slots);
         if boundary == 0 {
@@ -629,7 +652,6 @@ impl CollectionStore {
             meta.slot_capacity,
         )?;
         let snapshot = vectors.snapshot();
-        let sample_budget = crate::storage::build_budget::sample_budget_bytes(&self.storage);
         let step = meta.segment_slots.max(1);
         let mut indexes = Vec::new();
         for start in (0..boundary).step_by(step as usize) {

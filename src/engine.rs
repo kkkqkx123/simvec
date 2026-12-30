@@ -188,6 +188,15 @@ impl SpaceHandle {
         }
     }
 
+    /// Prime cached placements once the engine account knows all collections.
+    pub(crate) fn prefetch_if_cached(&self, account: &crate::engine::memory::MemoryAccount) {
+        match self {
+            Self::Dense(store) => store.prefetch_if_cached(Some(account)),
+            Self::Named(store) => store.prefetch_if_cached(Some(account)),
+            Self::Kind(store) => store.prefetch_if_cached(Some(account)),
+        }
+    }
+
     /// Directory backing the collection, independent of store kind.
     pub fn dir(&self) -> &std::path::Path {
         match self {

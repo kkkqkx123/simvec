@@ -76,11 +76,13 @@ impl LocalVectorEngine {
                 continue;
             }
             let opened = if path.join("kind.bin").exists() {
-                crate::kind_store::KindStore::open(&path, &storage).map(SpaceHandle::Kind)
+                crate::kind_store::KindStore::open_with_warm(&path, &storage, false)
+                    .map(SpaceHandle::Kind)
             } else if path.join("named.bin").exists() {
-                crate::named_store::NamedStore::open(&path, &storage).map(SpaceHandle::Named)
+                crate::named_store::NamedStore::open_with_warm(&path, &storage, false)
+                    .map(SpaceHandle::Named)
             } else {
-                CollectionStore::open_with_storage(&path, &storage).map(SpaceHandle::Dense)
+                CollectionStore::open_with_warm(&path, &storage, false).map(SpaceHandle::Dense)
             };
             match opened {
                 Ok(store) => {
@@ -115,6 +117,12 @@ impl LocalVectorEngine {
         for (name, handle) in stores.iter() {
             handle.bind_memory_account(Arc::clone(&memory_account));
             memory_account.register(name, handle.quota_used_bytes());
+        }
+        // Warming is now gated by the complete cross-collection account, so
+        // one large cached collection cannot push the engine over budget just
+        // by being opened first.
+        for handle in stores.values() {
+            handle.prefetch_if_cached(&memory_account);
         }
         let stores = Arc::new(RwLock::new(stores));
         let in_flight = Arc::new(Mutex::new(HashSet::new()));

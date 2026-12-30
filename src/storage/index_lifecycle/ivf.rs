@@ -80,6 +80,7 @@ impl CollectionStore {
         &self,
         spec: SegmentBuildSpec<'_>,
         config: &IvfConfig,
+        sample_budget: u64,
     ) -> Result<Option<SegmentIvf>> {
         let SegmentBuildSpec {
             start,
@@ -100,7 +101,6 @@ impl CollectionStore {
         if local.is_empty() {
             return Ok(None);
         }
-        let sample_budget = crate::storage::build_budget::sample_budget_bytes(&self.storage);
         let mut index = IvfIndex::build(
             &IndexBuildParams::new(name, dim, metric, &local, &vsnap, segment_slots)
                 .with_dtype(files.vectors.dtype_meta())
@@ -146,11 +146,6 @@ impl CollectionStore {
         if boundary == 0 {
             return Ok(false);
         }
-        let sample = crate::storage::build_budget::sample_budget_bytes(&self.storage);
-        let _build_guard = match self.begin_build(sample.saturating_mul(2)) {
-            Some(guard) => guard,
-            None => return Ok(false),
-        };
         let step = segment_slots.max(1);
         let tombstones = files.tombstones.load();
         let total = (0..boundary)
@@ -160,6 +155,29 @@ impl CollectionStore {
         if (total as u64) < config.min_build_points.max(1) {
             return Ok(false);
         }
+        let sample_bytes = crate::storage::build_budget::sample_budget_bytes(
+            &self.storage,
+            self.quota_used_bytes(),
+            self.memory_account().as_ref(),
+        );
+        if sample_bytes == 0 {
+            tracing::info!(collection = %name, "no sample budget left; skipping IVF build");
+            return Ok(false);
+        }
+        let segment_count = ((boundary as u64) + (step as u64) - 1) / (step as u64);
+        let plan = crate::storage::build_budget::ivf_plan(
+            &config,
+            metric,
+            dim as usize,
+            total as u64,
+            segment_count as usize,
+            sample_bytes,
+        );
+        let guard = match self.begin_build(plan) {
+            Some(guard) => guard,
+            None => return Ok(false),
+        };
+        let sample_budget = guard.sample_bytes;
 
         self.building.store(true, AtomicOrdering::Relaxed);
         self.build_points_total
@@ -186,6 +204,7 @@ impl CollectionStore {
                     grouped: false,
                 },
                 &config,
+                sample_budget,
             )? {
                 built.push(segment);
             }
@@ -276,6 +295,11 @@ impl CollectionStore {
                     grouped: false,
                 },
                 &config,
+                crate::storage::build_budget::sample_budget_bytes(
+                    &self.storage,
+                    self.quota_used_bytes(),
+                    self.memory_account().as_ref(),
+                ),
             ) {
                 Ok(Some(segment)) => {
                     if let Some(existing) = segments.iter_mut().find(|s| s.start == start) {
@@ -319,20 +343,22 @@ impl CollectionStore {
                 inner.meta.distance,
             )
         };
-        let sample_budget = crate::storage::build_budget::sample_budget_bytes(&self.storage);
-        let spherical_factor = if matches!(
-            metric,
-            crate::types::DistanceMetric::Cosine | crate::types::DistanceMetric::Dot
-        ) {
-            2u64
-        } else {
-            1u64
-        };
+        let sample_budget = crate::storage::build_budget::sample_budget_bytes(
+            &self.storage,
+            self.quota_used_bytes(),
+            self.memory_account().as_ref(),
+        );
+        if sample_budget == 0 {
+            return 0.0;
+        }
+        let spherical_factor = crate::storage::build_budget::ivf_spherical_factor(metric);
         let max_samples = (sample_budget
             / (dim.max(1) as u64)
                 .saturating_mul(4)
-                .saturating_mul(spherical_factor))
-        .max(1) as usize;
+                .saturating_mul(spherical_factor)) as usize;
+        if max_samples == 0 {
+            return 0.0;
+        }
         let sample_limit = index.config().sample_limit.max(1).min(max_samples);
         let samples = IvfIndex::sample_plan(sample_limit, next_slot);
         if samples.is_empty() {

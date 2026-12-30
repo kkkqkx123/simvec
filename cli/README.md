@@ -54,7 +54,9 @@ simvec [OPTIONS] <engine-dir> [command]
 ```sh
 target/release/simvec --storage '{"wal_checkpoint_bytes":1048576,"wal_segment_bytes":1048576,
   "compaction_threshold":0.3,"meta_save_interval":8,"payload_block_size":128,
-  "payload_page_size":131072}' ./data "list"
+  "payload_page_size":131072,"memory_budget_bytes":1073741824,
+  "build_memory_budget_bytes":268435456,"max_query_limit":100,
+  "max_query_ef_search":128,"max_payload_bytes":65536}' ./data "list"
 ```
 
 退出码：`0` 成功 · `1` 内部错误 · `2` 用法错误 · `3` 未找到 · `4` 已存在 · `5` 值被拒绝 · `6` 数据损坏 · `7` 容量/配额 · `8` IO · `9` 只读会话拒绝写入。一次会话里保留**首个**错误的码。

@@ -285,6 +285,30 @@ fn storage_options_reach_the_engine() {
 }
 
 #[test]
+fn memory_limit_options_reach_the_engine() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let storage = "{\"wal_checkpoint_bytes\":1048576,\"wal_segment_bytes\":1048576,\
+                   \"compaction_threshold\":0.3,\"meta_save_interval\":8,\
+                   \"payload_block_size\":128,\"payload_page_size\":131072,\
+                   \"memory_budget_bytes\":1048576,\"max_query_limit\":2,\
+                   \"max_query_ef_search\":16,\"max_payload_bytes\":64}";
+    let run = |cmd: &str| simvec_with(root, &["--storage", storage], cmd);
+
+    run("create docs '{\"vector_size\":2,\"distance\":\"Cosine\",\"index\":\"Flat\"}'").ok();
+    run("upsert docs '[{\"id\":\"a\",\"vector\":[1,0]},{\"id\":\"b\",\"vector\":[0,1]},{\"id\":\"c\",\"vector\":[1,1]}]'").ok();
+    run("search docs '{\"vector\":[1,0],\"limit\":2}'")
+        .ok()
+        .out_has("\"a\"");
+    run("search docs '{\"vector\":[1,0],\"limit\":3}'")
+        .fails(5)
+        .err_has("max_query_limit");
+    run("upsert docs '[{\"id\":\"d\",\"vector\":[1,0],\"payload\":{\"big\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}]'")
+        .fails(5)
+        .err_has("payload");
+}
+
+#[test]
 fn scripts_run_through_the_file_flag() {
     let dir = tempdir().unwrap();
     let root = dir.path();

@@ -21,7 +21,7 @@ use memmap2::Mmap;
 use parking_lot::RwLock;
 use rayon::prelude::*;
 
-use crate::error::Result;
+use crate::error::{Result, VectorSearchError};
 use crate::index::persist::PersistedIvf;
 use crate::metrics::{timed_write_lock, Metrics};
 use crate::storage::vectors::Vectors;
@@ -180,20 +180,34 @@ impl IvfIndex {
         // Reservoir sampling: uniform random sample of up to `sample_limit`
         // slots, matching pgvector's sampling strategy. This is unbiased
         // regardless of slot distribution and uses O(sample_limit) memory.
+        // A zero byte budget must never be rounded up to one sample: the
+        // caller's build reservation covers exactly `sample_budget_bytes`.
+        if params.sample_budget_bytes == 0 {
+            return Err(VectorSearchError::InsufficientSpace {
+                operation: format!("ivf training sample for {}", params.collection),
+                needed: 1,
+                available: 0,
+            });
+        }
         let sample_slots_budget = {
             let bytes_per_vector = (params.dim.max(1) as u64).saturating_mul(4);
-            let spherical_factor = if matches!(
-                params.metric,
-                DistanceMetric::Cosine | DistanceMetric::Dot
-            ) {
-                2u64
-            } else {
-                1u64
-            };
+            let spherical_factor =
+                crate::storage::build_budget::ivf_spherical_factor(params.metric);
             (params.sample_budget_bytes / bytes_per_vector.saturating_mul(spherical_factor))
-                .max(1) as usize
+                as usize
         };
         let sample_limit = config.sample_limit.max(1).min(sample_slots_budget);
+        if sample_limit == 0 {
+            return Err(VectorSearchError::InsufficientSpace {
+                operation: format!("ivf training sample for {}", params.collection),
+                needed: (params.dim.max(1) as u64)
+                    .saturating_mul(4)
+                    .saturating_mul(crate::storage::build_budget::ivf_spherical_factor(
+                        params.metric,
+                    )),
+                available: params.sample_budget_bytes,
+            });
+        }
         let slots = params.slots;
         let collection = params.collection;
         let sample_slots: Vec<u32> = if slots.len() <= sample_limit {

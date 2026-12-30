@@ -299,23 +299,18 @@ impl CollectionStore {
         if boundary == 0 {
             return Ok(false);
         }
-        let per_node = 64u64.saturating_add((2u64 * config.m as u64 + 1).saturating_mul(4));
-        let sample = crate::storage::build_budget::sample_budget_bytes(&self.storage);
-        let _build_guard = match self.begin_build(
-            next_slot
-                .saturating_mul(per_node)
-                .saturating_add(sample),
-        ) {
-            Some(guard) => guard,
-            None => return Ok(false),
-        };
-        self.building.store(true, AtomicOrdering::Relaxed);
-        let build_started = Instant::now();
         let tombstones = self.data_arc().tombstones.load();
         let mut total = (0..boundary)
             .filter(|slot| !tombstones.bit(*slot as usize))
             .count();
         drop(tombstones);
+        let plan = crate::storage::build_budget::hnsw_plan(&config, total as u64);
+        let _build_guard = match self.begin_build(plan) {
+            Some(guard) => guard,
+            None => return Ok(false),
+        };
+        self.building.store(true, AtomicOrdering::Relaxed);
+        let build_started = Instant::now();
         self.build_points_total
             .store(total as u64, AtomicOrdering::Relaxed);
         self.build_inserted.store(0, AtomicOrdering::Relaxed);

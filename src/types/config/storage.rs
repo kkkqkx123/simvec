@@ -94,9 +94,12 @@ pub struct StorageConfig {
     /// `InvalidConfig` before any scan allocation.
     #[serde(default)]
     pub max_query_limit: Option<usize>,
-    /// Optional cap on the effective HNSW `ef_search` used by a query.
+    /// Optional hard cap on the effective HNSW `ef_search` used by a query.
     /// `None` (the default) leaves it unbounded. Requests above the cap are
-    /// clamped to the cap rather than rejected.
+    /// clamped to the cap rather than rejected. The cap applies to the final
+    /// `ef` after quantization oversampling and ef-doubling retries, so
+    /// setting it may reduce quantized-recall oversampling; size it for
+    /// `base_ef * oversample` when quantization is enabled.
     #[serde(default)]
     pub max_query_ef_search: Option<usize>,
     /// Optional cap on the encoded JSON size of a single payload value.
@@ -255,7 +258,9 @@ impl StorageConfig {
         Ok(())
     }
 
-    /// Clamp a requested HNSW `ef_search` to the configured cap.
+    /// Clamp a requested HNSW `ef_search` to the configured cap. Called on the
+    /// base ef, after quantization oversampling and on each retry doubling, so
+    /// the cap is a bound on the final traversal width.
     pub(crate) fn cap_ef_search(&self, requested: usize) -> usize {
         match self.max_query_ef_search {
             Some(cap) => requested.min(cap),

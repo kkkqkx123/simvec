@@ -159,6 +159,11 @@ impl CollectionConfig {
                             *vector_size
                         )));
                     }
+                    if let Some(memory) = space.memory() {
+                        validate_dense_vector_memory(&memory).map_err(|e| {
+                            VectorSearchError::InvalidConfig(format!("space {name:?}: {e}"))
+                        })?;
+                    }
                     if let Some(multi) = multi_config {
                         if multi.max_vectors_per_point == 0 {
                             return Err(VectorSearchError::InvalidConfig(format!(

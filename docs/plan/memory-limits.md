@@ -1,6 +1,7 @@
 # 内存上限治理方案
 
 本文给出当前内存上限问题的细化修改方案，所有决策点均已定案，不再保留待选项。实施时按阶段提交，每个阶段自带测试与文档更新。
+后续针对实现审查结果的口径修正与最终决策见 [`memory-limits-hardening.md`](memory-limits-hardening.md)；下表 D6/D7、D11、D19、D20、D25 已按加固方案回写定案结论。
 
 ## 背景与目标
 
@@ -34,12 +35,12 @@
 | D3 | 内存口径 | 统一以各 store 的 `quota_used_bytes()` 作为准入、配额和引擎预算的唯一口径。dense 新增该名称并保留 `memory_estimate()` 作为同值别名；`memory_bytes` 仅作展示，不参与准入计算。引擎预算不读取进程 RSS 做硬判定。 |
 | D4 | 引擎预算预留机制 | 引擎持有 `MemoryAccount`（原子已用/已保留 + 集合账本）。写入准入在写 WAL 前按 `projected - current` 预留 delta；成功后 reconcile，失败/回滚释放；构建按本次构建增量预留并持有 guard 到构建结束；集合创建/删除/compaction 发布/checkpoint 后更新账本。 |
 | D5 | 引擎预算错误类型 | 增长被引擎预算拒绝时返回 `InsufficientSpace { operation: "upsert into <name> (engine memory budget)", needed: <projected total>, available: <budget remaining> }`。每集合硬配额与引擎总预算同时检查，先触发者返回同一错误类型。 |
-| D6 | `soft_bytes` 语义 | 实现真正的软降级：集合当前估算超过 `soft_bytes` 时，自动维护跳过 `Build`、`Compact` 两类 bulk 作业（含自动 ANN/量化构建），`Checkpoint`/`Drain` 保留；写入仍成功。手动调用 `build_index`、`build_quantization`、`compact_collection` 不受软配额阻止，只受硬限制和构建预算阻止。 |
-| D7 | 软降级观测 | 新增每集合计数 `quota_soft_degraded: u64`（`MetricsSnapshot`、OpenMetrics），每次因软配额跳过自动 bulk 作业加一；保留既有 `quota_soft_hits`。 |
+| D6 | `soft_bytes` 语义 | 实现真正的软降级：集合当前估算超过 `soft_bytes` 时，自动维护仅跳过 `Build` 类作业（含 named 自动 ANN 重建），**保留自动 `Compact`** 以回收死槽、使估算有机会回落到 `soft_bytes` 以下（其派生图重建仍受构建预算约束）；`Checkpoint`/`Drain` 保留；写入仍成功。手动调用 `build_index`、`build_quantization`、`compact_collection` 不受软配额阻止，只受硬限制和构建预算阻止。 |
+| D7 | 软降级观测 | 新增每集合计数 `quota_soft_degraded: u64`（`MetricsSnapshot`、OpenMetrics），每次因软配额跳过自动 `Build` 作业加一；保留既有 `quota_soft_hits`。 |
 | D8 | `build_memory_budget_bytes` 新语义 | 保留字段名。解释为每集合构建准入门槛：`当前 quota_used_bytes + 本次构建增量预留 <= build_memory_budget_bytes` 才构建；否则跳过构建并保持 exact scan。覆盖 dense `CollectionStore`、named `SpaceAnn`/`SpaceQuant` 重建；kind 无 ANN 无需接入。compaction 的数据重写不受此预算阻止，只跳过图/量化重建。 |
 | D9 | 构建预算默认值 | 默认保持 `None`（不因现有行为突变而破坏兼容）；推荐在配置文档给出显式设置示例。`build_memory_budget_bytes` 仍按集合计算，引擎总预算负责跨集合聚合。 |
 | D10 | 构建增量预留计算 | 新增内部 `BuildAdmission`：先计算 `build_extra = sample_bytes + normalized_copy_bytes + new_graph_bytes + codebook_bytes`（按实际构建类型取项），再同时通过每集合预算和 `MemoryAccount::try_reserve_build`；任一失败返回 `Ok(false)` 跳过构建并记录原因日志，不返回 fatal error。 |
-| D11 | 构建采样预算 | 固定 `BUILD_SAMPLE_BUDGET_BYTES = 64 MiB`；若设置 `build_memory_budget_bytes`，有效采样预算为 `min(64 MiB, max(1 MiB, build_budget / 4))`，且最终不超过构建增量预留。所有训练采样按字节数换算条数，不再只按条数上限。 |
+| D11 | 构建采样预算 | 固定 `BUILD_SAMPLE_BUDGET_BYTES = 64 MiB`；有效采样预算由**剩余预算**决定：`min(64 MiB, min(per_collection_remaining, engine_headroom) / 4)`，无 1 MiB 下限。采样预算经 `BuildGuard` 透传且计入统一 `BuildPlan`，不超过构建增量预留；预算不足以容纳一条样本时跳过训练型构建，不把 0 抬成 1 条样本。 |
 | D12 | IVF 采样上限 | `IvfConfig::validate` 新增 `sample_limit >= 1` 校验。实际采样条数 `min(config.sample_limit, max(1, sample_budget / (dim*4*spherical_factor)))`；Cosine/Dot 的 `spherical_factor = 2`（为归一化副本留预算），其他为 1。构建和漂移检查的所有采样路径共用该计算。 |
 | D13 | 标量/乘积量化采样 | 标量：有效采样值数 `min(4_000_000, sample_budget / 4)`，再换算为 slot 数。乘积：每个子空间采样条数 `min(10_000, max(1, sample_budget / (subdim*4)))`；训练前把样本字节与 `256 * dim * 4` 字节 codebook 计入构建增量预留。`SpaceQuant` 使用同一计算，不复用固定常量。 |
 | D14 | Elkan 阈值修正 | 将常量改为字节语义 `ELKAN_MEMORY_LIMIT_BYTES = 64 MiB`。`use_elkan` 条件按 `n * k * size_of::<f32>() * 2` 计算（`lower_bound` 矩阵加一轮临时 `AssignResult` 上界），使用 `checked_mul` 防溢出；超限或不安全时走 Lloyd。 |
@@ -47,13 +48,13 @@
 | D16 | 查询 ef 上限 | `StorageConfig` 新增 `max_query_ef_search: Option<usize>`，默认 `None`，设置时 `>= 1`。每查询/集合默认有效 `ef` 统一钳制为 `min(requested, cap)`，不报错；日志 debug 记录钳制。IVF `nprobe`/`max_probes` 与迭代轮数已有自身闭合上限，不再增加第二套上限。 |
 | D17 | 查询分配策略 | exact scan 每个 segment 的 heap 初始容量为 `min(k, local_live_upper_bound)`；finish 阶段 heap 容量为 `min(k, candidates.len())`；ANN candidate `Vec::with_capacity` 上限与实际可用 slot 数取小，禁止按 `limit * segments` 无界预分配。结果集语义不变。 |
 | D18 | memory engine 查询与存储修复 | memory engine `search` 改为流式 top-k heap（`offset + effective_limit` 为 k），只对最终页面克隆 payload/vector；`delete_by_filter`/`scroll` 只保留当前需要的条目。`upsert` 对覆盖写入也按完整 payload 序列化字节计入配额，`collection_info` 使用同一估算。memory engine 无 `StorageConfig`，不接引擎预算/查询上限，只做上述内部内存修复。 |
-| D19 | `Memory` 放置语义 | 将 `Memory::default()` 改为 `Cold`，与缺省 `Option<Memory> == None` 的实际 demand-paged 行为对齐。`Pinned` 保留序列化兼容，但降级为 `Cached` 的同义预热行为：不实现 `mlock`，文档明确不再承诺锁定内存；dense 仍拒绝 `Pinned`。 |
-| D20 | 预热门控 | 打开时预热只在显式 `Cached`/`Pinned` 放置时执行；若设置 `memory_budget_bytes` 且该集合启动时已超预算或 `soft_bytes` 已超，跳过预热并记录日志；预算内正常预热。 |
+| D19 | `Memory` 放置语义 | 将 `Memory::default()` 改为 `Cold`，与缺省 `Option<Memory> == None` 的实际 demand-paged 行为对齐。`Pinned` 保留序列化兼容（别名 `"pinned"` / `"Pinned"`），降级为 `Cached` 的同义预热行为：不实现 `mlock`，文档明确不再承诺锁定内存；dense 向量空间（含命名集合的 dense 空间）仍拒绝 `Pinned`。 |
+| D20 | 预热门控 | 打开时预热只在显式 `Cached`/`Pinned` 放置时执行；若设置 `memory_budget_bytes` 且**引擎账本在全部集合载入后的总占用**已超预算、或集合 `soft_bytes` 已超，跳过预热并记录日志；预算内正常预热。引擎打开先以 `warm_on_open = false` 载入各集合，在 `assemble()` 建立账本后统一预热；独立打开单集合时按该集合自身估算与软配额门控。 |
 | D21 | 配额估算修复 | dense `estimate_locked` 增加 `FilterBitmap` 已分配字节与 `PayloadIndexManager` 估算字节；named/kind 每点增长按 dtype 实际向量字节计算，multi 乘以 `max_vectors_per_point`，并保留固定开销；named/kind `quota_used_bytes` 额外计入 `MutableRam` postings 堆字典估算；memory engine 计入完整 payload 字节。 |
 | D22 | `max_points` 校验统一 | 将 `max_points == Some(0)` 拒绝逻辑移入 `CollectionConfig::validate_quota()`，使 dense/named/kind/memory engine 全部一致；保留 dense `store_open.rs` 的防御检查（可复用同一消息）。配额与 `max_points` 仍禁止在 tier update 中变更。 |
 | D23 | payload 大小上限 | `StorageConfig` 新增 `max_payload_bytes: Option<u64>`，默认 `None`，设置时 `>= 1`。dense 有效上限为 `min(payload page 可容纳编码字节, max_payload_bytes)`；named/kind 在写入校验时检查序列化 JSON 字节不超过该字段（`None` 表示保持现状无上限）。超过返回 `InvalidConfig`。 |
 | D24 | sparse 字典与 `doc_freq` | 默认仍为 `MutableRam`，不改变兼容行为；不迁移 `doc_freq` 到 mmap（避免格式变化）。在 `memory_bytes()`/`quota_used_bytes()` 中按 D21 计入字典与 `doc_freq` 的堆估算；文档明确高基数稀疏集合应显式选择 `Mmap`。 |
-| D25 | 配置暴露与绑定 | `max_query_limit`、`max_query_ef_search`、`max_payload_bytes`、`memory_budget_bytes` 全部进入 `StorageConfig`，通过 Rust API 与 CLI `--storage`/`--storage-file` 暴露；C ABI/六绑定/wasm 本阶段不新增打开接口，使用默认 `None`。新增 Collection 字段无；`CollectionConfig` JSON 形状不变。 |
+| D25 | 配置暴露与绑定 | `max_query_limit`、`max_query_ef_search`、`max_payload_bytes`、`memory_budget_bytes` 全部进入 `StorageConfig`，通过 Rust API 与 CLI `--storage`/`--storage-file` 暴露；C ABI/六绑定/wasm 不新增打开接口，使用默认 `None`，并在 `docs/binding-matrix.md` 与 `docs/configuration.md` 明确注明；`ProcessMetrics` 新字段随 JSON/OpenMetrics 透传。新增 Collection 字段无；`CollectionConfig` JSON 形状不变。 |
 | D26 | 错误与指标兼容 | 不新增 `VectorSearchError` 变体；查询上限用 `InvalidConfig`，预算/配额用 `InsufficientSpace`，容量用 `CapacityExceeded`。新增指标/状态字段全部 `#[serde(default)]`，OpenMetrics 只增不改。 |
 | D27 | 观测字段 | `ProcessMetrics` 增加 `memory_budget_bytes: Option<u64>`、`memory_used_bytes: u64`、`memory_reserved_bytes: u64`、`memory_over_budget: bool`；进程 OpenMetrics 增加对应 gauge/flag。`CollectionInfo`/`MaintenanceStatus` 保留现有配额字段，dense 的 `memory_bytes` 文档更新为展示估算。 |
 | D28 | 文档更新范围 | 同批更新 `docs/configuration.md`（内存放置、配额、引擎调优、查询上限）、`AGENTS.md` 相关规则段、`cli/README.md`（若列出 `--storage` 字段）、`docs/binding-matrix.md`（若 `ProcessMetrics` JSON 字段影响绑定类型）。 |
@@ -98,7 +99,7 @@
 - `src/storage/compaction.rs`、`src/named_store/lifecycle/compaction.rs`、`src/kind_store/lifecycle/compaction.rs`
   - 发布/checkpoint 完成后调用引擎账本 reconcile（阶段 3 接入点，先留出练手）。
 - `src/engine/maintenance.rs`、`src/engine/maintenance/scheduler.rs`
-  - 在自动入队/执行 `Build`、`Compact` 前检查集合 `quota_soft_exceeded`，命中则跳过并 `record_quota_soft_degraded`；`Checkpoint`/`Drain` 不跳。
+  - 在自动执行 `Build` 前检查集合 `quota_soft_exceeded`，命中则跳过并 `record_quota_soft_degraded`；自动 `Compact`、`Checkpoint`/`Drain` 不跳（见 D6）。
   - 手动 API `build_index`、`build_quantization`、`compact_collection` 不经过该跳过逻辑。
 - `src/metrics/recorder.rs`、`src/metrics/snapshot.rs`、`src/metrics/openmetrics.rs`
   - 增加 `quota_soft_degraded` 计数与 JSON/OpenMetrics 输出（`#[serde(default)]`）。
@@ -201,7 +202,7 @@
 
 - 引擎预算与预留涉及写路径、compaction 发布与并发，必须保持“先检查后写 WAL”，预留 guard 在任何错误分支都释放；用并发测试覆盖。
 - 配额估算增加 aux 项会使既有集合的 `quota_used_bytes` 上升，可能触发原本未触发的软/硬配额；这是预期修正，但需在文档中写明升级影响，用户可调高配额或保持 `None`（默认不受影响）。
-- `soft_bytes` 从只告警变为跳过自动构建/压缩，可能导致长期处于软超限的集合不再自动优化；保留手动维护入口并在状态中显示 Yellow + 日志。
+- `soft_bytes` 从只告警变为跳过自动构建，但自动压缩保留以回收死槽；派生图在压缩后仍可能因为软超限而不再重建，需要手动构建或在回收后由维护恢复，状态中显示 Yellow + `quota_soft_degraded` 计数。
 - Elkan 阈值修正可能改变特定样本下 k-means 使用的算法分支，派生索引质量/构建耗时可能变化但不影响正确性；派生文件可重建，无需数据迁移。
 - 所有新增配置默认关闭时行为与当前一致；如需回滚某阶段，因无持久化格式变化，可直接回退代码，已写配置 JSON 中的新字段会被旧版本忽略（或按旧版本未知字段策略处理，需在测试中验证）。
 

@@ -82,7 +82,7 @@ impl CollectionStore {
     /// engine budgets. Callers must hold the build locks.
     pub(crate) fn begin_build(
         &self,
-        extra: u64,
+        plan: crate::storage::build_budget::BuildPlan,
     ) -> Option<crate::storage::build_budget::BuildGuard> {
         let (collection, used) = {
             let inner = self.inner.read();
@@ -93,7 +93,7 @@ impl CollectionStore {
             &self.storage,
             self.memory_account(),
             &collection,
-            extra,
+            plan,
         )
     }
 

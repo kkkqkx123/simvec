@@ -252,6 +252,11 @@ impl SpaceAnn {
         )
     }
 
+    /// Graph configuration used to size the build's transient buffers.
+    pub(crate) fn graph_config(&self) -> &HnswConfig {
+        &self.config
+    }
+
     pub(crate) fn rebuild_from_access_with_budget(
         &self,
         slots: &[u32],
