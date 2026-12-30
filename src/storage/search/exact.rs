@@ -83,7 +83,7 @@ impl CollectionStore {
                         query_norm,
                     },
                 };
-                let mut acc = BinaryHeap::with_capacity(k);
+                let mut acc = BinaryHeap::with_capacity(k.min(local_end as usize));
                 for local in 0..local_end {
                     let slot = (start + local) as u32;
                     if snap.tombstones.bit(slot as usize) {
@@ -98,7 +98,7 @@ impl CollectionStore {
                 Some(acc)
             })
             .reduce(
-                || BinaryHeap::with_capacity(k),
+                BinaryHeap::new,
                 |mut acc, other| {
                     for item in other.into_iter() {
                         if acc.len() < k {

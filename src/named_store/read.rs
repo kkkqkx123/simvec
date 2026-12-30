@@ -99,20 +99,81 @@ impl NamedStore {
     /// is held.
     pub fn quota_used_bytes(&self) -> u64 {
         let (vectors, postings) = self.storage_bytes();
+        let postings_heap: u64 = self
+            .postings
+            .load()
+            .values()
+            .map(|space| space.heap_bytes())
+            .sum();
         vectors
             .saturating_add(postings)
+            .saturating_add(postings_heap)
             .saturating_add(self.payload_bytes())
             .saturating_add(self.wal.appended_bytes())
             .saturating_add(self.wal.blob_bytes())
     }
 
-    /// Conservative per-point growth for the quota projection. Sums the
-    /// dense/multi vector bytes of every declared space plus a fixed
-    /// directory and payload overhead; sparse postings only grow it.
+    /// Whether the collection's admission estimate has crossed its optional
+    /// soft byte quota.
+    pub fn quota_soft_exceeded(&self) -> bool {
+        self.soft_bytes
+            .is_some_and(|soft| self.quota_used_bytes() > soft)
+    }
+
+    /// Bind the engine-wide admission account.
+    pub(crate) fn bind_memory_account(&self, account: Arc<crate::engine::memory::MemoryAccount>) {
+        *self.memory_account.write() = Some(account);
+    }
+
+    pub(crate) fn memory_account(
+        &self,
+    ) -> Option<Arc<crate::engine::memory::MemoryAccount>> {
+        self.memory_account.read().clone()
+    }
+
+    /// Reserve write growth against the engine budget before the WAL append.
+    pub(crate) fn reserve_engine_budget(
+        &self,
+        projected: u64,
+    ) -> Result<Option<crate::engine::memory::MemoryReservation>> {
+        let Some(account) = self.memory_account() else {
+            return Ok(None);
+        };
+        let current = self.quota_used_bytes();
+        account
+            .try_reserve_write(&self.name, current, projected)
+            .map(Some)
+    }
+
+    /// Publish the collection's current estimate after space was reclaimed.
+    pub(crate) fn reconcile_engine_budget(&self) {
+        if let Some(account) = self.memory_account() {
+            account.reconcile(&self.name, self.quota_used_bytes());
+        }
+    }
+
+    /// Conservative per-point growth for the quota projection. Sums each
+    /// dense/multi space's actual encoded vector bytes (dtype-aware; multi
+    /// multiplied by its sub-vector cap) plus a fixed directory and payload
+    /// overhead; sparse postings only grow it.
     pub(crate) fn quota_per_point_bytes(&self) -> u64 {
+        let spaces = self.spaces.read();
         let mut total: u64 = 512;
-        for meta in self.spaces.read().values() {
-            total = total.saturating_add(meta.vector_size as u64 * 4);
+        for (name, meta) in spaces.iter() {
+            let dtype = self
+                .dtype_map
+                .get(name)
+                .map_or(crate::types::VectorDataType::F32, |(dtype, _)| *dtype);
+            let vectors = if meta.kind == crate::types::VectorKind::Dense {
+                let per_vector = dtype.bytes_per_vector(meta.vector_size) as u64;
+                let count = meta
+                    .multi_config
+                    .map_or(1, |cfg| cfg.max_vectors_per_point.max(1) as u64);
+                per_vector.saturating_mul(count)
+            } else {
+                0
+            };
+            total = total.saturating_add(vectors);
         }
         total.max(1024)
     }
@@ -343,6 +404,7 @@ impl NamedStore {
         with_vector: Option<bool>,
         filter: Option<&VectorFilter>,
     ) -> Result<(Vec<VectorPoint>, Option<PointId>)> {
+        self.storage.validate_query_window(0, limit)?;
         let inner = self.inner.lock();
         let start_slot = match offset {
             Some(cursor) => inner

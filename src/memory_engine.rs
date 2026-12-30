@@ -86,6 +86,8 @@ struct MemoryCollection {
     config: CollectionConfig,
     points: HashMap<PointId, VectorPoint>,
     payload_indexes: Vec<(String, PayloadSchemaType)>,
+    /// Serialized payload bytes currently held by all points.
+    payload_bytes: u64,
     /// Operational counters for this collection; mirrors the native
     /// stores' `Metrics` so `collection_metrics` is honest on wasm too.
     metrics: crate::metrics::Metrics,
@@ -144,6 +146,40 @@ impl MemoryCollection {
     fn live_count(&self) -> u64 {
         self.points.len() as u64
     }
+
+    fn per_point_bytes(&self) -> u64 {
+        (self.config.vector_size as u64 * 4).saturating_add(1024)
+    }
+
+    /// Admission estimate: fixed per-point vector/overhead bytes plus the
+    /// serialized payload bytes of every live point.
+    fn quota_used_bytes(&self) -> u64 {
+        self.live_count()
+            .saturating_mul(self.per_point_bytes())
+            .saturating_add(self.payload_bytes)
+    }
+
+    fn check_byte_quota(&self, collection: &str, projected: u64) -> Result<()> {
+        if self.config.soft_bytes.is_some_and(|soft| projected > soft) {
+            tracing::warn!(collection = %collection, projected, "memory byte soft quota crossed");
+        }
+        if let Some(hard) = self.config.max_bytes {
+            if projected > hard {
+                return Err(VectorSearchError::InsufficientSpace {
+                    operation: format!("write into {collection}"),
+                    needed: projected,
+                    available: hard,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn serialized_payload_bytes(payload: Option<&Payload>) -> u64 {
+    payload
+        .and_then(|p| serde_json::to_vec(p).ok())
+        .map_or(0, |bytes| bytes.len() as u64)
 }
 
 /// Session-local engine. All operations are synchronous and apply inline.

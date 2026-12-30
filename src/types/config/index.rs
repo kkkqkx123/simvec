@@ -275,6 +275,11 @@ impl IvfConfig {
     /// Validate the probe-widening bound. Kept separate from the HNSW
     /// validator so each tier's creation path checks only its own knobs.
     pub fn validate(&self) -> Result<()> {
+        if self.sample_limit == 0 {
+            return Err(VectorSearchError::InvalidConfig(
+                "ivf sample_limit must be >= 1".to_string(),
+            ));
+        }
         if self.lists.is_some_and(|l| l == 0) {
             return Err(VectorSearchError::InvalidConfig(
                 "ivf lists must be >= 1 when set".to_string(),

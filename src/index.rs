@@ -57,6 +57,8 @@ pub(crate) struct IndexBuildParams<'a> {
     pub progress: Option<&'a AtomicU64>,
     /// Element layout of the authoritative vector rows.
     pub dtype_meta: crate::storage::vectors::VectorDtypeMeta,
+    /// Byte budget for transient training samples.
+    pub sample_budget_bytes: u64,
 }
 
 impl<'a> IndexBuildParams<'a> {
@@ -78,7 +80,14 @@ impl<'a> IndexBuildParams<'a> {
             slot_base: 0,
             progress: None,
             dtype_meta: crate::storage::vectors::VectorDtypeMeta::default(),
+            sample_budget_bytes: crate::storage::build_budget::BUILD_SAMPLE_BUDGET_BYTES,
         }
+    }
+
+    /// Bound transient training samples to a byte budget.
+    pub(crate) fn with_sample_budget(mut self, bytes: u64) -> Self {
+        self.sample_budget_bytes = bytes;
+        self
     }
 
     /// Read typed rows through the same encoding the writer used.
@@ -171,7 +180,20 @@ impl IvfIndex {
         // Reservoir sampling: uniform random sample of up to `sample_limit`
         // slots, matching pgvector's sampling strategy. This is unbiased
         // regardless of slot distribution and uses O(sample_limit) memory.
-        let sample_limit = config.sample_limit.max(1);
+        let sample_slots_budget = {
+            let bytes_per_vector = (params.dim.max(1) as u64).saturating_mul(4);
+            let spherical_factor = if matches!(
+                params.metric,
+                DistanceMetric::Cosine | DistanceMetric::Dot
+            ) {
+                2u64
+            } else {
+                1u64
+            };
+            (params.sample_budget_bytes / bytes_per_vector.saturating_mul(spherical_factor))
+                .max(1) as usize
+        };
+        let sample_limit = config.sample_limit.max(1).min(sample_slots_budget);
         let slots = params.slots;
         let collection = params.collection;
         let sample_slots: Vec<u32> = if slots.len() <= sample_limit {

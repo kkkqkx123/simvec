@@ -228,6 +228,13 @@ impl MetricsSnapshot {
             &mut out,
             prefix,
             labels,
+            "quota_soft_degraded",
+            self.quota_soft_degraded,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
             "quota_hard_rejects",
             self.quota_hard_rejects,
         );

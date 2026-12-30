@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::error::{Result, VectorSearchError};
 use crate::filter;
@@ -79,16 +80,67 @@ impl KindStore {
     /// payload and WAL bytes without taking the point lock.
     pub fn quota_used_bytes(&self) -> u64 {
         let (vectors, postings) = self.storage_bytes();
+        let postings_heap = self.postings.load().heap_bytes();
         vectors
             .saturating_add(postings)
+            .saturating_add(postings_heap)
             .saturating_add(self.payload_bytes())
             .saturating_add(self.wal.appended_bytes())
             .saturating_add(self.wal.blob_bytes())
     }
 
-    /// Conservative per-point growth for the quota projection.
+    /// Whether the collection's admission estimate has crossed its optional
+    /// soft byte quota.
+    pub fn quota_soft_exceeded(&self) -> bool {
+        self.soft_bytes
+            .is_some_and(|soft| self.quota_used_bytes() > soft)
+    }
+
+    /// Bind the engine-wide admission account.
+    pub(crate) fn bind_memory_account(&self, account: Arc<crate::engine::memory::MemoryAccount>) {
+        *self.memory_account.write() = Some(account);
+    }
+
+    pub(crate) fn memory_account(
+        &self,
+    ) -> Option<Arc<crate::engine::memory::MemoryAccount>> {
+        self.memory_account.read().clone()
+    }
+
+    /// Reserve write growth against the engine budget before the WAL append.
+    pub(crate) fn reserve_engine_budget(
+        &self,
+        projected: u64,
+    ) -> Result<Option<crate::engine::memory::MemoryReservation>> {
+        let Some(account) = self.memory_account() else {
+            return Ok(None);
+        };
+        let current = self.quota_used_bytes();
+        account
+            .try_reserve_write(&self.name, current, projected)
+            .map(Some)
+    }
+
+    /// Publish the collection's current estimate after space was reclaimed.
+    pub(crate) fn reconcile_engine_budget(&self) {
+        if let Some(account) = self.memory_account() {
+            account.reconcile(&self.name, self.quota_used_bytes());
+        }
+    }
+
+    /// Conservative per-point growth for the quota projection: dtype-aware
+    /// vector bytes, multiplied by the multi sub-vector cap when applicable,
+    /// plus a fixed directory and payload overhead.
     pub(crate) fn quota_per_point_bytes(&self) -> u64 {
-        (self.dim as u64 * 4).saturating_add(1024).max(1024)
+        let vectors = if self.kind == crate::types::VectorKind::Multi {
+            self.dtype.bytes_per_vector(self.dim) as u64
+                * self.max_vectors_per_point.max(1) as u64
+        } else if self.kind == crate::types::VectorKind::Dense {
+            self.dtype.bytes_per_vector(self.dim) as u64
+        } else {
+            0
+        };
+        vectors.saturating_add(1024).max(1024)
     }
 
     /// Enforce the byte quota pair. Hard overuse fails with
@@ -217,6 +269,10 @@ impl KindStore {
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchResult>> {
         query.validate_nonempty()?;
         query.validate_thresholds()?;
+        self.storage.validate_query_window(
+            query.offset.unwrap_or(0),
+            query.effective_limit(),
+        )?;
         let started = std::time::Instant::now();
         let (space, data) = query.single_target()?;
         if space != crate::types::DEFAULT_VECTOR_NAME {
@@ -494,6 +550,7 @@ impl KindStore {
         with_payload: Option<bool>,
         with_vector: Option<bool>,
     ) -> Result<(Vec<VectorPoint>, Option<PointId>)> {
+        self.storage.validate_query_window(0, limit)?;
         let inner = self.inner.lock();
         let start_slot = match offset {
             Some(cursor) => inner

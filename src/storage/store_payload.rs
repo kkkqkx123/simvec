@@ -32,6 +32,20 @@ impl CollectionStore {
     }
 
     pub(super) fn validate_json_bytes(&self, json: &[u8]) -> Result<()> {
+        if let Some(max) = self.storage.max_payload_bytes {
+            if json.len() as u64 > max {
+                return Err(VectorSearchError::InvalidConfig(format!(
+                    "payload size {} exceeds max_payload_bytes {max}",
+                    json.len()
+                )));
+            }
+        }
+        self.validate_json_page_fit(json)
+    }
+
+    /// Check that an encoded value fits in one payload page (the dense page
+    /// ceiling), irrespective of the optional `max_payload_bytes` cap.
+    fn validate_json_page_fit(&self, json: &[u8]) -> Result<()> {
         let data = self.data_arc();
         let ps_guard = data.payload_store.load();
         let Some(ps) = ps_guard.as_ref().as_ref() else {
@@ -106,6 +120,14 @@ impl CollectionStore {
                 };
                 if let Some(payload) = next.as_ref() {
                     let bytes = serde_json::to_vec(payload)?;
+                    if let Some(max) = self.storage.max_payload_bytes {
+                        if bytes.len() as u64 > max {
+                            return Err(VectorSearchError::InvalidConfig(format!(
+                                "payload size {} exceeds max_payload_bytes {max}",
+                                bytes.len()
+                            )));
+                        }
+                    }
                     ps.validate_json_bytes(&bytes)?;
                 }
                 working.insert(id, next);

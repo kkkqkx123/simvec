@@ -160,6 +160,34 @@ impl SpaceHandle {
         }
     }
 
+    /// Bind the engine-wide memory account to the underlying store.
+    pub(crate) fn bind_memory_account(&self, account: Arc<memory::MemoryAccount>) {
+        match self {
+            Self::Dense(store) => store.bind_memory_account(account),
+            Self::Named(store) => store.bind_memory_account(account),
+            Self::Kind(store) => store.bind_memory_account(account),
+        }
+    }
+
+    /// Conservative admission estimate for this collection.
+    pub(crate) fn quota_used_bytes(&self) -> u64 {
+        match self {
+            Self::Dense(store) => store.quota_used_bytes(),
+            Self::Named(store) => store.quota_used_bytes(),
+            Self::Kind(store) => store.quota_used_bytes(),
+        }
+    }
+
+    /// Publish the collection's current estimate to the engine account after
+    /// space was reclaimed.
+    pub(crate) fn reconcile_memory_budget(&self) {
+        match self {
+            Self::Dense(store) => store.reconcile_engine_budget(),
+            Self::Named(store) => store.reconcile_engine_budget(),
+            Self::Kind(store) => store.reconcile_engine_budget(),
+        }
+    }
+
     /// Directory backing the collection, independent of store kind.
     pub fn dir(&self) -> &std::path::Path {
         match self {
@@ -195,6 +223,9 @@ pub struct LocalVectorEngine {
     /// Engine-level storage tuning applied to every collection this engine
     /// opens or creates.
     storage: StorageConfig,
+    /// Engine-wide admission budget over every collection's estimate plus
+    /// in-flight reservations. `None` when no budget is configured.
+    memory_account: Arc<memory::MemoryAccount>,
     /// Applied to IVF collections created without an explicit IVF config.
     default_ivf: RwLock<Option<IvfConfig>>,
     /// Applied to HNSW collections created without an explicit HNSW config.
@@ -264,6 +295,8 @@ impl Drop for LocalVectorEngine {
 /// Background maintenance loop: executes scheduled builds and, on each idle
 /// tick, sweeps collections for post-compaction rebuilds, drift-triggered
 /// rebuilds and exact-scan-to-IVF promotion.
+pub(crate) mod memory;
+
 #[cfg(test)]
 #[path = "engine/tests.rs"]
 mod tests;

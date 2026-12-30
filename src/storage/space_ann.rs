@@ -239,10 +239,24 @@ impl SpaceAnn {
     /// slots; `access` resolves them. The graph is published atomically only
     /// after its topology is durable. Returns whether topology was rebuilt;
     /// a current graph that only persists topology or codes reports false.
+    #[cfg(test)]
     pub(crate) fn rebuild_from_access(
         &self,
         slots: &[u32],
         access: &dyn VectorAccess,
+    ) -> Result<bool> {
+        self.rebuild_from_access_with_budget(
+            slots,
+            access,
+            crate::storage::build_budget::BUILD_SAMPLE_BUDGET_BYTES,
+        )
+    }
+
+    pub(crate) fn rebuild_from_access_with_budget(
+        &self,
+        slots: &[u32],
+        access: &dyn VectorAccess,
+        sample_budget_bytes: u64,
     ) -> Result<bool> {
         if slots.is_empty() {
             self.index.store(Arc::new(None));
@@ -270,7 +284,7 @@ impl SpaceAnn {
             if persisted_hash != rows_hash {
                 self.save_topology(rows_hash, slots.len() as u64)?;
             }
-            self.rebuild_quant_if_needed(slots, access)?;
+            self.rebuild_quant_if_needed(slots, access, sample_budget_bytes)?;
             return Ok(false);
         }
         #[cfg(test)]
@@ -295,7 +309,7 @@ impl SpaceAnn {
         // The graph was just rebuilt from the authoritative rows, so the codes
         // are rebuilt in the same pass: a traversal over a fresh graph with
         // stale codes would silently lose recall.
-        self.rebuild_quant_if_needed(slots, access)?;
+        self.rebuild_quant_if_needed(slots, access, sample_budget_bytes)?;
         Ok(true)
     }
 
@@ -305,14 +319,19 @@ impl SpaceAnn {
     /// Called from a checkpoint only, where the slot set is stable and the
     /// full encode pass is affordable; the write path keeps codes current one
     /// slot at a time in [`SpaceAnn::insert_point`].
-    fn rebuild_quant_if_needed(&self, slots: &[u32], access: &dyn VectorAccess) -> Result<()> {
+    fn rebuild_quant_if_needed(
+        &self,
+        slots: &[u32],
+        access: &dyn VectorAccess,
+        sample_budget_bytes: u64,
+    ) -> Result<()> {
         let Some(quant) = self.quant.as_ref() else {
             return Ok(());
         };
         if quant.covers(slots.len() as u64) {
             return Ok(());
         }
-        quant.rebuild(slots, access)
+        quant.rebuild(slots, access, sample_budget_bytes)
     }
 
     /// Migrate the published graph onto `slots` — the *new* generation's live

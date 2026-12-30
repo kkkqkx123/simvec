@@ -23,8 +23,8 @@ const CONVERGENCE_TOL: f32 = 1e-3;
 /// Maximum number of iterations for k-means convergence.
 const MAX_ITER: u32 = 500;
 
-/// Fallback to Lloyd's when n * k exceeds this threshold (Elkan's memory).
-const ELKAN_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+/// Byte limit for Elkan's bound matrix plus one assignment temporary.
+const ELKAN_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Deterministic xorshift64* generator (no external dependency).
 pub(crate) struct XorShift(u64);
@@ -320,8 +320,14 @@ pub(crate) fn train(
     let mut centroids = kmeans_pp_init(effective_metric, &effective_sample, k, &mut rng);
     let mut labels = vec![0u32; sample.len()];
 
-    // Determine whether to use Elkan's or Lloyd's.
-    let use_elkan = k * sample.len() <= ELKAN_MEMORY_LIMIT;
+    // Determine whether to use Elkan's or Lloyd's. Elkan holds an n x k
+    // lower-bound matrix plus a worst-case temporary of the same size per
+    // assignment round.
+    let use_elkan = sample
+        .len()
+        .checked_mul(k)
+        .and_then(|cells| cells.checked_mul(2 * std::mem::size_of::<f32>()))
+        .is_some_and(|bytes| bytes <= ELKAN_MEMORY_LIMIT_BYTES);
 
     if use_elkan {
         // Initial assignment to set up Elkan bounds.

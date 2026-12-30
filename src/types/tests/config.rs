@@ -248,14 +248,6 @@ fn test_sparse_threshold_and_memory_roundtrip() {
 }
 
 #[test]
-fn test_dense_pinned_memory_rejected() {
-    let space = VectorSpaceConfig::dense(8, DistanceMetric::Cosine).with_memory(Memory::Pinned);
-    let cfg =
-        CollectionConfig::with_named(std::collections::BTreeMap::from([("d".to_string(), space)]));
-    assert!(cfg.validate_kind().is_err());
-}
-
-#[test]
 fn test_binary_quantization_roundtrip() {
     let cfg = QuantizationConfig::binary().with_memory(Memory::Cached);
     assert_eq!(cfg.memory_placement(), Some(Memory::Cached));
@@ -268,7 +260,6 @@ fn test_binary_quantization_roundtrip() {
 fn test_memory_populate_on_open() {
     assert!(!Memory::Cold.populate_on_open());
     assert!(Memory::Cached.populate_on_open());
-    assert!(Memory::Pinned.populate_on_open());
 }
 
 #[test]
@@ -431,4 +422,62 @@ fn test_tier_update_rejects_sparse_multi_and_named_misuse() {
         VectorSpaceConfig::dense(8, DistanceMetric::Cosine),
     );
     assert!(bad.validate_tier_update(&current).is_err());
+}
+
+#[test]
+fn test_storage_config_memory_and_query_caps_validate() {
+    let mut cfg = StorageConfig::default();
+    assert!(cfg.memory_budget_bytes.is_none());
+    assert!(cfg.max_query_limit.is_none());
+    assert!(cfg.max_query_ef_search.is_none());
+    assert!(cfg.max_payload_bytes.is_none());
+    assert!(cfg.validate().is_ok());
+
+    for bad in [
+        StorageConfig {
+            memory_budget_bytes: Some(0),
+            ..StorageConfig::default()
+        },
+        StorageConfig {
+            max_query_limit: Some(0),
+            ..StorageConfig::default()
+        },
+        StorageConfig {
+            max_query_ef_search: Some(0),
+            ..StorageConfig::default()
+        },
+        StorageConfig {
+            max_payload_bytes: Some(0),
+            ..StorageConfig::default()
+        },
+    ] {
+        assert!(matches!(
+            bad.validate(),
+            Err(VectorSearchError::InvalidConfig(_))
+        ));
+    }
+
+    cfg.max_query_limit = Some(10);
+    assert!(cfg.validate_query_window(3, 7).is_ok());
+    assert!(cfg.validate_query_window(4, 7).is_err());
+    cfg.max_query_ef_search = Some(32);
+    assert_eq!(cfg.cap_ef_search(64), 32);
+    assert_eq!(cfg.cap_ef_search(8), 8);
+}
+
+#[test]
+fn test_max_points_zero_rejected_by_quota_validation() {
+    let mut cfg = CollectionConfig::new(8, DistanceMetric::Cosine);
+    cfg.max_points = Some(0);
+    assert!(matches!(
+        cfg.validate_quota(),
+        Err(VectorSearchError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn test_memory_default_is_cold() {
+    assert_eq!(Memory::default(), Memory::Cold);
+    assert!(Memory::Cached.populate_on_open());
+    assert!(!Memory::Cold.populate_on_open());
 }

@@ -63,13 +63,16 @@ impl LocalVectorEngine {
 
     /// Manually compact a collection (remove tombstoned slots).
     pub fn compact_collection(&self, collection: &str) -> Result<u64> {
-        if let Some(named) = self.named_store(collection)? {
-            return named.compact();
-        }
-        if let Some(kind) = self.kind_store(collection)? {
-            return kind.compact();
-        }
-        self.store(collection)?.compact()
+        let handle = self.require_handle(collection)?;
+        let live = if let Some(named) = handle.as_named() {
+            named.compact()?
+        } else if let Some(kind) = handle.as_kind() {
+            kind.compact()?
+        } else {
+            handle.as_dense().expect("dense handle").compact()?
+        };
+        handle.reconcile_memory_budget();
+        Ok(live)
     }
 
     /// Drain slots waiting in the HNSW pending queue into the published
@@ -202,6 +205,10 @@ impl LocalVectorEngine {
             maintenance_error_count,
             maintenance_last_error_unix_ms,
             disk: read_disk_usage(&self.root_dir),
+            memory_budget_bytes: self.memory_account.budget(),
+            memory_used_bytes: self.memory_account.used(),
+            memory_reserved_bytes: self.memory_account.reserved(),
+            memory_over_budget: self.memory_account.over_budget(),
         }
     }
 

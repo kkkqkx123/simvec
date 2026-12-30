@@ -156,7 +156,12 @@ impl SpaceQuant {
 
     /// Encode the current live rows from the authoritative column. Used at a
     /// checkpoint when the codes are missing or no longer cover the rows.
-    pub(crate) fn rebuild(&self, slots: &[u32], access: &dyn VectorAccess) -> Result<()> {
+    pub(crate) fn rebuild(
+        &self,
+        slots: &[u32],
+        access: &dyn VectorAccess,
+        sample_budget_bytes: u64,
+    ) -> Result<()> {
         let stopped = std::sync::atomic::AtomicBool::new(false);
         // Cover the highest slot before encoding: the code file is allocated
         // by capacity, and a fresh space starts at zero.
@@ -169,8 +174,13 @@ impl SpaceQuant {
         // Mark unusable before touching the file: a crash mid-build leaves a
         // partial file, and `is_ready` gates every read of it.
         self.covered_rows.store(u64::MAX, Ordering::Release);
-        self.store
-            .rebuild_from_access(slots, access, self.dim, &stopped)?;
+        self.store.rebuild_from_access(
+            slots,
+            access,
+            self.dim,
+            &stopped,
+            sample_budget_bytes,
+        )?;
         self.covered_rows
             .store(slots.len() as u64, Ordering::Release);
         Ok(())
@@ -281,7 +291,13 @@ mod tests {
         let quant =
             SpaceQuant::create(&gen, "v", DIM, DistanceMetric::Euclid, &config, 32).unwrap();
         assert!(!quant.covers(20));
-        quant.rebuild(&slots, &access).unwrap();
+        quant
+            .rebuild(
+                &slots,
+                &access,
+                crate::storage::build_budget::BUILD_SAMPLE_BUDGET_BYTES,
+            )
+            .unwrap();
         assert!(quant.is_ready());
         assert!(quant.covers(20));
         assert_eq!(quant.state(), "ready");
@@ -322,7 +338,13 @@ mod tests {
         let slots: Vec<u32> = owned.iter().map(|(slot, _)| *slot).collect();
         let config = QuantizationConfig::binary();
         let quant = SpaceQuant::create(&gen, "v", DIM, DistanceMetric::Cosine, &config, 8).unwrap();
-        quant.rebuild(&slots, &access).unwrap();
+        quant
+            .rebuild(
+                &slots,
+                &access,
+                crate::storage::build_budget::BUILD_SAMPLE_BUDGET_BYTES,
+            )
+            .unwrap();
         assert!(quant.is_ready());
 
         // A truncated code file must degrade to "no codes" instead of failing.

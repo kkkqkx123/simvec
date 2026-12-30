@@ -155,6 +155,7 @@ pub struct Metrics {
     /// Windowed checkpoint latency over the trailing window.
     checkpoint_window: WindowedHistogram,
     quota_soft_hits: AtomicU64,
+    quota_soft_degraded: AtomicU64,
     quota_hard_rejects: AtomicU64,
 
     /// WAL batch flushes. Paired with `wal_txns_flushed` this is the group
@@ -232,6 +233,7 @@ impl Default for Metrics {
             checkpoint_latency: PowerLatencyHistogram::new(),
             checkpoint_window: WindowedHistogram::new(window_ms_from_env()),
             quota_soft_hits: AtomicU64::new(0),
+            quota_soft_degraded: AtomicU64::new(0),
             quota_hard_rejects: AtomicU64::new(0),
             wal_flushes: AtomicU64::new(0),
             wal_txns_flushed: AtomicU64::new(0),
@@ -525,6 +527,12 @@ impl Metrics {
         self.quota_soft_hits.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record one automatic bulk maintenance job skipped due to the soft
+    /// byte quota.
+    pub fn record_quota_soft_degraded(&self) {
+        self.quota_soft_degraded.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record one hard quota rejection (growth refused).
     pub fn record_quota_hard_reject(&self) {
         self.quota_hard_rejects.fetch_add(1, Ordering::Relaxed);
@@ -631,6 +639,7 @@ impl Metrics {
             checkpoint: self.checkpoint_latency.summary(),
             checkpoint_window: self.checkpoint_window.summary(),
             quota_soft_hits: self.quota_soft_hits.load(Ordering::Relaxed),
+            quota_soft_degraded: self.quota_soft_degraded.load(Ordering::Relaxed),
             quota_hard_rejects: self.quota_hard_rejects.load(Ordering::Relaxed),
 
             wal_flushes: self.wal_flushes.load(Ordering::Relaxed),
@@ -700,6 +709,7 @@ impl Metrics {
             &self.compaction_space_rejections,
             &self.checkpoints,
             &self.quota_soft_hits,
+            &self.quota_soft_degraded,
             &self.quota_hard_rejects,
             &self.wal_flushes,
             &self.wal_txns_flushed,

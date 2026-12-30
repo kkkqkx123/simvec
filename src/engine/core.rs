@@ -109,6 +109,13 @@ impl LocalVectorEngine {
     ) -> Self {
         let (priority_tx, priority_rx) = mpsc::channel::<MaintenanceJob>();
         let (bulk_tx, bulk_rx) = mpsc::channel::<MaintenanceJob>();
+        let memory_account = Arc::new(super::memory::MemoryAccount::new(
+            storage.memory_budget_bytes,
+        ));
+        for (name, handle) in stores.iter() {
+            handle.bind_memory_account(Arc::clone(&memory_account));
+            memory_account.register(name, handle.quota_used_bytes());
+        }
         let stores = Arc::new(RwLock::new(stores));
         let in_flight = Arc::new(Mutex::new(HashSet::new()));
         // Running-per-collection guard: the queue dedup set covers
@@ -217,6 +224,7 @@ impl LocalVectorEngine {
             root_lock,
             stores,
             storage,
+            memory_account,
             default_ivf: RwLock::new(None),
             default_hnsw: RwLock::new(None),
             default_quantization: RwLock::new(None),
@@ -339,9 +347,7 @@ impl LocalVectorEngine {
                 &config.index,
                 &self.storage,
             )?;
-            self.stores
-                .write()
-                .insert(name.to_string(), SpaceHandle::Named(store));
+            self.insert_collection_handle(name, SpaceHandle::Named(store));
             return Ok(());
         }
         let mut effective = config;
@@ -378,16 +384,21 @@ impl LocalVectorEngine {
             effective.quantization_config = None;
             let store =
                 crate::kind_store::KindStore::create(&dir, name, &effective, &self.storage)?;
-            self.stores
-                .write()
-                .insert(name.to_string(), SpaceHandle::Kind(store));
+            self.insert_collection_handle(name, SpaceHandle::Kind(store));
             return Ok(());
         }
         let store = CollectionStore::create_with_storage(&dir, name, &effective, &self.storage)?;
-        self.stores
-            .write()
-            .insert(name.to_string(), SpaceHandle::Dense(store));
+        self.insert_collection_handle(name, SpaceHandle::Dense(store));
         Ok(())
+    }
+
+    /// Bind the engine account, register the initial estimate and publish a
+    /// newly created collection handle.
+    pub(super) fn insert_collection_handle(&self, name: &str, handle: SpaceHandle) {
+        handle.bind_memory_account(Arc::clone(&self.memory_account));
+        self.memory_account
+            .register(name, handle.quota_used_bytes());
+        self.stores.write().insert(name.to_string(), handle);
     }
 
     /// Drop a collection and delete its directory. Destructive: all points and
@@ -406,7 +417,10 @@ impl LocalVectorEngine {
         let dir = {
             let mut stores = self.stores.write();
             match stores.remove(name) {
-                Some(handle) => handle.dir().to_path_buf(),
+                Some(handle) => {
+                    self.memory_account.unregister(name);
+                    handle.dir().to_path_buf()
+                }
                 None => self.root_dir.join(name),
             }
         };
@@ -749,7 +763,7 @@ impl LocalVectorEngine {
                 *space = old.with_memory(memory);
             }
         }
-        let used = store.memory_estimate();
+        let used = store.quota_used_bytes();
         let soft_hit = meta.soft_bytes.is_some_and(|soft| used > soft);
         let poisoned = store.is_poisoned();
         Ok(CollectionInfo {

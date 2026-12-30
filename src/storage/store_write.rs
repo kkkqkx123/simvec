@@ -91,38 +91,53 @@ impl CollectionStore {
         // could never let that pass finish.
         let permit = self.queue.begin_write();
         let enqueued = std::time::Instant::now();
-        let completion = {
+        let (completion, reservation, collection) = {
             let mut inner = self.inner.write();
             validate_admission_locked(&inner, ops)?;
             let fresh = ops
                 .iter()
                 .filter(|op| matches!(op, WalRecord::Upsert { .. }))
                 .count() as u64;
+            let payload_bytes: u64 = ops
+                .iter()
+                .map(|op| match op {
+                    WalRecord::Upsert { point } => {
+                        point.payload.as_ref().map_or(0, |s| s.len() as u64)
+                    }
+                    WalRecord::SetPayload { payload, .. } => {
+                        payload.as_ref().map_or(0, |s| s.len() as u64)
+                    }
+                    WalRecord::SetPayloadField { value, .. } => value.len() as u64,
+                    _ => 0,
+                })
+                .sum();
             if fresh > 0 {
-                let payload_bytes: u64 = ops
-                    .iter()
-                    .map(|op| match op {
-                        WalRecord::Upsert { point } => {
-                            point.payload.as_ref().map_or(0, |s| s.len() as u64)
-                        }
-                        WalRecord::SetPayload { payload, .. } => {
-                            payload.as_ref().map_or(0, |s| s.len() as u64)
-                        }
-                        WalRecord::SetPayloadField { value, .. } => value.len() as u64,
-                        _ => 0,
-                    })
-                    .sum();
                 self.check_byte_quota_locked(&inner, fresh, payload_bytes)?;
             }
+            let reservation =
+                self.reserve_engine_budget_locked(&inner, fresh, payload_bytes)?;
             self.reserve_slots_locked(&mut inner, ops);
             // The id reservations and the queue position are fixed in this
             // one critical section: together they are the log order. The
             // worker assigns LSNs and slot numbers later, in that same order.
-            CommitQueue::enqueue(&self.queue, &self.self_weak, ops.to_vec())?
+            let completion = CommitQueue::enqueue(&self.queue, &self.self_weak, ops.to_vec())?;
+            (completion, reservation, inner.meta.collection.clone())
         };
         drop(permit);
         let outcome = completion.wait(timeout_for_ops(ops.len()));
         self.metrics.record_apply_wait(enqueued.elapsed());
+        match &outcome {
+            Ok(()) => {
+                if let Some(reservation) = reservation {
+                    reservation.commit(&collection, self.quota_used_bytes());
+                }
+            }
+            Err(_) => {
+                if let Some(reservation) = reservation {
+                    reservation.release();
+                }
+            }
+        }
         outcome
     }
 

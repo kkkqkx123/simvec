@@ -32,7 +32,7 @@ simvec [OPTIONS] <engine-dir> [command]
 --init <script>      先执行启动文件（默认 ~/.simvecrc，存在才跑）
 --no-init            跳过默认启动文件
 --history <path>     覆盖交互历史文件
---storage <json>     引擎级 StorageConfig（WAL/checkpoint/payload 压缩/维护线程池）
+--storage <json>     引擎级 StorageConfig（WAL/checkpoint/payload 压缩/维护线程池/内存预算/查询与载荷上限）
 --storage-file <p>   从 JSON 文件读取 StorageConfig
 --mode <name>        结果渲染：json|pretty|jsonl|csv|table|raw|agent
 --max-rows <n>       数组结果截断到 n 条数据行（off/0/-1 = 无限）

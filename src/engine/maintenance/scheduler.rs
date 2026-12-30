@@ -40,6 +40,15 @@ pub(super) fn run_job(
         MaintenanceJob::Build(name) => {
             let store = stores.read().get(&name).and_then(|h| h.as_dense().cloned());
             if let Some(store) = store {
+                if store.quota_soft_exceeded() {
+                    store.metrics().record_quota_soft_degraded();
+                    tracing::info!(
+                        collection = %name,
+                        "soft byte quota exceeded; skipping automatic index build"
+                    );
+                    finish_job(in_flight, executing, &MaintenanceJob::Build(name));
+                    return;
+                }
                 match store.build_index() {
                     Ok(published) => {
                         tracing::debug!(collection = %name, published, "maintenance build done")
@@ -67,6 +76,32 @@ pub(super) fn run_job(
             // staging→publish→poison→switch→truncate sequence as the
             // manual `compact_collection` path, under the same commit gate.
             let handle = stores.read().get(&name).cloned();
+            let soft = match &handle {
+                Some(SpaceHandle::Dense(store)) => {
+                    store.quota_soft_exceeded().then(|| {
+                        store.metrics().record_quota_soft_degraded();
+                    })
+                }
+                Some(SpaceHandle::Named(store)) => {
+                    store.quota_soft_exceeded().then(|| {
+                        store.metrics().record_quota_soft_degraded();
+                    })
+                }
+                Some(SpaceHandle::Kind(store)) => {
+                    store.quota_soft_exceeded().then(|| {
+                        store.metrics().record_quota_soft_degraded();
+                    })
+                }
+                None => None,
+            };
+            if soft.is_some() {
+                tracing::info!(
+                    collection = %name,
+                    "soft byte quota exceeded; skipping automatic compaction"
+                );
+                finish_job(in_flight, executing, &MaintenanceJob::Compact(name));
+                return;
+            }
             let result = match handle {
                 Some(SpaceHandle::Dense(store)) => store.compact(),
                 Some(SpaceHandle::Named(store)) => store.compact(),
@@ -78,6 +113,9 @@ pub(super) fn run_job(
             };
             match result {
                 Ok(live) => {
+                    if let Some(handle) = stores.read().get(&name) {
+                        handle.reconcile_memory_budget();
+                    }
                     LocalVectorEngine::clear_space_maintenance_error(stores, &name);
                     tracing::debug!(collection = %name, live, "maintenance compaction done")
                 }
@@ -106,6 +144,9 @@ pub(super) fn run_job(
             };
             match outcome {
                 Ok(live) => {
+                    if let Some(handle) = stores.read().get(&name) {
+                        handle.reconcile_memory_budget();
+                    }
                     LocalVectorEngine::clear_space_maintenance_error(stores, &name);
                     tracing::debug!(collection = %name, live, "maintenance wal checkpoint done")
                 }

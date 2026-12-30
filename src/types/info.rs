@@ -382,6 +382,20 @@ pub struct ProcessMetrics {
     /// elsewhere, incl. wasm and Windows).
     #[serde(default)]
     pub disk: Option<DiskUsage>,
+    /// Configured engine-wide memory budget in bytes, `None` when unbounded.
+    #[serde(default)]
+    pub memory_budget_bytes: Option<u64>,
+    /// Sum of per-collection admission estimates charged to the engine
+    /// account.
+    #[serde(default)]
+    pub memory_used_bytes: u64,
+    /// Bytes temporarily reserved by in-flight writes and builds.
+    #[serde(default)]
+    pub memory_reserved_bytes: u64,
+    /// Whether committed usage plus reservations exceeds the configured
+    /// budget.
+    #[serde(default)]
+    pub memory_over_budget: bool,
 }
 
 impl MaintenanceStatus {
@@ -506,6 +520,20 @@ impl ProcessMetrics {
             gauge(&mut out, "disk_avail_bytes", disk.avail_bytes as f64);
             gauge(&mut out, "disk_used_ratio", disk.used_ratio);
         }
+        if let Some(budget) = self.memory_budget_bytes {
+            gauge(&mut out, "memory_budget_bytes", budget as f64);
+        }
+        gauge(&mut out, "memory_used_bytes", self.memory_used_bytes as f64);
+        gauge(
+            &mut out,
+            "memory_reserved_bytes",
+            self.memory_reserved_bytes as f64,
+        );
+        gauge(
+            &mut out,
+            "memory_over_budget",
+            if self.memory_over_budget { 1.0 } else { 0.0 },
+        );
         out.push_str("# EOF\n");
         out
     }

@@ -149,6 +149,9 @@ pub struct MetricsSnapshot {
     pub checkpoint_window: WindowedSummary,
     /// Soft quota crossings observed (writes still succeeded).
     pub quota_soft_hits: u64,
+    /// Automatic bulk maintenance jobs skipped because the soft byte quota
+    /// was crossed.
+    pub quota_soft_degraded: u64,
     /// Hard quota rejections observed (growth refused).
     pub quota_hard_rejects: u64,
 

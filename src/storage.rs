@@ -38,6 +38,7 @@ mod data_files;
 mod directory;
 pub(crate) mod fault;
 mod filter_bitmap;
+pub(crate) mod build_budget;
 pub(crate) mod generation;
 mod id_map;
 mod index_lifecycle;
@@ -168,6 +169,8 @@ pub struct CollectionStore {
     /// Engine-level storage tuning this collection was opened with. Sourced
     /// from [`StorageConfig`]; never persisted per collection.
     storage: StorageConfig,
+    /// Engine-wide admission account, bound by the owning engine.
+    memory_account: RwLock<Option<Arc<crate::engine::memory::MemoryAccount>>>,
     inner: RwLock<StoreInner>,
     wal: Wal,
     /// Live WAL acknowledge pins. Snapshots and copies pin the log before
@@ -438,7 +441,7 @@ impl CollectionStore {
 
     /// Durable segment water marks and the last maintenance failure.
     pub fn maintenance_status(&self) -> crate::types::MaintenanceStatus {
-        let quota_used = self.memory_estimate();
+        let quota_used = self.quota_used_bytes();
         let inner = self.inner.read();
         let error = self.maintenance_error();
         let segment_slots = inner.meta.segment_slots;
@@ -558,6 +561,19 @@ impl CollectionStore {
     /// an open-time stall. Graph files stay heap-resident by construction
     /// and need no warming here.
     pub(crate) fn prefetch_if_cached(&self) {
+        if self.quota_soft_exceeded()
+            || self
+                .storage
+                .memory_budget_bytes
+                .is_some_and(|budget| self.quota_used_bytes() > budget)
+        {
+            let collection = self.inner.read().meta.collection.clone();
+            tracing::info!(
+                collection = %collection,
+                "soft quota or engine budget exceeded; skipping page-cache warming"
+            );
+            return;
+        }
         let (vector_cached, quant_cached) = {
             let inner = self.inner.read();
             let vector_cached = inner

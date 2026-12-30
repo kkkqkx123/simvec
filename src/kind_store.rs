@@ -136,6 +136,8 @@ pub struct KindStore {
     wal: Wal,
     /// Engine-level storage tuning this collection was opened with.
     storage: StorageConfig,
+    /// Engine-wide admission account, bound by the owning engine.
+    memory_account: RwLock<Option<Arc<crate::engine::memory::MemoryAccount>>>,
     /// Admission cap enforced before any mutation is logged.
     max_points: Option<u64>,
     /// Soft byte quota (warn only).

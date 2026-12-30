@@ -159,11 +159,6 @@ impl CollectionConfig {
                             *vector_size
                         )));
                     }
-                    if let Some(memory) = space.memory() {
-                        validate_dense_vector_memory(&memory).map_err(|e| {
-                            VectorSearchError::InvalidConfig(format!("space {name:?}: {e}"))
-                        })?;
-                    }
                     if let Some(multi) = multi_config {
                         if multi.max_vectors_per_point == 0 {
                             return Err(VectorSearchError::InvalidConfig(format!(
@@ -438,6 +433,11 @@ impl CollectionConfig {
     /// Validate the byte quota pair. Shared by every store creation path
     /// so dense, named, kind and memory engines reject the same bad pair.
     pub fn validate_quota(&self) -> Result<()> {
+        if self.max_points == Some(0) {
+            return Err(VectorSearchError::InvalidConfig(
+                "max_points must be >= 1 when set".to_string(),
+            ));
+        }
         if self.soft_bytes.is_some_and(|v| v == 0) {
             return Err(VectorSearchError::InvalidConfig(
                 "soft_bytes must be >= 1 when set".to_string(),

@@ -36,6 +36,10 @@ impl NamedStore {
     ) -> Result<Vec<SearchResult>> {
         query.validate_nonempty()?;
         query.validate_thresholds()?;
+        self.storage.validate_query_window(
+            query.offset.unwrap_or(0),
+            query.effective_limit(),
+        )?;
         if query.vectors.len() > 1 {
             return self.search_fused(query, sink, record_metrics);
         }
@@ -212,11 +216,14 @@ impl NamedStore {
                     let mut ef = query
                         .hnsw_ef()
                         .unwrap_or_else(|| (limit.saturating_mul(8)).clamp(32, 512));
+                    ef = self.storage.cap_ef_search(ef);
                     let mut k = limit.saturating_mul(4).max(ef);
                     // A honored oversampling widens the probe the same way
                     // dense collections do; rescoring stays exact because
                     // probe scores are discarded below.
-                    ef = ef.saturating_mul(quant_oversample);
+                    ef = self
+                        .storage
+                        .cap_ef_search(ef.saturating_mul(quant_oversample));
                     let mut hits: Vec<(f32, u32)> = Vec::new();
                     let mut rounds = 0usize;
                     let mut kept = 0usize;
@@ -251,7 +258,7 @@ impl NamedStore {
                             break;
                         }
                         rounds += 1;
-                        ef = ef.saturating_mul(2);
+                        ef = self.storage.cap_ef_search(ef.saturating_mul(2));
                         k = k.saturating_mul(2).max(needed.saturating_add(ef));
                     }
                     if rounds > 0 {

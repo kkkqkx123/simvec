@@ -214,6 +214,7 @@ impl CollectionStore {
             generation: RwLock::new(generation),
             files,
             storage: storage.clone(),
+            memory_account: RwLock::new(None),
             self_weak: weak.clone(),
             inner: RwLock::new(StoreInner {
                 meta,
@@ -387,6 +388,7 @@ impl CollectionStore {
             generation: RwLock::new(generation),
             files: ArcSwap::from(files),
             storage: storage.clone(),
+            memory_account: RwLock::new(None),
             self_weak: weak.clone(),
             inner: RwLock::new(StoreInner {
                 ivf_config: match &meta.index {

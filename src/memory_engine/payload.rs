@@ -14,11 +14,26 @@ impl MemoryEngine {
         payload: Payload,
     ) -> Result<()> {
         self.with_collection_mut(collection, |c| {
+            let old = c
+                .points
+                .get(point_id)
+                .ok_or_else(|| VectorSearchError::InvalidPointId(point_id.to_string()))?;
+            let old_bytes = super::serialized_payload_bytes(old.payload.as_ref());
+            let new_bytes = super::serialized_payload_bytes(Some(&payload));
+            let projected = c
+                .quota_used_bytes()
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            c.check_byte_quota(collection, projected)?;
             let point = c
                 .points
                 .get_mut(point_id)
                 .ok_or_else(|| VectorSearchError::InvalidPointId(point_id.to_string()))?;
             point.payload = Some(payload);
+            c.payload_bytes = c
+                .payload_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
             self.bump_revision();
             Ok(())
         })
@@ -46,14 +61,30 @@ impl MemoryEngine {
             return Ok(());
         }
         self.with_collection_mut(collection, |c| {
+            let old = c
+                .points
+                .get(point_id)
+                .ok_or_else(|| VectorSearchError::InvalidPointId(point_id.to_string()))?;
+            let old_bytes = super::serialized_payload_bytes(old.payload.as_ref());
+            let mut merged = old.payload.clone().unwrap_or_default();
+            for (k, v) in fields {
+                merged.insert(k, v);
+            }
+            let new_bytes = super::serialized_payload_bytes(Some(&merged));
+            let projected = c
+                .quota_used_bytes()
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            c.check_byte_quota(collection, projected)?;
             let point = c
                 .points
                 .get_mut(point_id)
                 .ok_or_else(|| VectorSearchError::InvalidPointId(point_id.to_string()))?;
-            let payload = point.payload.get_or_insert_with(HashMap::new);
-            for (k, v) in fields {
-                payload.insert(k, v);
-            }
+            point.payload = Some(merged);
+            c.payload_bytes = c
+                .payload_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
             self.bump_revision();
             Ok(())
         })
@@ -67,20 +98,33 @@ impl MemoryEngine {
         keys: Vec<String>,
     ) -> Result<()> {
         self.with_collection_mut(collection, |c| {
+            let old_bytes = c
+                .points
+                .get(point_id)
+                .ok_or_else(|| VectorSearchError::InvalidPointId(point_id.to_string()))
+                .map(|point| super::serialized_payload_bytes(point.payload.as_ref()))?;
             let point = c
                 .points
                 .get_mut(point_id)
                 .ok_or_else(|| VectorSearchError::InvalidPointId(point_id.to_string()))?;
+            let mut removed = false;
             if let Some(payload) = point.payload.as_mut() {
-                let mut removed = false;
                 for k in keys {
                     if payload.remove(&k).is_some() {
                         removed = true;
                     }
                 }
-                if removed {
-                    self.bump_revision();
-                }
+            }
+            let new_bytes = c
+                .points
+                .get(point_id)
+                .map_or(0, |point| super::serialized_payload_bytes(point.payload.as_ref()));
+            c.payload_bytes = c
+                .payload_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            if removed {
+                self.bump_revision();
             }
             Ok(())
         })

@@ -56,6 +56,15 @@ impl VectorDataType {
         }
     }
 
+    /// Bytes one dense vector of `dim` elements occupies in the raw
+    /// encoding. Binary vectors are packed one bit per element.
+    pub fn bytes_per_vector(self, dim: usize) -> usize {
+        match self {
+            Self::Binary => dim.div_ceil(8),
+            other => dim.saturating_mul(other.bytes_per_element()),
+        }
+    }
+
     /// Decodes the on-disk tag byte back into a dtype.
     pub fn from_tag(tag: u8) -> Result<Self> {
         match tag {

@@ -166,6 +166,7 @@ impl CollectionStore {
         with_payload: Option<bool>,
         with_vector: Option<bool>,
     ) -> Result<(Vec<VectorPoint>, Option<PointId>)> {
+        self.storage.validate_query_window(0, limit)?;
         let inner = self.inner.read();
         let data = self.data_arc();
         let tombstones = data.tombstones.load();
@@ -176,7 +177,7 @@ impl CollectionStore {
         let include_vector = with_vector.unwrap_or(false);
 
         let mut skip = offset.is_some();
-        let mut results = Vec::with_capacity(limit);
+        let mut results = Vec::with_capacity(limit.min(inner.meta.next_slot as usize));
         let mut last_id: Option<PointId> = None;
 
         for slot in 0..inner.meta.next_slot as usize {
@@ -248,6 +249,7 @@ impl CollectionStore {
         with_payload: Option<bool>,
         with_vector: Option<bool>,
     ) -> Result<(Vec<VectorPoint>, Option<PointId>)> {
+        self.storage.validate_query_window(0, limit)?;
         let inner = self.inner.read();
         let data = self.data_arc();
         let tombstones = data.tombstones.load();
@@ -258,7 +260,7 @@ impl CollectionStore {
         let include_vector = with_vector.unwrap_or(false);
 
         let mut skip = offset.is_some();
-        let mut results = Vec::with_capacity(limit);
+        let mut results = Vec::with_capacity(limit.min(inner.meta.next_slot as usize));
         let mut last_id: Option<PointId> = None;
 
         for slot in 0..inner.meta.next_slot as usize {

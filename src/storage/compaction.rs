@@ -421,17 +421,25 @@ impl CollectionStore {
         // staging the authoritative data without rebuilding the heap graphs
         // keeps the peak bounded by the live data rewrite. Skipped graphs
         // surface through the existing rebuild marker with no extra status.
-        if let Some(budget) = self.storage.build_memory_budget_bytes {
-            let estimate = self.memory_estimate();
-            if estimate > budget {
-                let collection = self.inner.read().meta.collection.clone();
-                tracing::info!(collection = %collection, estimate, budget, "compaction budget exceeded; staging data without graphs");
+        let sample = crate::storage::build_budget::sample_budget_bytes(&self.storage);
+        let extra = match &meta.index {
+            IndexConfig::Hnsw(config) => {
+                let per_node =
+                    64u64.saturating_add((2u64 * config.m as u64 + 1).saturating_mul(4));
+                meta.next_slot.saturating_mul(per_node).saturating_add(sample)
+            }
+            IndexConfig::Ivf(Some(_)) => sample.saturating_mul(2),
+            _ => 0,
+        };
+        let _build_guard = match self.begin_build(extra) {
+            Some(guard) => guard,
+            None => {
                 return Ok(StagedIndex {
                     ivf: Vec::new(),
                     hnsw: Vec::new(),
                 });
             }
-        }
+        };
 
         let hnsw = match &meta.index {
             IndexConfig::Hnsw(config) => {
@@ -621,6 +629,7 @@ impl CollectionStore {
             meta.slot_capacity,
         )?;
         let snapshot = vectors.snapshot();
+        let sample_budget = crate::storage::build_budget::sample_budget_bytes(&self.storage);
         let step = meta.segment_slots.max(1);
         let mut indexes = Vec::new();
         for start in (0..boundary).step_by(step as usize) {
@@ -636,7 +645,8 @@ impl CollectionStore {
                     meta.segment_slots,
                 )
                 .with_dtype(dtype)
-                .with_slot_base(start),
+                .with_slot_base(start)
+                .with_sample_budget(sample_budget),
                 config,
             )?;
             persist::save_at(&segment_ivf::file_path(dir, start), &index.to_persisted())?;

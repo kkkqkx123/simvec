@@ -217,14 +217,6 @@ impl CollectionStore {
     /// k-means; scalar/binary need only a range scan.
     pub fn build_quantization(&self) -> Result<bool> {
         self.ensure_not_poisoned()?;
-        if let Some(budget) = self.storage.build_memory_budget_bytes {
-            let estimate = self.memory_estimate();
-            if estimate > budget {
-                let collection = self.inner.read().meta.collection.clone();
-                tracing::info!(collection = %collection, estimate, budget, "quant build budget exceeded; serving exact vectors");
-                return Ok(false);
-            }
-        }
         let qc = {
             let inner = self.inner.read();
             match &inner.meta.quantization_config {
@@ -237,6 +229,13 @@ impl CollectionStore {
         // concurrently by compaction.
         let _compact_guard = self.compact_mutex.lock();
         let _guard = self.build_mutex.lock();
+        let dim_preview = self.inner.read().meta.vector_size;
+        let sample = crate::storage::build_budget::sample_budget_bytes(&self.storage);
+        let codebook = 256u64.saturating_mul(dim_preview as u64).saturating_mul(4);
+        let _build_guard = match self.begin_build(sample.saturating_add(codebook)) {
+            Some(guard) => guard,
+            None => return Ok(false),
+        };
         let (dim, distance, segment_slots, next_slot) = {
             let inner = self.inner.read();
             (
@@ -284,6 +283,7 @@ impl CollectionStore {
             dim,
             &stopped,
             data.vectors.dtype_meta(),
+            crate::storage::build_budget::sample_budget_bytes(&self.storage),
         )?;
         Ok(true)
     }

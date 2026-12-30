@@ -10,8 +10,16 @@ use super::{Inner, NamedStore};
 
 /// Decode a serialized payload to confirm it is valid before it reaches the
 /// WAL. Applying already-validated records then only decodes trusted bytes.
-fn validate_payload(payload: Option<&str>) -> Result<()> {
+fn validate_payload(payload: Option<&str>, max_payload_bytes: Option<u64>) -> Result<()> {
     if let Some(payload) = payload {
+        if let Some(max) = max_payload_bytes {
+            if payload.len() as u64 > max {
+                return Err(VectorSearchError::InvalidConfig(format!(
+                    "payload size {} exceeds max_payload_bytes {max}",
+                    payload.len()
+                )));
+            }
+        }
         serde_json::from_str::<Payload>(payload)?;
     }
     Ok(())
@@ -148,6 +156,26 @@ impl NamedStore {
                 )
             })
             .count() as u64;
+        let projected_add: u64 = records
+            .iter()
+            .map(|record| match record {
+                WalRecord::UpsertVectors { payload, .. } => self
+                    .quota_per_point_bytes()
+                    .saturating_add(payload.as_ref().map_or(0, |s| s.len() as u64)),
+                WalRecord::PatchNamedVectors { .. } => self.quota_per_point_bytes(),
+                WalRecord::SetPayload { payload, .. } => {
+                    payload.as_ref().map_or(0, |s| s.len() as u64)
+                }
+                WalRecord::SetPayloadField { value, .. } => value.len() as u64,
+                _ => 0,
+            })
+            .sum();
+        let memory_reservation = if projected_add > 0 {
+            let projected = self.quota_used_bytes().saturating_add(projected_add);
+            self.reserve_engine_budget(projected)?
+        } else {
+            None
+        };
         // The LSN is consumed only by a durable append: bumping it before the
         // append would leave a hole on failure and break segment-name
         // continuity. The gate serializes commits, so no race is possible.
@@ -262,6 +290,9 @@ impl NamedStore {
         }
         self.metrics()
             .record_apply_txn(upserts, deletes, started.elapsed());
+        if let Some(reservation) = memory_reservation {
+            reservation.commit(&self.name, self.quota_used_bytes());
+        }
         // Checkpoint scheduling belongs to the maintenance worker: doing the
         // fsync here would put it inside the writer's lock hold and on its
         // critical path.
@@ -293,7 +324,7 @@ impl NamedStore {
                     vectors,
                     payload,
                 } => {
-                    validate_payload(payload.as_deref())?;
+                    validate_payload(payload.as_deref(), self.storage.max_payload_bytes)?;
                     let live = is_live(id, &present, &absent);
                     // An existing point may be upserted with a subset of its
                     // spaces; undeclared spaces are preserved. A new point
@@ -343,7 +374,7 @@ impl NamedStore {
                     }
                 }
                 WalRecord::SetPayload { payload, .. } => {
-                    validate_payload(payload.as_deref())?;
+                    validate_payload(payload.as_deref(), self.storage.max_payload_bytes)?;
                 }
                 WalRecord::SetPayloadField { value, .. } => {
                     serde_json::from_str::<serde_json::Value>(value)?;

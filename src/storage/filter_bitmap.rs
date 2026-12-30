@@ -124,8 +124,7 @@ impl FilterBitmap {
         self.unindexed.iter().map(|f| f.as_str())
     }
 
-    /// Bytes the equality bitmaps currently hold. Test-only.
-    #[cfg(test)]
+    /// Approximate bytes the equality bitmaps currently hold.
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.fields.values().map(|c| c.bits).sum::<usize>() / 8
     }

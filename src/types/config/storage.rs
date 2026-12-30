@@ -72,13 +72,40 @@ pub struct StorageConfig {
     pub maintenance_build_workers: usize,
     /// Optional build memory budget in bytes. None (the default) means
     /// unbounded, which reproduces the historical behavior exactly.
-    /// When set, an index or quantization build whose current estimate
-    /// already exceeds the budget is skipped and the collection keeps
-    /// serving exact scan; compaction stages the data files without
-    /// rebuilding the derived graphs under the same gate. No new spill
-    /// path is introduced.
+    /// When set, a build is admitted only when the collection's current
+    /// quota estimate plus the estimated build increment fits the budget;
+    /// otherwise the build is skipped and the collection keeps serving
+    /// exact scan. Compaction stages the data files without rebuilding the
+    /// derived graphs under the same gate. No new spill path is introduced.
     #[serde(default)]
     pub build_memory_budget_bytes: Option<u64>,
+    /// Optional engine-wide memory budget in bytes. None (the default)
+    /// means unbounded. The budget covers the summed admission estimate of
+    /// every loaded collection plus in-flight build reservations; it is an
+    /// accounting bound, not an RSS measurement. Existing data may exceed
+    /// the budget on open, in which case reads, deletes, checkpoints and
+    /// compaction remain allowed while growth and builds are rejected until
+    /// the estimate drops back under the budget.
+    #[serde(default)]
+    pub memory_budget_bytes: Option<u64>,
+    /// Optional cap on the search result window (`offset + effective_limit`)
+    /// and scroll page size. None (the default) leaves the window
+    /// unbounded. Queries exceeding a configured cap fail with
+    /// `InvalidConfig` before any scan allocation.
+    #[serde(default)]
+    pub max_query_limit: Option<usize>,
+    /// Optional cap on the effective HNSW `ef_search` used by a query.
+    /// `None` (the default) leaves it unbounded. Requests above the cap are
+    /// clamped to the cap rather than rejected.
+    #[serde(default)]
+    pub max_query_ef_search: Option<usize>,
+    /// Optional cap on the encoded JSON size of a single payload value.
+    /// `None` (the default) keeps the historical behavior: dense payloads
+    /// remain bounded by the configured payload page, named/kind payloads
+    /// are unbounded. When set, the effective dense limit is the smaller of
+    /// this cap and what fits one payload page.
+    #[serde(default)]
+    pub max_payload_bytes: Option<u64>,
     /// Optional minimum vector count for a segment to become a compaction
     /// candidate. None (the default) keeps the historical behavior where
     /// only the tombstone ratio decides. When set, segments holding fewer
@@ -107,6 +134,10 @@ impl Default for StorageConfig {
             maintenance_checkpoint_workers: default_checkpoint_workers(),
             maintenance_build_workers: default_build_workers(),
             build_memory_budget_bytes: None,
+            memory_budget_bytes: None,
+            max_query_limit: None,
+            max_query_ef_search: None,
+            max_payload_bytes: None,
             vacuum_min_vectors: None,
             hnsw_repair_tombstone_batch: None,
         }
@@ -173,6 +204,28 @@ impl StorageConfig {
                 ));
             }
         }
+        if let Some(budget) = self.memory_budget_bytes {
+            if budget == 0 {
+                return Err(VectorSearchError::InvalidConfig(
+                    "memory_budget_bytes must be >= 1 when set".to_string(),
+                ));
+            }
+        }
+        if self.max_query_limit == Some(0) {
+            return Err(VectorSearchError::InvalidConfig(
+                "max_query_limit must be >= 1 when set".to_string(),
+            ));
+        }
+        if self.max_query_ef_search == Some(0) {
+            return Err(VectorSearchError::InvalidConfig(
+                "max_query_ef_search must be >= 1 when set".to_string(),
+            ));
+        }
+        if self.max_payload_bytes == Some(0) {
+            return Err(VectorSearchError::InvalidConfig(
+                "max_payload_bytes must be >= 1 when set".to_string(),
+            ));
+        }
         if self.vacuum_min_vectors.is_some_and(|v| v == 0) {
             return Err(VectorSearchError::InvalidConfig(
                 "vacuum_min_vectors must be >= 1 when set".to_string(),
@@ -184,6 +237,30 @@ impl StorageConfig {
             ));
         }
         Ok(())
+    }
+
+    /// Reject a query whose result window (`offset + limit`) exceeds the
+    /// configured cap. `limit` is the effective result cap (including the
+    /// mode-aware value from `SearchQuery::effective_limit`).
+    pub(crate) fn validate_query_window(&self, offset: usize, limit: usize) -> Result<()> {
+        let Some(cap) = self.max_query_limit else {
+            return Ok(());
+        };
+        let window = offset.saturating_add(limit);
+        if window > cap {
+            return Err(VectorSearchError::InvalidConfig(format!(
+                "query window {window} (offset {offset} + limit {limit}) exceeds max_query_limit {cap}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Clamp a requested HNSW `ef_search` to the configured cap.
+    pub(crate) fn cap_ef_search(&self, requested: usize) -> usize {
+        match self.max_query_ef_search {
+            Some(cap) => requested.min(cap),
+            None => requested,
+        }
     }
 
     /// Payload store geometry derived from the tuning knobs.

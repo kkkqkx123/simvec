@@ -60,13 +60,17 @@ impl QuantStore {
         dim: usize,
         stopped: &AtomicBool,
         dtype: crate::storage::vectors::VectorDtypeMeta,
+        sample_budget_bytes: u64,
     ) -> Result<()> {
         match &self.config.quant_type {
             QuantizationType::Scalar { quantile, .. } => {
                 let quantile = quantile.unwrap_or(0.99);
                 // Stride-sample slots so calibration values stay bounded
-                // (streaming-style: we never hold all live values in memory).
-                let sample_slots = stride_sample(live_slots, SCALAR_SAMPLE_VALUES / dim.max(1));
+                // by both the historical value cap and the byte budget.
+                let max_values = (sample_budget_bytes / 4)
+                    .max(1)
+                    .min(SCALAR_SAMPLE_VALUES as u64) as usize;
+                let sample_slots = stride_sample(live_slots, max_values / dim.max(1));
                 let mut values: Vec<f32> = Vec::with_capacity(sample_slots.len() * dim);
                 for &slot in &sample_slots {
                     if let Some(v) = crate::storage::vectors::Vectors::read_slot_cow(
@@ -168,8 +172,12 @@ impl QuantStore {
                 let m = compression.pq_m(dim);
                 let subdim = dim / m.max(1);
                 // Sample training set once and share it across subspaces
-                // (one gather pass instead of one per chunk).
-                let train_slots = stride_sample(live_slots, PQ_TRAIN_SAMPLE);
+                // (one gather pass instead of one per chunk), bounded by bytes.
+                let subdim_bytes = (subdim.max(1) as u64).saturating_mul(4);
+                let max_train = (sample_budget_bytes / subdim_bytes)
+                    .max(1)
+                    .min(PQ_TRAIN_SAMPLE as u64) as usize;
+                let train_slots = stride_sample(live_slots, max_train);
                 let mut codebook: Vec<f32> = Vec::with_capacity(m * PQ_KMEANS_K * subdim);
                 for s in 0..m {
                     if stopped.load(Ordering::Relaxed) {
@@ -352,11 +360,15 @@ impl QuantStore {
         access: &dyn crate::index::VectorAccess,
         dim: usize,
         stopped: &AtomicBool,
+        sample_budget_bytes: u64,
     ) -> Result<()> {
         match &self.config.quant_type {
             QuantizationType::Scalar { quantile, .. } => {
                 let quantile = quantile.unwrap_or(0.99);
-                let sample_slots = stride_sample(slots, SCALAR_SAMPLE_VALUES / dim.max(1));
+                let max_values = (sample_budget_bytes / 4)
+                    .max(1)
+                    .min(SCALAR_SAMPLE_VALUES as u64) as usize;
+                let sample_slots = stride_sample(slots, max_values / dim.max(1));
                 let mut values: Vec<f32> = Vec::with_capacity(sample_slots.len() * dim);
                 for slot in &sample_slots {
                     if let Some(vector) = access.get(u64::from(*slot)) {

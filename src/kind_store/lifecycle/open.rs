@@ -1,6 +1,7 @@
 //! Split out of the kind-store lifecycle.
 
 use super::*;
+use parking_lot::RwLock;
 
 impl KindStore {
     /// Create a new kind collection directory (`kind.bin` marker + WAL).
@@ -129,6 +130,7 @@ impl KindStore {
             inner: Mutex::new(Inner::default()),
             wal,
             storage: storage.clone(),
+            memory_account: RwLock::new(None),
             gate: Mutex::new(()),
             checkpoint_gate_wait_us: AtomicU64::new(0),
             maintenance_error: Mutex::new(None),
@@ -263,6 +265,7 @@ impl KindStore {
             inner: Mutex::new(Inner::default()),
             wal,
             storage: storage.clone(),
+            memory_account: RwLock::new(None),
             gate: Mutex::new(()),
             checkpoint_gate_wait_us: AtomicU64::new(0),
             maintenance_error: Mutex::new(None),

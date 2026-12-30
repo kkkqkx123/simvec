@@ -100,10 +100,12 @@ impl CollectionStore {
         if local.is_empty() {
             return Ok(None);
         }
+        let sample_budget = crate::storage::build_budget::sample_budget_bytes(&self.storage);
         let mut index = IvfIndex::build(
             &IndexBuildParams::new(name, dim, metric, &local, &vsnap, segment_slots)
                 .with_dtype(files.vectors.dtype_meta())
-                .with_slot_base(start),
+                .with_slot_base(start)
+                .with_sample_budget(sample_budget),
             config,
         )?;
         index.set_metrics(self.metrics_arc());
@@ -144,6 +146,11 @@ impl CollectionStore {
         if boundary == 0 {
             return Ok(false);
         }
+        let sample = crate::storage::build_budget::sample_budget_bytes(&self.storage);
+        let _build_guard = match self.begin_build(sample.saturating_mul(2)) {
+            Some(guard) => guard,
+            None => return Ok(false),
+        };
         let step = segment_slots.max(1);
         let tombstones = files.tombstones.load();
         let total = (0..boundary)
@@ -303,11 +310,31 @@ impl CollectionStore {
     /// Measure the current drift ratio of the published IVF index.
     pub(crate) fn measure_drift(&self, index: &IvfIndex) -> f64 {
         let files = self.data_arc();
-        let (next_slot, segment_slots) = {
+        let (next_slot, segment_slots, dim, metric) = {
             let inner = self.inner.read();
-            (inner.meta.next_slot as u32, inner.meta.segment_slots)
+            (
+                inner.meta.next_slot as u32,
+                inner.meta.segment_slots,
+                inner.meta.vector_size,
+                inner.meta.distance,
+            )
         };
-        let samples = IvfIndex::sample_plan(index.config().sample_limit, next_slot);
+        let sample_budget = crate::storage::build_budget::sample_budget_bytes(&self.storage);
+        let spherical_factor = if matches!(
+            metric,
+            crate::types::DistanceMetric::Cosine | crate::types::DistanceMetric::Dot
+        ) {
+            2u64
+        } else {
+            1u64
+        };
+        let max_samples = (sample_budget
+            / (dim.max(1) as u64)
+                .saturating_mul(4)
+                .saturating_mul(spherical_factor))
+        .max(1) as usize;
+        let sample_limit = index.config().sample_limit.max(1).min(max_samples);
+        let samples = IvfIndex::sample_plan(sample_limit, next_slot);
         if samples.is_empty() {
             return 0.0;
         }

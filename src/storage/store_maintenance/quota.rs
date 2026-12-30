@@ -40,20 +40,88 @@ impl CollectionStore {
                 }
             };
         }
+        // Auxiliary in-memory filter structures not backed by files.
+        total = total.saturating_add(inner.filter_bitmap.allocated_bytes() as u64);
+        total = total.saturating_add(inner.payload_indexes.estimated_bytes());
         total += self.wal.appended_bytes();
         total
     }
 
-    /// Estimated resident index footprint in bytes.
+    /// Conservative admission estimate for the collection in bytes.
     ///
     /// Covers the dense vector area (allocated capacity), the payload data
     /// pages, the payload pointer table, the directory files, the published
-    /// HNSW graph (node table plus adjacency estimates) and the current WAL.
-    /// It is an admission estimate, not an accounting figure: callers use it
-    /// to judge whether a collection fits the host before writing.
-    pub fn memory_estimate(&self) -> u64 {
+    /// HNSW graph (node table plus adjacency estimates), filter bitmaps,
+    /// payload indexes and the current WAL. It is an admission estimate, not
+    /// an RSS measurement.
+    pub fn quota_used_bytes(&self) -> u64 {
         let inner = self.inner.read();
         self.estimate_locked(&inner)
+    }
+
+    /// Whether the collection's admission estimate has crossed its optional
+    /// soft byte quota.
+    pub fn quota_soft_exceeded(&self) -> bool {
+        let inner = self.inner.read();
+        let used = self.estimate_locked(&inner);
+        inner.meta.soft_bytes.is_some_and(|soft| used > soft)
+    }
+
+    /// Bind the engine-wide admission account.
+    pub(crate) fn bind_memory_account(&self, account: Arc<crate::engine::memory::MemoryAccount>) {
+        *self.memory_account.write() = Some(account);
+    }
+
+    pub(crate) fn memory_account(
+        &self,
+    ) -> Option<Arc<crate::engine::memory::MemoryAccount>> {
+        self.memory_account.read().clone()
+    }
+
+    /// Admit a derived index/quant build against the per-collection and
+    /// engine budgets. Callers must hold the build locks.
+    pub(crate) fn begin_build(
+        &self,
+        extra: u64,
+    ) -> Option<crate::storage::build_budget::BuildGuard> {
+        let (collection, used) = {
+            let inner = self.inner.read();
+            (inner.meta.collection.clone(), self.estimate_locked(&inner))
+        };
+        crate::storage::build_budget::begin_build(
+            used,
+            &self.storage,
+            self.memory_account(),
+            &collection,
+            extra,
+        )
+    }
+
+    /// Reserve the growth of a write against the engine budget. The caller
+    /// holds `inner` and must commit or drop the returned guard.
+    pub(crate) fn reserve_engine_budget_locked(
+        &self,
+        inner: &StoreInner,
+        fresh: u64,
+        payload_bytes: u64,
+    ) -> Result<Option<crate::engine::memory::MemoryReservation>> {
+        let Some(account) = self.memory_account() else {
+            return Ok(None);
+        };
+        let current = self.estimate_locked(inner);
+        let projected = self.quota_projection_locked(inner, fresh, payload_bytes);
+        account
+            .try_reserve_write(&inner.meta.collection, current, projected)
+            .map(Some)
+    }
+
+    /// Publish the collection's current estimate back to the engine account
+    /// after checkpoint/compaction reclaimed space.
+    pub(crate) fn reconcile_engine_budget(&self) {
+        if let Some(account) = self.memory_account() {
+            let collection = self.inner.read().meta.collection.clone();
+            account.reconcile(&collection, self.quota_used_bytes());
+        }
     }
 
     /// Projected estimate after `fresh` new slots. Overwrites allocate a
@@ -146,7 +214,14 @@ impl CollectionStore {
         // quota-bound collections keep exact growth.
         let current = inner.meta.slot_capacity;
         let seg = inner.meta.segment_slots as u64;
-        let unbounded = inner.meta.max_bytes.is_none() && inner.meta.soft_bytes.is_none();
+        let engine_budgeted = self
+            .memory_account
+            .read()
+            .as_ref()
+            .is_some_and(|account| account.budget().is_some());
+        let unbounded = inner.meta.max_bytes.is_none()
+            && inner.meta.soft_bytes.is_none()
+            && !engine_budgeted;
         let target = if unbounded && seg > 0 && current > 0 {
             needed_slots
                 .max(current.saturating_mul(2))

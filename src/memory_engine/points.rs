@@ -4,6 +4,32 @@ use crate::types::{PointId, SearchQuery, SearchResult, VectorFilter, VectorPoint
 
 use super::{op_elapsed, op_start, project_payload, validate_point, MemoryEngine};
 
+#[derive(Clone)]
+struct ScoredId {
+    score: f32,
+    id: PointId,
+}
+
+impl PartialEq for ScoredId {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.total_cmp(&other.score) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for ScoredId {}
+
+impl PartialOrd for ScoredId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScoredId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.score.total_cmp(&other.score)
+    }
+}
+
 impl MemoryEngine {
     /// Upsert a single point.
     pub fn upsert(&self, collection: &str, point: VectorPoint) -> Result<()> {
@@ -11,36 +37,21 @@ impl MemoryEngine {
         self.with_collection_mut(collection, |c| {
             validate_point(&c.config, &point)
                 .inspect_err(|e| c.metrics.record_upsert_error_kind(e.category()))?;
+            let existing_payload_bytes = c
+                .points
+                .get(&point.id)
+                .map_or(0, |old| super::serialized_payload_bytes(old.payload.as_ref()));
+            let new_payload_bytes = super::serialized_payload_bytes(point.payload.as_ref());
             if c.config.soft_bytes.is_some() || c.config.max_bytes.is_some() {
-                let per_point = c.config.vector_size as u64 * 4 + 1024;
                 let grows = !c.points.contains_key(&point.id);
-                let fresh = u64::from(grows);
-                let used = c.points.len() as u64 * per_point;
-                let payload_bytes: u64 = if grows {
-                    point
-                        .payload
-                        .as_ref()
-                        .and_then(|p| serde_json::to_vec(p).ok())
-                        .map_or(0, |b| b.len() as u64)
-                } else {
-                    0
-                };
-                let projected = used
-                    .saturating_add(fresh.saturating_mul(per_point))
-                    .saturating_add(payload_bytes);
-                if c.config.soft_bytes.is_some_and(|soft| projected > soft) {
-                    tracing::warn!(collection = %collection, projected, "memory byte soft quota crossed");
-                }
-                if let Some(hard) = c.config.max_bytes {
-                    if projected > hard {
-                        let error = VectorSearchError::InsufficientSpace {
-                            operation: format!("upsert into {collection}"),
-                            needed: projected,
-                            available: hard,
-                        };
-                        c.metrics.record_upsert_error_kind(error.category());
-                        return Err(error);
-                    }
+                let projected = c
+                    .quota_used_bytes()
+                    .saturating_sub(existing_payload_bytes)
+                    .saturating_add(new_payload_bytes)
+                    .saturating_add(if grows { c.per_point_bytes() } else { 0 });
+                if let Err(error) = c.check_byte_quota(collection, projected) {
+                    c.metrics.record_upsert_error_kind(error.category());
+                    return Err(error);
                 }
             }
             if let Some(cap) = c.config.max_points {
@@ -56,6 +67,10 @@ impl MemoryEngine {
                 }
             }
             c.points.insert(point.id.clone(), point);
+            c.payload_bytes = c
+                .payload_bytes
+                .saturating_sub(existing_payload_bytes)
+                .saturating_add(new_payload_bytes);
             c.metrics
                 .record_apply_txn(1, 0, op_elapsed(started));
             self.bump_revision();
@@ -75,7 +90,16 @@ impl MemoryEngine {
     pub fn delete(&self, collection: &str, point_id: &PointId) -> Result<()> {
         let started = op_start();
         self.with_collection_mut(collection, |c| {
-            let removed = c.points.remove(point_id).is_some();
+            let removed = c.points.remove(point_id);
+            let removed = match removed {
+                Some(point) => {
+                    c.payload_bytes = c
+                        .payload_bytes
+                        .saturating_sub(super::serialized_payload_bytes(point.payload.as_ref()));
+                    true
+                }
+                None => false,
+            };
             if removed {
                 self.bump_revision();
             }
@@ -91,7 +115,10 @@ impl MemoryEngine {
         self.with_collection_mut(collection, |c| {
             let mut removed = 0u64;
             for id in point_ids {
-                if c.points.remove(id).is_some() {
+                if let Some(point) = c.points.remove(id) {
+                    c.payload_bytes = c
+                        .payload_bytes
+                        .saturating_sub(super::serialized_payload_bytes(point.payload.as_ref()));
                     removed += 1;
                 }
             }
@@ -117,7 +144,11 @@ impl MemoryEngine {
             }
             let count = doomed.len() as u64;
             for id in doomed {
-                c.points.remove(&id);
+                if let Some(point) = c.points.remove(&id) {
+                    c.payload_bytes = c
+                        .payload_bytes
+                        .saturating_sub(super::serialized_payload_bytes(point.payload.as_ref()));
+                }
             }
             if count > 0 {
                 self.bump_revision();
@@ -157,7 +188,11 @@ impl MemoryEngine {
                     return Err(error);
                 }
             }
-            let mut scored: Vec<SearchResult> = Vec::new();
+            let offset = query.offset.unwrap_or(0);
+            let limit = query.effective_limit();
+            let k = offset.saturating_add(limit);
+            let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<ScoredId>> =
+                std::collections::BinaryHeap::with_capacity(k.min(c.points.len()));
             for point in c.points.values() {
                 if let Some(filter) = &query.filter {
                     let matched = crate::filter::matches(filter, &point.id, point.payload.as_ref())
@@ -173,23 +208,46 @@ impl MemoryEngine {
                         continue;
                     }
                 }
-                let mut result = SearchResult::new(point.id.clone(), score);
-                if query.with_payload.unwrap_or(true) {
-                    result.payload = project_payload(point.payload.clone(), query);
+                if k == 0 {
+                    continue;
                 }
-                if query.with_vector.unwrap_or(false) {
-                    result.vector = Some(point.vector().to_vec());
+                let item = ScoredId {
+                    score,
+                    id: point.id.clone(),
+                };
+                if heap.len() < k {
+                    heap.push(std::cmp::Reverse(item));
+                } else if heap
+                    .peek()
+                    .is_some_and(|std::cmp::Reverse(worst)| item.score > worst.score)
+                {
+                    heap.pop();
+                    heap.push(std::cmp::Reverse(item));
                 }
-                scored.push(result);
             }
-            scored.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let offset = query.offset.unwrap_or(0);
-            let limit = query.effective_limit();
-            let results: Vec<SearchResult> = scored.into_iter().skip(offset).take(limit).collect();
+            let mut top: Vec<ScoredId> = heap
+                .into_iter()
+                .map(|std::cmp::Reverse(item)| item)
+                .collect();
+            top.sort_by(|a, b| b.score.total_cmp(&a.score));
+            let with_payload = query.with_payload.unwrap_or(true);
+            let with_vector = query.with_vector.unwrap_or(false);
+            let results: Vec<SearchResult> = top
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .filter_map(|item| {
+                    let point = c.points.get(&item.id)?;
+                    let mut result = SearchResult::new(point.id.clone(), item.score);
+                    if with_payload {
+                        result.payload = project_payload(point.payload.clone(), query);
+                    }
+                    if with_vector {
+                        result.vector = Some(point.vector().to_vec());
+                    }
+                    Some(result)
+                })
+                .collect();
             c.metrics.record_search(
                 crate::metrics::SearchPath::Exact,
                 query.filter.is_some(),

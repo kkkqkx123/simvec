@@ -46,7 +46,10 @@ fn staged_collection(
         }
     }
     let mut points = HashMap::with_capacity(entry.points.len());
+    let mut payload_bytes = 0u64;
     for point in entry.points {
+        payload_bytes =
+            payload_bytes.saturating_add(super::serialized_payload_bytes(point.payload.as_ref()));
         points.insert(point.id.clone(), point);
     }
     Ok((
@@ -55,6 +58,7 @@ fn staged_collection(
             config: entry.config,
             points,
             payload_indexes: entry.payload_indexes,
+            payload_bytes,
             metrics: crate::metrics::Metrics::default(),
         },
     ))

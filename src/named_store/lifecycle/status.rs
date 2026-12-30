@@ -88,6 +88,30 @@ impl NamedStore {
         if self.ann.load().is_empty() {
             return Ok(());
         }
+        if self.quota_soft_exceeded() {
+            self.metrics()
+                .record_quota_soft_degraded();
+            tracing::info!(
+                collection = %self.name,
+                "soft byte quota exceeded; skipping automatic ANN rebuild"
+            );
+            return Ok(());
+        }
+        let sample = crate::storage::build_budget::sample_budget_bytes(&self.storage);
+        let extra = inner
+            .live_count
+            .saturating_mul(128)
+            .saturating_add(sample);
+        let _build_guard = match crate::storage::build_budget::begin_build(
+            self.quota_used_bytes(),
+            &self.storage,
+            self.memory_account(),
+            &self.name,
+            extra,
+        ) {
+            Some(guard) => guard,
+            None => return Ok(()),
+        };
         let ann = self.ann.load();
         for (name, index) in ann.iter() {
             let build_started = std::time::Instant::now();
@@ -111,7 +135,7 @@ impl NamedStore {
                     slots.push(slot as u32);
                 }
             }
-            if index.rebuild_from_access(&slots, &access)? {
+            if index.rebuild_from_access_with_budget(&slots, &access, sample)? {
                 self.metrics()
                     .record_index_build(crate::metrics::IndexTier::Hnsw, build_started.elapsed());
             }

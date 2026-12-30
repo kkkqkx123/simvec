@@ -57,6 +57,7 @@ impl MemoryEngine {
                 config,
                 points: HashMap::new(),
                 payload_indexes: Vec::new(),
+                payload_bytes: 0,
                 metrics: crate::metrics::Metrics::default(),
             },
         );
@@ -94,7 +95,7 @@ impl MemoryEngine {
     pub fn collection_info(&self, name: &str) -> Result<CollectionInfo> {
         self.with_collection(name, |c| {
             let live = c.live_count();
-            let used = live * (c.config.vector_size as u64 * 4 + 1024);
+            let used = c.quota_used_bytes();
             let soft_hit = c.config.soft_bytes.is_some_and(|soft| used > soft);
             Ok(CollectionInfo {
                 name: name.to_string(),
@@ -109,7 +110,7 @@ impl MemoryEngine {
                     CollectionStatus::Green
                 },
                 index: None,
-                memory_bytes: live * c.config.vector_size as u64 * 4,
+                memory_bytes: used,
                 quota_soft_bytes: c.config.soft_bytes,
                 quota_hard_bytes: c.config.max_bytes,
                 quota_soft_exceeded: soft_hit,

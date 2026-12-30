@@ -396,6 +396,27 @@ impl PayloadIndexManager {
         self.indexes.is_empty()
     }
 
+    /// Coarse upper-bound estimate of the resident index footprint.
+    ///
+    /// Used by admission accounting rather than exact memory measurement:
+    /// per-field structures can grow on demand keyed by payload values, so
+    /// this charges a conservative per-slot allowance per declared index plus
+    /// the live mask.
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        let mut total = (self.live_mask.len().div_ceil(8)) as u64;
+        for m in self.indexes.values() {
+            let per_slot = match m.schema {
+                PayloadSchemaType::Bool => 4,
+                PayloadSchemaType::Integer | PayloadSchemaType::Float => 24,
+                PayloadSchemaType::Datetime | PayloadSchemaType::Geo => 24,
+                PayloadSchemaType::Uuid | PayloadSchemaType::Text => 48,
+                PayloadSchemaType::Keyword => 48,
+            };
+            total = total.saturating_add((self.capacity as u64).saturating_mul(per_slot));
+        }
+        total
+    }
+
     /// All persisted definitions, ordered by field name.
     pub(crate) fn defs(&self) -> Vec<PayloadIndexDef> {
         self.indexes

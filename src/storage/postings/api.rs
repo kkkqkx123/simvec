@@ -585,9 +585,29 @@ impl Postings {
             .sum()
     }
 
-    /// Resident bytes: the dictionary plus the pending window.
+    /// Extra heap-resident dictionary and frequency-map bytes not counted in
+    /// the on-disk bucket footprint. `Mmap` mode keeps the checkpointed term
+    /// chains on disk but still holds the document-frequency map in memory.
+    pub fn heap_bytes(&self) -> u64 {
+        let segments = self.segments.lock();
+        segments
+            .values()
+            .map(|segment| {
+                let state = segment.state.lock();
+                let dict_terms: u64 = state.dict.values().map(|terms| terms.len() as u64).sum();
+                let doc_terms = state.doc_freq.len() as u64;
+                let pending_terms = state.pending.len() as u64;
+                dict_terms
+                    .saturating_mul(48)
+                    .saturating_add(doc_terms.saturating_mul(16))
+                    .saturating_add(pending_terms.saturating_mul(24))
+            })
+            .sum()
+    }
+
+    /// Resident estimate: on-disk footprint plus heap dictionaries.
     pub fn memory_bytes(&self) -> u64 {
-        self.disk_bytes()
+        self.disk_bytes().saturating_add(self.heap_bytes())
     }
 
     /// Number of distinct terms the dictionary knows (summed across segments).
