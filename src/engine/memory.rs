@@ -3,8 +3,8 @@
 //! The account tracks each collection's conservative quota estimate plus
 //! temporary reservations for in-flight writes and builds. It intentionally
 //! does not read process RSS: limits are enforced against the same logical
-//! estimate that per-collection quotas use, with a short critical section and
-//! no store locks held while accounting.
+//! estimate that per-collection quotas use, with a short critical section.
+//! The account lock is a leaf: accounting never acquires a store lock.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,8 +17,42 @@ use crate::error::{Result, VectorSearchError};
 struct AccountState {
     /// Committed admission estimate per collection.
     charges: HashMap<String, u64>,
+    /// Saturating sum of `charges`, maintained incrementally so reserve and
+    /// headroom queries stay constant-time in the collection count.
+    committed_total: u64,
+    /// Per-collection mutation counter. A reconcile captured before a write
+    /// commit must not overwrite that commit, so `reconcile` variants compare
+    /// the version observed when their snapshot was taken. Counters survive
+    /// `unregister` so a stale snapshot cannot match a later registration.
+    versions: HashMap<String, u64>,
     /// Bytes reserved by in-flight writes and builds.
     reserved: u64,
+}
+
+impl AccountState {
+    fn total(&self) -> u64 {
+        self.committed_total.saturating_add(self.reserved)
+    }
+
+    fn version(&self, collection: &str) -> u64 {
+        self.versions.get(collection).copied().unwrap_or(0)
+    }
+
+    fn bump(&mut self, collection: &str) {
+        let version = self.versions.entry(collection.to_string()).or_insert(0);
+        *version = version.wrapping_add(1);
+    }
+
+    /// Replace one collection's committed charge, keeping the running total
+    /// and the mutation counter in step.
+    fn set_charge(&mut self, collection: &str, bytes: u64) {
+        let old = self.charges.insert(collection.to_string(), bytes).unwrap_or(0);
+        self.committed_total = self
+            .committed_total
+            .saturating_sub(old)
+            .saturating_add(bytes);
+        self.bump(collection);
+    }
 }
 
 /// Engine-level memory budget and its per-collection ledger.
@@ -55,11 +89,13 @@ impl MemoryReservation {
     pub(crate) fn commit(mut self, collection: &str, bytes: u64) {
         let mut state = self.account.state.lock();
         state.reserved = state.reserved.saturating_sub(self.delta);
-        state
+        let merged = state
             .charges
-            .entry(collection.to_string())
-            .and_modify(|v| *v = (*v).max(bytes))
-            .or_insert(bytes);
+            .get(collection)
+            .copied()
+            .unwrap_or(0)
+            .max(bytes);
+        state.set_charge(collection, merged);
         self.delta = 0;
     }
 
@@ -81,38 +117,50 @@ impl MemoryAccount {
 
     /// Register a newly opened/created collection's initial estimate.
     pub(crate) fn register(&self, collection: &str, bytes: u64) {
-        self.state
-            .lock()
-            .charges
-            .insert(collection.to_string(), bytes);
+        self.state.lock().set_charge(collection, bytes);
     }
 
-    /// Drop a collection from the ledger.
+    /// Drop a collection from the ledger. The version counter is retained so
+    /// a snapshot taken before the drop cannot reconcile into a later
+    /// collection reusing the name.
     pub(crate) fn unregister(&self, collection: &str) {
-        self.state.lock().charges.remove(collection);
+        let mut state = self.state.lock();
+        if let Some(old) = state.charges.remove(collection) {
+            state.committed_total = state.committed_total.saturating_sub(old);
+        }
+        state.bump(collection);
+    }
+
+    /// Current mutation counter for one collection (0 when never seen).
+    pub(crate) fn version(&self, collection: &str) -> u64 {
+        self.state.lock().version(collection)
     }
 
     /// Update a collection's committed charge after space was reclaimed.
+    /// Unconditional: callers that snapshot outside the store lock should use
+    /// [`Self::reconcile_if_current`] instead. Production paths use the
+    /// versioned variant; this remains for tests and direct callers.
+    #[allow(dead_code)]
     pub(crate) fn reconcile(&self, collection: &str, bytes: u64) {
-        self.state
-            .lock()
-            .charges
-            .insert(collection.to_string(), bytes);
+        self.state.lock().set_charge(collection, bytes);
     }
 
-    fn sum_locked(state: &AccountState) -> u64 {
-        state
-            .charges
-            .values()
-            .copied()
-            .fold(0u64, u64::saturating_add)
-            .saturating_add(state.reserved)
+    /// Reconcile only when no commit landed since `expected_version` was
+    /// observed. A concurrent write commit advances the version, so a stale
+    /// checkpoint-time snapshot is dropped instead of lowering the ledger
+    /// below work already admitted; the next checkpoint or compaction
+    /// reconciles again.
+    pub(crate) fn reconcile_if_current(&self, collection: &str, bytes: u64, expected_version: u64) {
+        let mut state = self.state.lock();
+        if state.version(collection) == expected_version {
+            state.set_charge(collection, bytes);
+        }
     }
 
     /// Committed usage plus in-flight reservations, exposed for build-sample
     /// budgeting and open-time warming gates.
     pub(crate) fn total_locked(&self) -> u64 {
-        Self::sum_locked(&self.state.lock())
+        self.state.lock().total()
     }
 
     /// Remaining budget headroom above committed usage plus reservations.
@@ -123,12 +171,7 @@ impl MemoryAccount {
 
     /// Total committed admission estimate.
     pub(crate) fn used(&self) -> u64 {
-        self.state
-            .lock()
-            .charges
-            .values()
-            .copied()
-            .fold(0u64, u64::saturating_add)
+        self.state.lock().committed_total
     }
 
     /// Bytes currently reserved by in-flight operations.
@@ -140,10 +183,7 @@ impl MemoryAccount {
     /// budget. Always false when no budget is configured.
     pub(crate) fn over_budget(&self) -> bool {
         match self.budget {
-            Some(budget) => {
-                let state = self.state.lock();
-                Self::sum_locked(&state) > budget
-            }
+            Some(budget) => self.state.lock().total() > budget,
             None => false,
         }
     }
@@ -160,7 +200,7 @@ impl MemoryAccount {
         let base = current.max(committed);
         let delta = projected.saturating_sub(base);
         if let Some(budget) = self.budget {
-            let total = Self::sum_locked(&state);
+            let total = state.total();
             if total.saturating_add(delta) > budget {
                 return Err(VectorSearchError::InsufficientSpace {
                     operation: format!("upsert into {collection} (engine memory budget)"),
@@ -184,7 +224,7 @@ impl MemoryAccount {
     ) -> Option<MemoryReservation> {
         let mut state = self.state.lock();
         if let Some(budget) = self.budget {
-            let total = Self::sum_locked(&state);
+            let total = state.total();
             if total.saturating_add(extra) > budget {
                 return None;
             }
@@ -194,6 +234,28 @@ impl MemoryAccount {
             account: Arc::clone(self),
             delta: extra,
         })
+    }
+}
+
+/// Runs the enclosed action when dropped. Used to reconcile the engine
+/// ledger after a WAL append, whatever path the surrounding apply takes:
+/// a reservation released by an error drop would otherwise leave charges
+/// lagging work that is already durable.
+pub(crate) struct ScopeGuard<F: FnMut()> {
+    action: Option<F>,
+}
+
+impl<F: FnMut()> Drop for ScopeGuard<F> {
+    fn drop(&mut self) {
+        if let Some(mut action) = self.action.take() {
+            action();
+        }
+    }
+}
+
+pub(crate) fn scope_guard<F: FnMut()>(action: F) -> ScopeGuard<F> {
+    ScopeGuard {
+        action: Some(action),
     }
 }
 
@@ -260,5 +322,31 @@ mod tests {
         assert_eq!(account.headroom(), Some(80));
 
         assert_eq!(MemoryAccount::new(None).headroom(), None);
+    }
+
+    #[test]
+    fn reconcile_if_current_never_lowers_below_a_newer_commit() {
+        let account = Arc::new(MemoryAccount::new(Some(500)));
+        account.register("a", 100);
+        // A checkpoint-time snapshot observes version V and quota 100.
+        let stale_version = account.version("a");
+        // A write then commits a larger charge before the reconcile lands.
+        let reservation = account.try_reserve_write("a", 100, 300).unwrap();
+        reservation.commit("a", 300);
+        account.reconcile_if_current("a", 100, stale_version);
+        assert_eq!(account.used(), 300);
+        // A fresh snapshot reconciles after a second write has committed.
+        let fresh_version = account.version("a");
+        account.reconcile_if_current("a", 250, fresh_version);
+        assert_eq!(account.used(), 250);
+        // Re-registering under the same name must not accept the old version.
+        account.unregister("a");
+        account.register("a", 40);
+        account.reconcile_if_current("a", 999, stale_version);
+        assert_eq!(account.used(), 40);
+        // The running total tracks every mutation, including removals.
+        account.unregister("a");
+        assert_eq!(account.used(), 0);
+        assert_eq!(account.total_locked(), 0);
     }
 }

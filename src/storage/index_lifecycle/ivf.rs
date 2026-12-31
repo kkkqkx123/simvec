@@ -282,6 +282,63 @@ impl CollectionStore {
                 rebuild_starts.push(local_segment);
             }
         }
+        // Rebuilding completed segments trains k-means per segment: reserve
+        // the whole drain pass once (one shared sample, per-segment
+        // centroids) instead of sampling against an unreserved snapshot
+        // per segment. The first segment's incremental assignments above
+        // operate on the published index and need no reservation. A refused
+        // reservation retains the pending slots for the next tick.
+        let _build_guard = if rebuild_starts.is_empty() {
+            None
+        } else {
+            let sample_bytes = crate::storage::build_budget::sample_budget_bytes(
+                &self.storage,
+                self.quota_used_bytes(),
+                self.memory_account().as_ref(),
+            );
+            if sample_bytes == 0 {
+                self.metrics.record_build_budget_skip();
+                None
+            } else {
+                let live_in_segments: u64 = {
+                    let tombstones = files.tombstones.load();
+                    rebuild_starts
+                        .iter()
+                        .map(|&start| {
+                            let end = (start + step).min(boundary);
+                            (start..end)
+                                .filter(|slot| !tombstones.bit(*slot as usize))
+                                .count() as u64
+                        })
+                        .sum()
+                };
+                let plan = crate::storage::build_budget::ivf_plan(
+                    &config,
+                    metric,
+                    dim as usize,
+                    live_in_segments,
+                    rebuild_starts.len(),
+                    sample_bytes,
+                );
+                self.begin_build(plan)
+            }
+        };
+        if _build_guard.is_none() && !rebuild_starts.is_empty() {
+            for &start in &rebuild_starts {
+                let end = (start + step).min(boundary);
+                failed.extend(
+                    pending
+                        .iter()
+                        .copied()
+                        .filter(|slot| *slot >= start && *slot < end),
+                );
+            }
+            rebuild_starts.clear();
+        }
+        let sample_budget = _build_guard
+            .as_ref()
+            .map(|guard| guard.sample_bytes)
+            .unwrap_or(0);
         for start in rebuild_starts {
             let end = (start + step).min(boundary);
             match self.rebuild_segment_ivf(
@@ -295,11 +352,7 @@ impl CollectionStore {
                     grouped: false,
                 },
                 &config,
-                crate::storage::build_budget::sample_budget_bytes(
-                    &self.storage,
-                    self.quota_used_bytes(),
-                    self.memory_account().as_ref(),
-                ),
+                sample_budget,
             ) {
                 Ok(Some(segment)) => {
                     if let Some(existing) = segments.iter_mut().find(|s| s.start == start) {
@@ -349,6 +402,7 @@ impl CollectionStore {
             self.memory_account().as_ref(),
         );
         if sample_budget == 0 {
+            self.metrics.record_build_budget_skip();
             return 0.0;
         }
         let spherical_factor = crate::storage::build_budget::ivf_spherical_factor(metric);
@@ -359,6 +413,16 @@ impl CollectionStore {
         if max_samples == 0 {
             return 0.0;
         }
+        // Sampling decodes rows and (for Cosine/Dot) normalizes copies of
+        // them; hold that transient peak in a build reservation for the
+        // duration of the measurement instead of sampling unreserved.
+        let _build_guard = match self.begin_build(crate::storage::build_budget::BuildPlan {
+            extra: sample_budget.saturating_mul(spherical_factor),
+            sample_bytes: sample_budget,
+        }) {
+            Some(guard) => guard,
+            None => return 0.0,
+        };
         let sample_limit = index.config().sample_limit.max(1).min(max_samples);
         let samples = IvfIndex::sample_plan(sample_limit, next_slot);
         if samples.is_empty() {

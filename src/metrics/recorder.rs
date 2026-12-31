@@ -157,6 +157,11 @@ pub struct Metrics {
     quota_soft_hits: AtomicU64,
     quota_soft_degraded: AtomicU64,
     quota_hard_rejects: AtomicU64,
+    /// Builds and drains skipped because the build or engine budget refused
+    /// admission (the collection keeps serving exact scan).
+    build_budget_skips: AtomicU64,
+    /// Queries whose requested ef_search was clamped by the configured cap.
+    ef_search_clamps: AtomicU64,
 
     /// WAL batch flushes. Paired with `wal_txns_flushed` this is the group
     /// size: a ratio above 1 means concurrent writers shared an fsync.
@@ -235,6 +240,8 @@ impl Default for Metrics {
             quota_soft_hits: AtomicU64::new(0),
             quota_soft_degraded: AtomicU64::new(0),
             quota_hard_rejects: AtomicU64::new(0),
+            build_budget_skips: AtomicU64::new(0),
+            ef_search_clamps: AtomicU64::new(0),
             wal_flushes: AtomicU64::new(0),
             wal_txns_flushed: AtomicU64::new(0),
             apply_queue_depth: AtomicU64::new(0),
@@ -538,6 +545,19 @@ impl Metrics {
         self.quota_hard_rejects.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record one build or drain skipped by budget admission (`begin_build`
+    /// refused). Exact scan keeps serving, so this is a degradation signal,
+    /// not an error.
+    pub fn record_build_budget_skip(&self) {
+        self.build_budget_skips.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one query whose effective ef_search was clamped to the
+    /// configured cap.
+    pub fn record_ef_search_clamp(&self) {
+        self.ef_search_clamps.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record one committed WAL checkpoint (derived files flushed and the log
     /// truncated).
     pub fn record_checkpoint(&self, elapsed: Duration) {
@@ -641,6 +661,8 @@ impl Metrics {
             quota_soft_hits: self.quota_soft_hits.load(Ordering::Relaxed),
             quota_soft_degraded: self.quota_soft_degraded.load(Ordering::Relaxed),
             quota_hard_rejects: self.quota_hard_rejects.load(Ordering::Relaxed),
+            build_budget_skips: self.build_budget_skips.load(Ordering::Relaxed),
+            ef_search_clamps: self.ef_search_clamps.load(Ordering::Relaxed),
 
             wal_flushes: self.wal_flushes.load(Ordering::Relaxed),
             wal_txns_flushed: self.wal_txns_flushed.load(Ordering::Relaxed),
@@ -711,6 +733,8 @@ impl Metrics {
             &self.quota_soft_hits,
             &self.quota_soft_degraded,
             &self.quota_hard_rejects,
+            &self.build_budget_skips,
+            &self.ef_search_clamps,
             &self.wal_flushes,
             &self.wal_txns_flushed,
             &self.apply_queue_depth,

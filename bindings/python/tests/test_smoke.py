@@ -3,7 +3,7 @@
 import tempfile
 import unittest
 
-from simvec import Engine, NotFoundError
+from simvec import Engine, NotFoundError, SimvecError
 
 
 class BindingSmokeTest(unittest.TestCase):
@@ -194,6 +194,23 @@ class BindingSmokeTest(unittest.TestCase):
                 self.assertEqual(engine.get_default_hnsw_config()["m"], 8)
                 self.assertIsNotNone(engine.get_default_ivf_config())
                 self.assertIsNotNone(engine.get_default_quantization_config())
+
+    def test_storage_json_budget_is_enforced(self):
+        # A 1-byte engine budget opens fine (existing data may exceed it) but
+        # rejects growth, proving the JSON storage config reached the engine.
+        with tempfile.TemporaryDirectory() as root:
+            engine = Engine(root, storage={"memory_budget_bytes": 1})
+            try:
+                engine.create_collection(
+                    "docs", {"vector_size": 4, "distance": "Cosine", "index": "Flat"}
+                )
+                with self.assertRaises(SimvecError):
+                    engine.upsert("docs", "1", [1.0, 0.0, 0.0, 0.0])
+            finally:
+                engine.close()
+            # Unknown storage fields are rejected at open, not dropped.
+            with self.assertRaises(SimvecError):
+                Engine(root, storage={"memory_budget_byte": 5})
 
 
 if __name__ == "__main__":

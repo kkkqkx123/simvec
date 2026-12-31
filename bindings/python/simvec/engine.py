@@ -139,9 +139,22 @@ def _vector_array(vector):
 class Engine:
     """Owner of one native engine handle rooted at a directory."""
 
-    def __init__(self, path):
+    def __init__(self, path, storage=None):
+        """Open the engine at ``path``.
+
+        ``storage`` optionally carries engine-level ``StorageConfig``
+        overrides as a dict (partial, merged over the defaults in native
+        code) or a JSON string: for example
+        ``{"memory_budget_bytes": 1 << 30, "max_query_limit": 1000}``.
+        """
         handle = ctypes.c_void_p()
-        code = _lib.simvec_open(_encode_str(str(path)), ctypes.byref(handle))
+        if storage is None:
+            code = _lib.simvec_open(_encode_str(str(path)), ctypes.byref(handle))
+        else:
+            payload = storage if isinstance(storage, str) else json.dumps(storage)
+            code = _lib.simvec_open_with_storage_json(
+                _encode_str(str(path)), _encode_str(payload), ctypes.byref(handle)
+            )
         if code != errors.SIMVEC_OK:
             raw = _lib.simvec_last_error_text()
             message = _take_string(raw)

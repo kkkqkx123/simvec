@@ -107,7 +107,7 @@ impl KindStore {
             sparse_dtype_params.into(),
             sparse_index_type,
         )?;
-        Ok(Arc::new(Self {
+        let store = Arc::new(Self {
             dir: dir.to_path_buf(),
             _dir_lock: dir_lock,
             generation_poisoned: AtomicBool::new(false),
@@ -130,7 +130,11 @@ impl KindStore {
             inner: Mutex::new(Inner::default()),
             wal,
             storage: storage.clone(),
-            memory_account: RwLock::new(None),
+            memory_account: RwLock::new(
+                storage.memory_budget_bytes.map(|budget| {
+                    Arc::new(crate::engine::memory::MemoryAccount::new(Some(budget)))
+                }),
+            ),
             gate: Mutex::new(()),
             checkpoint_gate_wait_us: AtomicU64::new(0),
             maintenance_error: Mutex::new(None),
@@ -142,7 +146,9 @@ impl KindStore {
             payloads: arc_swap::ArcSwap::from(Arc::new(payloads)),
             postings: arc_swap::ArcSwap::from(Arc::new(postings)),
             multi: arc_swap::ArcSwap::from_pointee(multi),
-        }))
+        });
+        store.register_standalone_account();
+        Ok(store)
     }
 
     /// Open an existing kind collection: map the vector file, load the posting
@@ -259,7 +265,11 @@ impl KindStore {
             inner: Mutex::new(Inner::default()),
             wal,
             storage: storage.clone(),
-            memory_account: RwLock::new(None),
+            memory_account: RwLock::new(
+                storage.memory_budget_bytes.map(|budget| {
+                    Arc::new(crate::engine::memory::MemoryAccount::new(Some(budget)))
+                }),
+            ),
             gate: Mutex::new(()),
             checkpoint_gate_wait_us: AtomicU64::new(0),
             maintenance_error: Mutex::new(None),
@@ -288,6 +298,7 @@ impl KindStore {
         // payloads. Replay-time incremental sync above was a no-op until the
         // defs existed, so this full pass is what makes the index complete.
         store.rebuild_payload_indexes();
+        store.register_standalone_account();
         if warm_on_open {
             store.prefetch_if_cached(None);
         }

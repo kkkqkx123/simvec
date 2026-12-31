@@ -402,6 +402,12 @@ impl SpaceAnn {
         self.save_topology(rows_hash, slots.len() as u64)
     }
 
+    /// Whether this space carries quantized codes that a rebuild may need
+    /// to retrain (build admission charges one shared training sample).
+    pub(crate) fn has_quant(&self) -> bool {
+        self.quant.is_some()
+    }
+
     /// Whether this space traverses quantized codes (observability + tests).
     pub(crate) fn quantization_state(&self) -> &'static str {
         match self.quant.as_ref() {

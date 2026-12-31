@@ -103,17 +103,39 @@ impl NamedStore {
             self.quota_used_bytes(),
             self.memory_account().as_ref(),
         );
+        // Graph transient bytes are per space (only points carrying that
+        // space become nodes), while the training sample is gathered,
+        // consumed and dropped one space at a time, so the plan charges it
+        // once rather than once per space. Named spaces never train Product
+        // codes, so no codebook term belongs in this plan.
         let mut plan = crate::storage::build_budget::BuildPlan::default();
-        for space_ann in ann.values() {
-            plan.accumulate(
-                crate::storage::build_budget::hnsw_plan(
-                    space_ann.graph_config(),
-                    inner.live_count as u64,
-                )
-                .with_sample(sample_bytes),
-            );
+        let mut any_quant = false;
+        for (name, space_ann) in ann.iter() {
+            let live_in_space = self
+                .vector_access_params(name)
+                .map(|(space_idx, _, _, _)| {
+                    inner
+                        .points
+                        .iter()
+                        .filter(|point| {
+                            point
+                                .as_ref()
+                                .is_some_and(|point| point.blobs.contains_key(&space_idx))
+                        })
+                        .count() as u64
+                })
+                .unwrap_or(0);
+            plan.accumulate(crate::storage::build_budget::hnsw_plan(
+                space_ann.graph_config(),
+                live_in_space,
+            ));
+            any_quant |= space_ann.has_quant();
         }
-        if sample_bytes == 0 {
+        if any_quant {
+            plan = plan.with_sample(sample_bytes);
+        }
+        if any_quant && sample_bytes == 0 {
+            self.metrics().record_build_budget_skip();
             tracing::info!(
                 collection = %self.name,
                 "no sample budget left; skipping named ANN rebuild"
@@ -128,7 +150,10 @@ impl NamedStore {
             plan,
         ) {
             Some(guard) => guard,
-            None => return Ok(()),
+            None => {
+                self.metrics().record_build_budget_skip();
+                return Ok(());
+            }
         };
         let sample = build_guard.sample_bytes;
         for (name, index) in ann.iter() {

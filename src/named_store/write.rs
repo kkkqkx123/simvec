@@ -25,6 +25,21 @@ fn validate_payload(payload: Option<&str>, max_payload_bytes: Option<u64>) -> Re
     Ok(())
 }
 
+/// Admission projection for sparse growth in one record: every nonzero term
+/// can add a dictionary entry, a doc_freq entry and a pending posting, so
+/// the projection charges the shared per-term constant per nonzero. Dense
+/// and multi spaces contribute nothing here; their per-point projection
+/// already covers the vector bytes.
+fn sparse_projection_bytes(vectors: &BTreeMap<String, VectorData>) -> u64 {
+    vectors.values().fold(0u64, |acc, data| match data {
+        VectorData::Sparse { indices, .. } => acc.saturating_add(
+            (indices.len() as u64)
+                .saturating_mul(crate::storage::postings::SPARSE_TERM_PROJECTION_BYTES),
+        ),
+        _ => acc,
+    })
+}
+
 impl NamedStore {
     /// WAL-backed upsert of a batch of named points. Each point must carry
     /// the full declared space set; the upsert replaces the point's whole
@@ -159,10 +174,15 @@ impl NamedStore {
         let projected_add: u64 = records
             .iter()
             .map(|record| match record {
-                WalRecord::UpsertVectors { payload, .. } => self
+                WalRecord::UpsertVectors {
+                    vectors, payload, ..
+                } => self
                     .quota_per_point_bytes()
+                    .saturating_add(sparse_projection_bytes(vectors))
                     .saturating_add(payload.as_ref().map_or(0, |s| s.len() as u64)),
-                WalRecord::PatchNamedVectors { .. } => self.quota_per_point_bytes(),
+                WalRecord::PatchNamedVectors { vectors, .. } => self
+                    .quota_per_point_bytes()
+                    .saturating_add(sparse_projection_bytes(vectors)),
                 WalRecord::SetPayload { payload, .. } => {
                     payload.as_ref().map_or(0, |s| s.len() as u64)
                 }
@@ -185,6 +205,11 @@ impl NamedStore {
             ops: records.clone(),
         })?;
         inner.next_lsn += 1;
+        // The record is durable from here on, including on error returns
+        // below: reconcile the engine ledger on every exit path so charges
+        // never lag work that reached the WAL.
+        let _ledger_guard =
+            crate::engine::memory::scope_guard(|| self.reconcile_engine_budget());
         // Collect slots whose ANN neighborhood must be maintained. Each
         // upsert allocates a fresh slot (append-only) and tombstones the old
         // one; each delete tombstones its slot; each in-place patch (K-3b)
@@ -391,21 +416,27 @@ impl NamedStore {
             .iter()
             .filter(|r| matches!(r, WalRecord::UpsertVectors { .. }))
             .count() as u64;
-        if fresh > 0 {
-            let payload_bytes: u64 = records
-                .iter()
-                .map(|r| match r {
-                    WalRecord::UpsertVectors { payload, .. } => {
-                        payload.as_ref().map_or(0, |s| s.len() as u64)
-                    }
-                    WalRecord::SetPayload { payload, .. } => {
-                        payload.as_ref().map_or(0, |s| s.len() as u64)
-                    }
-                    WalRecord::SetPayloadField { value, .. } => value.len() as u64,
-                    _ => 0,
-                })
-                .sum();
-            self.check_byte_quota(fresh, payload_bytes)?;
+        // Payload-only batches are charged too: the second projection term
+        // carries payload bytes plus sparse growth, so a batch with no
+        // upserts still cannot bypass the hard byte quota through a large
+        // payload.
+        let extra_bytes: u64 = records
+            .iter()
+            .map(|r| match r {
+                WalRecord::UpsertVectors {
+                    vectors, payload, ..
+                } => sparse_projection_bytes(vectors)
+                    .saturating_add(payload.as_ref().map_or(0, |s| s.len() as u64)),
+                WalRecord::PatchNamedVectors { vectors, .. } => sparse_projection_bytes(vectors),
+                WalRecord::SetPayload { payload, .. } => {
+                    payload.as_ref().map_or(0, |s| s.len() as u64)
+                }
+                WalRecord::SetPayloadField { value, .. } => value.len() as u64,
+                _ => 0,
+            })
+            .sum();
+        if fresh > 0 || extra_bytes > 0 {
+            self.check_byte_quota(fresh, extra_bytes)?;
         }
         Ok(())
     }

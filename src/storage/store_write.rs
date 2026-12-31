@@ -111,9 +111,10 @@ impl CollectionStore {
                     _ => 0,
                 })
                 .sum();
-            if fresh > 0 {
-                self.check_byte_quota_locked(&inner, fresh, payload_bytes)?;
-            }
+            // Payload-only batches are charged too: the projection term
+            // carries their payload bytes, so set-payload writes cannot
+            // bypass the hard byte quota when no upsert rides along.
+            self.check_byte_quota_locked(&inner, fresh, payload_bytes)?;
             let reservation =
                 self.reserve_engine_budget_locked(&inner, fresh, payload_bytes)?;
             self.reserve_slots_locked(&mut inner, ops);
@@ -136,6 +137,10 @@ impl CollectionStore {
                 if let Some(reservation) = reservation {
                     reservation.release();
                 }
+                // The transaction may have reached the WAL and partially
+                // applied before failing; reconcile so the ledger reflects
+                // whatever became durable instead of the pre-write charge.
+                self.reconcile_engine_budget();
             }
         }
         outcome

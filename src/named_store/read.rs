@@ -163,6 +163,15 @@ impl NamedStore {
         }
     }
 
+    /// Register this collection with the standalone account created at open
+    /// when a budget was configured. Engine-driven opens replace it via
+    /// `bind_memory_account` before any write.
+    pub(crate) fn register_standalone_account(&self) {
+        if let Some(account) = self.memory_account() {
+            account.register(&self.name, self.quota_used_bytes());
+        }
+    }
+
     /// Bind the engine-wide admission account.
     pub(crate) fn bind_memory_account(&self, account: Arc<crate::engine::memory::MemoryAccount>) {
         *self.memory_account.write() = Some(account);
@@ -189,9 +198,13 @@ impl NamedStore {
     }
 
     /// Publish the collection's current estimate after space was reclaimed.
+    /// The version is captured before the estimate so a write committing in
+    /// between is never overwritten by this older snapshot.
     pub(crate) fn reconcile_engine_budget(&self) {
         if let Some(account) = self.memory_account() {
-            account.reconcile(&self.name, self.quota_used_bytes());
+            let version = account.version(&self.name);
+            let bytes = self.quota_used_bytes();
+            account.reconcile_if_current(&self.name, bytes, version);
         }
     }
 

@@ -117,6 +117,7 @@ impl LocalVectorEngine {
                 quota_soft_bytes: soft,
                 quota_hard_bytes: named.max_bytes(),
                 quota_soft_exceeded: soft.is_some_and(|s| used > s),
+                resident_bytes: named.memory_bytes(),
             });
         }
         if let Some(kind) = self.kind_store(collection)? {
@@ -143,6 +144,7 @@ impl LocalVectorEngine {
                 quota_soft_bytes: soft,
                 quota_hard_bytes: kind.max_bytes(),
                 quota_soft_exceeded: soft.is_some_and(|s| used > s),
+                resident_bytes: kind.memory_bytes(),
             });
         }
         Ok(self.store(collection)?.maintenance_status())

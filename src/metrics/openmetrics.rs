@@ -238,6 +238,20 @@ impl MetricsSnapshot {
             "quota_hard_rejects",
             self.quota_hard_rejects,
         );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "build_budget_skips",
+            self.build_budget_skips,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "ef_search_clamps",
+            self.ef_search_clamps,
+        );
         // Commit queue.
         om_counter(&mut out, prefix, labels, "wal_flushes", self.wal_flushes);
         om_counter(

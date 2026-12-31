@@ -43,7 +43,7 @@ mod write;
 pub(crate) use self::score::score_pair_with_norm;
 pub(crate) use self::score::sparse_scores;
 pub use self::write::named_upsert_record;
-pub(crate) use crate::kind_store::truncate_topk;
+pub(crate) use crate::kind_store::TopKCollector;
 
 /// One live point of a named collection: a handle to its blob plus payload.
 /// The vectors are decoded out of the blob on demand, per space.

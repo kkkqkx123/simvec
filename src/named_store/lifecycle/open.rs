@@ -103,7 +103,7 @@ impl NamedStore {
         )?;
         let postings = open_postings(&data_dir, &meta.spaces, None)?;
         let ann = build_ann_map(&data_dir, &meta.spaces)?;
-        Ok(Arc::new(Self {
+        let store = Arc::new(Self {
             dir: dir.to_path_buf(),
             _dir_lock: dir_lock,
             generation_poisoned: AtomicBool::new(false),
@@ -116,7 +116,11 @@ impl NamedStore {
             inner: Mutex::new(Inner::default()),
             wal,
             storage: storage.clone(),
-            memory_account: RwLock::new(None),
+            memory_account: RwLock::new(
+                storage.memory_budget_bytes.map(|budget| {
+                    Arc::new(crate::engine::memory::MemoryAccount::new(Some(budget)))
+                }),
+            ),
             gate: Mutex::new(()),
             checkpoint_gate_wait_us: AtomicU64::new(0),
             maintenance_error: Mutex::new(None),
@@ -130,7 +134,9 @@ impl NamedStore {
             ann: arc_swap::ArcSwap::from_pointee(ann),
             multi: arc_swap::ArcSwap::from(Arc::new(multi)),
             dtype_map,
-        }))
+        });
+        store.register_standalone_account();
+        Ok(store)
     }
 
     /// Open an existing named collection: map each space's column, load the
@@ -258,7 +264,11 @@ impl NamedStore {
             inner: Mutex::new(Inner::default()),
             wal,
             storage: storage.clone(),
-            memory_account: RwLock::new(None),
+            memory_account: RwLock::new(
+                storage.memory_budget_bytes.map(|budget| {
+                    Arc::new(crate::engine::memory::MemoryAccount::new(Some(budget)))
+                }),
+            ),
             gate: Mutex::new(()),
             checkpoint_gate_wait_us: AtomicU64::new(0),
             maintenance_error: Mutex::new(None),
@@ -285,6 +295,7 @@ impl NamedStore {
             store.inner.lock().next_lsn = last.saturating_add(1);
         }
         store.rebuild_payload_indexes();
+        store.register_standalone_account();
         if warm_on_open {
             store.prefetch_if_cached(None);
         }

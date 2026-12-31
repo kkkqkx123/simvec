@@ -74,6 +74,30 @@ fn planner_honors_per_space_threshold_override() {
     assert!(prefer_posting_scan(&p, &[1, 2], 1000, Some(42), Some(40)));
 }
 
+#[test]
+fn topk_collector_matches_truncate_topk_including_ties() {
+    // Scores descend with repeats at the boundary: ties keep the smaller
+    // slots, exactly like the sort-based truncation.
+    let input: Vec<(u32, f32)> = (0..50u32)
+        .map(|slot| (slot, ((50 - slot) / 5) as f32))
+        .collect();
+    // need == 0 is unreachable in the search paths (limit 0 returns early)
+    // and intentionally collects nothing here, unlike truncate_topk which
+    // sorts in place; every reachable window must match it exactly.
+    let mut empty = TopKCollector::new(0, 0);
+    empty.push(1, 1.0);
+    assert!(empty.finish().is_empty());
+    for (offset, limit) in [(0, 1), (0, 7), (3, 7), (40, 7), (0, 100)] {
+        let mut expected = input.clone();
+        truncate_topk(&mut expected, offset, limit);
+        let mut collector = TopKCollector::new(offset, limit);
+        for (slot, score) in &input {
+            collector.push(*slot, *score);
+        }
+        assert_eq!(collector.finish(), expected, "offset={offset} limit={limit}");
+    }
+}
+
 fn sorted_top(scores: Vec<(u32, f32)>, k: usize) -> Vec<(u32, f32)> {
     let mut s = scores;
     truncate_topk(&mut s, 0, k);

@@ -322,6 +322,9 @@ pub(crate) fn prefer_posting_scan(
 /// Keep only the best `offset + limit` entries in score order, leaving the
 /// tail unexamined. The surviving prefix is fully sorted so callers can
 /// apply offset and limit directly. Ties break by ascending slot.
+/// Retained for tests and as the reference ordering for [`TopKCollector`];
+/// production exact scans collect through the streaming collector.
+#[allow(dead_code)]
 pub(crate) fn truncate_topk(scored: &mut Vec<(u32, f32)>, offset: usize, limit: usize) {
     let need = offset.saturating_add(limit);
     if need == 0 || scored.len() <= need {
@@ -331,6 +334,80 @@ pub(crate) fn truncate_topk(scored: &mut Vec<(u32, f32)>, offset: usize, limit: 
     scored.select_nth_unstable_by(need, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     scored.truncate(need);
     scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+}
+
+/// One kept candidate in a [`TopKCollector`] heap. Ordering ranks the
+/// worst kept entry (lowest score, then largest slot, matching the
+/// ascending-slot tie-break of the final order) as the minimum, so a
+/// `Reverse` heap surfaces it at the top.
+struct TopKCand {
+    slot: u32,
+    score: f32,
+}
+
+impl PartialEq for TopKCand {
+    fn eq(&self, other: &Self) -> bool {
+        self.slot == other.slot && self.score.total_cmp(&other.score) == Ordering::Equal
+    }
+}
+impl Eq for TopKCand {}
+impl PartialOrd for TopKCand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for TopKCand {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.slot.cmp(&self.slot))
+    }
+}
+
+/// Streaming top-K collector for exact scans: keeps at most
+/// `offset + limit` candidates in a heap instead of materializing every
+/// scored point, then finishes in the same order [`truncate_topk`] leaves.
+pub(crate) struct TopKCollector {
+    need: usize,
+    heap: BinaryHeap<std::cmp::Reverse<TopKCand>>,
+}
+
+impl TopKCollector {
+    pub(crate) fn new(offset: usize, limit: usize) -> Self {
+        Self {
+            need: offset.saturating_add(limit),
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, slot: u32, score: f32) {
+        if self.need == 0 {
+            return;
+        }
+        let cand = TopKCand { slot, score };
+        if self.heap.len() < self.need {
+            self.heap.push(std::cmp::Reverse(cand));
+            return;
+        }
+        if let Some(std::cmp::Reverse(worst)) = self.heap.peek() {
+            let better = score.total_cmp(&worst.score) == Ordering::Greater
+                || (score.total_cmp(&worst.score) == Ordering::Equal && slot < worst.slot);
+            if better {
+                self.heap.pop();
+                self.heap.push(std::cmp::Reverse(cand));
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> Vec<(u32, f32)> {
+        let mut scored: Vec<(u32, f32)> = self
+            .heap
+            .into_iter()
+            .map(|std::cmp::Reverse(cand)| (cand.slot, cand.score))
+            .collect();
+        scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        scored
+    }
 }
 
 /// Sparse similarity: merge two strictly-increasing index lists.

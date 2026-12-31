@@ -160,6 +160,11 @@ pub struct MaintenanceStatus {
     /// Whether the current estimate has crossed the soft quota.
     #[serde(default)]
     pub quota_soft_exceeded: bool,
+    /// Lower-bound estimate of heap structures held resident (id views,
+    /// filter/index structures, posting dictionaries). Display-only: quota
+    /// admission stays on `quota_used_bytes`, and the two must not be added.
+    #[serde(default)]
+    pub resident_bytes: u64,
 }
 
 /// Operational state of one space in a named/kind collection.
@@ -437,6 +442,11 @@ impl MaintenanceStatus {
             &mut out,
             "maintenance_quota_used_bytes",
             self.quota_used_bytes as f64,
+        );
+        gauge(
+            &mut out,
+            "maintenance_resident_bytes",
+            self.resident_bytes as f64,
         );
         gauge(
             &mut out,

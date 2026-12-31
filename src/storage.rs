@@ -477,6 +477,7 @@ impl CollectionStore {
             quota_soft_bytes: inner.meta.soft_bytes,
             quota_hard_bytes: inner.meta.max_bytes,
             quota_soft_exceeded: inner.meta.soft_bytes.is_some_and(|soft| quota_used > soft),
+            resident_bytes: self.resident_bytes(),
         }
     }
 

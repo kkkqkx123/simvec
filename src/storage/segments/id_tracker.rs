@@ -490,8 +490,7 @@ impl ColdIdTracker {
 
     /// Heap estimate of the view: one slot header plus the owned uuid bytes
     /// (numeric ids are inline). Used to prove the sorted view is cheaper
-    /// than a hash entry per id.
-    #[cfg(test)]
+    /// than a hash entry per id, and for the dense resident estimate.
     pub(crate) fn memory_bytes(&self) -> usize {
         self.numeric.len() * (size_of::<u64>() + size_of::<ColdSlot>())
             + self

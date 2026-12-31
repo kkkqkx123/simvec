@@ -88,6 +88,14 @@ const FORMAT_VERSION: u32 = 3;
 /// byte budget (the on-disk representation is compressed).
 const PENDING_POSTING_BYTES: usize = 8;
 
+/// Conservative per-nonzero write projection for admission accounting: a new
+/// term occurrence can add a dictionary entry (48 B in `heap_bytes`), a
+/// doc_freq entry (16 B) and a pending posting entry (24 B), on top of the
+/// stored index/weight pair. Write admission charges this per sparse nonzero
+/// so a batch introducing many new terms cannot pass the quota check before
+/// its heap growth exists.
+pub(crate) const SPARSE_TERM_PROJECTION_BYTES: u64 = 48 + 16 + 24 + 8;
+
 /// One stored record: its offset inside the bucket, total byte length and the
 /// number of postings (used for df accounting).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

@@ -59,12 +59,43 @@ impl CollectionStore {
         self.estimate_locked(&inner)
     }
 
+    /// Lower-bound estimate of heap structures held resident for this
+    /// collection: frozen id views, filter bitmaps, payload index
+    /// structures and any in-memory quantization codebook. Mmap pages and
+    /// the OS page cache are deliberately excluded, so this complements
+    /// rather than replaces the admission estimate.
+    pub fn resident_bytes(&self) -> u64 {
+        let inner = self.inner.read();
+        let cold: usize = inner.cold.iter().map(|view| view.memory_bytes()).sum();
+        let mut total = cold as u64;
+        total = total.saturating_add(inner.filter_bitmap.allocated_bytes() as u64);
+        total = total.saturating_add(inner.payload_indexes.estimated_bytes());
+        let data = self.data_arc();
+        if let Some(q) = data.quant.read().as_ref() {
+            if let Some(codebook) = q.meta_snapshot().codebook.as_ref() {
+                total = total.saturating_add(codebook.len() as u64 * 4);
+            }
+        }
+        total
+    }
+
     /// Whether the collection's admission estimate has crossed its optional
     /// soft byte quota.
     pub fn quota_soft_exceeded(&self) -> bool {
         let inner = self.inner.read();
         let used = self.estimate_locked(&inner);
         inner.meta.soft_bytes.is_some_and(|soft| used > soft)
+    }
+
+    /// Register this collection with the standalone account created at open
+    /// when a budget was configured. Engine-driven opens replace the
+    /// standalone account via `bind_memory_account` before any write, so
+    /// this only matters for direct store use.
+    pub(crate) fn register_standalone_account(&self) {
+        if let Some(account) = self.memory_account() {
+            let collection = self.inner.read().meta.collection.clone();
+            account.register(&collection, self.quota_used_bytes());
+        }
     }
 
     /// Bind the engine-wide admission account.
@@ -88,13 +119,17 @@ impl CollectionStore {
             let inner = self.inner.read();
             (inner.meta.collection.clone(), self.estimate_locked(&inner))
         };
-        crate::storage::build_budget::begin_build(
+        let guard = crate::storage::build_budget::begin_build(
             used,
             &self.storage,
             self.memory_account(),
             &collection,
             plan,
-        )
+        );
+        if guard.is_none() {
+            self.metrics.record_build_budget_skip();
+        }
+        guard
     }
 
     /// Reserve the growth of a write against the engine budget. The caller
@@ -116,11 +151,15 @@ impl CollectionStore {
     }
 
     /// Publish the collection's current estimate back to the engine account
-    /// after checkpoint/compaction reclaimed space.
+    /// after checkpoint/compaction reclaimed space. The version is captured
+    /// before the estimate so a write committing in between is never
+    /// overwritten by this older snapshot.
     pub(crate) fn reconcile_engine_budget(&self) {
         if let Some(account) = self.memory_account() {
             let collection = self.inner.read().meta.collection.clone();
-            account.reconcile(&collection, self.quota_used_bytes());
+            let version = account.version(&collection);
+            let bytes = self.quota_used_bytes();
+            account.reconcile_if_current(&collection, bytes, version);
         }
     }
 

@@ -80,10 +80,19 @@ impl CollectionStore {
             query.primary_vector(),
         );
         loop {
+            // Initial capacity is a hint only: bound it by the slots the
+            // segments can actually probe (plus pending), never by the
+            // caller's requested limit times the segment count.
+            let covered_slots: usize = snap
+                .ivf_segments
+                .iter()
+                .map(|segment| (segment.end - segment.start) as usize)
+                .sum();
             let mut candidates = Vec::with_capacity(
                 query
                     .effective_limit()
-                    .saturating_mul(snap.ivf_segments.len().max(1)),
+                    .saturating_mul(snap.ivf_segments.len().max(1))
+                    .min(covered_slots.saturating_add(pending.len())),
             );
             for segment in snap.ivf_segments {
                 let ctx = IvfSearchContext {
@@ -263,7 +272,7 @@ impl CollectionStore {
         let mut ef = query
             .hnsw_ef()
             .unwrap_or_else(|| snap.hnsw_segments[0].graph.default_ef());
-        ef = self.storage.cap_ef_search(ef);
+        ef = self.storage.cap_ef_search_counted(ef, &self.metrics);
         let quant_params = query.quantization.clone().unwrap_or_default();
         let quant_enabled = self.has_quantization() && !quant_params.ignore && !quant_params.exact;
         let mut rescore = false;
@@ -287,7 +296,7 @@ impl CollectionStore {
                             .unwrap_or(default_oversample);
                         ef = self
                             .storage
-                            .cap_ef_search(ef.saturating_mul(oversample).max(ef));
+                            .cap_ef_search_counted(ef.saturating_mul(oversample).max(ef), &self.metrics);
                         rescore = quant_params.default_rescore(&quant.config().quant_type);
                         encoded = Some(q);
                     }
@@ -395,8 +404,9 @@ impl CollectionStore {
             );
             return Ok(results);
         }
-        ef = self.storage.cap_ef_search(
+        ef = self.storage.cap_ef_search_counted(
             (ef * 2).min(snap.hnsw_segments[0].graph.node_count().max(1)),
+            &self.metrics,
         );
         let probe_started = profile.then(Instant::now);
         let (candidates, stats) = self.probe_segmented_hnsw(query, ef, snap, quant)?;

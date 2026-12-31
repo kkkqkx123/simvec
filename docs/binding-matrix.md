@@ -23,16 +23,19 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 用“内部”表示仅在绑定实现内部使用、不对调用者暴露。
 
 引擎级内存与查询上限（`StorageConfig` 的 `memory_budget_bytes`、`build_memory_budget_bytes`、
-`max_query_limit`、`max_query_ef_search`、`max_payload_bytes`）仅由 Rust API 与命令行
-`--storage` / `--storage-file` 配置；C ABI、五绑定与 wasm 的打开接口不传该结构，一律使用缺省不设限。
+`max_query_limit`、`max_query_ef_search`、`max_payload_bytes`）由 Rust API 与命令行
+`--storage` / `--storage-file` 配置，并经 C ABI 的 `simvec_open_with_storage_json`
+（部分 JSON 合并到默认存储配置、未知字段拒绝）与 Python `Engine(path, storage=...)` 透传；
+JS、Go、Java、R 与 wasm 的打开接口仍不传该结构，一律使用缺省不设限。
 `process_metrics` JSON 中的 `memory_budget_bytes`、`memory_used_bytes`、`memory_reserved_bytes`、
-`memory_over_budget` 以及 `collection_metrics` JSON 中的 `quota_soft_degraded` 随现有观测接口在原样透传的绑定中可见，不新增 C ABI 符号。
+`memory_over_budget` 以及 `collection_metrics` JSON 中的 `quota_soft_degraded`、
+`build_budget_skips`、`ef_search_clamps` 随现有观测接口在原样透传的绑定中可见。
 
 ## 生命周期与错误原语
 
 | 能力 | C API | Python Engine | JS Engine | Go Engine | Java Engine | R | 备注 |
 |---|---|---|---|---|---|---|---|
-| 打开引擎 | `simvec_open` | `Engine(path)` 构造器 | `new Engine(dirPath)` | `NewEngine(dir)` | `new Engine(dirPath)` | `simvec_open(path)` 构造环境对象 | 五端齐全 |
+| 打开引擎 | `simvec_open`、`simvec_open_with_storage_json` | `Engine(path, storage=...)` 构造器 | `new Engine(dirPath)` | `NewEngine(dir)` | `new Engine(dirPath)` | `simvec_open(path)` 构造环境对象 | 五端齐全 |
 | 关闭引擎 | `simvec_close` | `close`，上下文管理器与析构兜底 | `close`，`closed` 属性与显式资源管理 | `Close`，`Closed` 查询与终结器兜底 | `close`，`isClosed` 查询、资源块写法与回收器兜底 | `simvec_close`，可重复调用与终结器兜底，`simvec_closed` 查询 | 五端齐全 |
 | 释放返回字符串 | `simvec_free_string` | 内部调用 | 内部调用 | 内部调用 | 内部调用 | 内部调用 | 调用者不可见是正确设计 |
 | 查询最近错误码 | `simvec_errcode` | `last_code` 只读属性 | `lastCode` 只读属性 | `LastCode` 只读访问 | `lastCode` 只读访问 | `simvec_last_code` | 异常之外可主动查询 |

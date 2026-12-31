@@ -80,7 +80,11 @@ impl CollectionStore {
             .offset
             .unwrap_or(0)
             .saturating_add(query.effective_limit());
-        let quant_k = (k * oversample).min(next_slot as usize).max(k);
+        // Saturating width, bounded by the slots that exist: oversample is
+        // at least 1, so this still covers k whenever k itself fits.
+        let quant_k = k
+            .saturating_mul(oversample.max(1))
+            .min(next_slot as usize);
         let query_norm = crate::distance::query_norm_for_search(metric, query.primary_vector());
         let scoring = QuantScoring {
             query,
@@ -95,14 +99,14 @@ impl CollectionStore {
             .into_par_iter()
             .filter(|s| !snap.tombstones.bit(*s as usize))
             .fold(
-                || (BinaryHeap::with_capacity(quant_k), Vec::new()),
+                || (BinaryHeap::new(), Vec::new()),
                 |mut acc, s| {
                     self.quant_scan_step(&mut acc.0, &mut acc.1, s, quant_k, &scoring, snap);
                     acc
                 },
             )
             .reduce(
-                || (BinaryHeap::with_capacity(quant_k), Vec::new()),
+                || (BinaryHeap::new(), Vec::new()),
                 |mut acc, other| {
                     for item in other.0.into_iter() {
                         if acc.0.len() < quant_k {

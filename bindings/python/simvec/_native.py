@@ -39,6 +39,8 @@ _engine_p = ctypes.c_void_p
 
 _lib.simvec_open.argtypes = [_c_str, ctypes.POINTER(_engine_p)]
 _lib.simvec_open.restype = ctypes.c_int
+_lib.simvec_open_with_storage_json.argtypes = [_c_str, _c_str, ctypes.POINTER(_engine_p)]
+_lib.simvec_open_with_storage_json.restype = ctypes.c_int
 _lib.simvec_close.argtypes = [_engine_p]
 _lib.simvec_close.restype = ctypes.c_int
 _lib.simvec_free_string.argtypes = [ctypes.c_void_p]

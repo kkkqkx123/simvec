@@ -257,6 +257,9 @@ impl IvfIndex {
             k: config.effective_lists(slots.len() as u64),
             max_iter: config.kmeans_max_iter.max(1),
             seed,
+            memory_limit_bytes: params
+                .sample_budget_bytes
+                .min(kmeans::ELKAN_MEMORY_LIMIT_BYTES as u64),
         };
         let trained = kmeans::train(params.metric, &sample, &opts)?;
         let baseline = baseline_distance(params.metric, &sample, &trained.centroids);

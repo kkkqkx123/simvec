@@ -265,6 +265,22 @@ int simvec_update_index_and_quantization(struct simvec_engine_t *engine,
 int simvec_open(const char *path, struct simvec_engine_t **out);
 
 /**
+ * Open (or create) the engine rooted at `path` with a JSON `StorageConfig`.
+ *
+ * `storage_json` is a partial JSON object merged over the default storage
+ * configuration, so callers set only the knobs they care about (for
+ * example `memory_budget_bytes`); unknown field names are rejected. A null
+ * or empty string is equivalent to `simvec_open`.
+ *
+ * # Safety
+ * - `path` and `storage_json` must be valid null-terminated UTF-8 strings
+ *   (or null for `storage_json`).
+ * - `out` must be a valid out pointer; on success it receives the engine
+ *   handle, on failure it is set to null.
+ */
+int simvec_open_with_storage_json(const char *path, const char *storage_json, struct simvec_engine_t **out);
+
+/**
  * Close an engine and join its maintenance worker.
  *
  * # Safety

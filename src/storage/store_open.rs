@@ -207,14 +207,18 @@ impl CollectionStore {
                 meta.segment_slots,
             ))),
         }));
-        Ok(Arc::new_cyclic(|weak| Self {
+        let store = Arc::new_cyclic(|weak| Self {
             dir: dir.to_path_buf(),
             _dir_lock: dir_lock,
             generation_poisoned: AtomicBool::new(false),
             generation: RwLock::new(generation),
             files,
             storage: storage.clone(),
-            memory_account: RwLock::new(None),
+            memory_account: RwLock::new(
+                storage.memory_budget_bytes.map(|budget| {
+                    Arc::new(crate::engine::memory::MemoryAccount::new(Some(budget)))
+                }),
+            ),
             self_weak: weak.clone(),
             inner: RwLock::new(StoreInner {
                 meta,
@@ -256,7 +260,9 @@ impl CollectionStore {
             build_inserted: AtomicU64::new(0),
             build_points_total: AtomicU64::new(0),
             metrics: Arc::new(Metrics::default()),
-        }))
+        });
+        store.register_standalone_account();
+        Ok(store)
     }
 
     /// Open an existing collection directory, rebuilding the id->slot map and
@@ -399,7 +405,11 @@ impl CollectionStore {
             generation: RwLock::new(generation),
             files: ArcSwap::from(files),
             storage: storage.clone(),
-            memory_account: RwLock::new(None),
+            memory_account: RwLock::new(
+                storage.memory_budget_bytes.map(|budget| {
+                    Arc::new(crate::engine::memory::MemoryAccount::new(Some(budget)))
+                }),
+            ),
             self_weak: weak.clone(),
             inner: RwLock::new(StoreInner {
                 ivf_config: match &meta.index {
@@ -464,6 +474,7 @@ impl CollectionStore {
         }
         store.replay_wal()?;
         store.load_index()?;
+        store.register_standalone_account();
         if warm_on_open {
             store.prefetch_if_cached(None);
         }

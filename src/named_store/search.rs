@@ -5,7 +5,7 @@ use crate::filter;
 use crate::types::query::reject_exact_query_controls;
 use crate::types::{SearchMode, SearchQuery, SearchResult, VectorData};
 
-use super::{score_pair_with_norm, sparse_scores, truncate_topk, NamedStore};
+use super::{score_pair_with_norm, sparse_scores, NamedStore, TopKCollector};
 
 impl NamedStore {
     /// Exact-scan search. A query with multiple named targets fuses their
@@ -216,14 +216,14 @@ impl NamedStore {
                     let mut ef = query
                         .hnsw_ef()
                         .unwrap_or_else(|| (limit.saturating_mul(8)).clamp(32, 512));
-                    ef = self.storage.cap_ef_search(ef);
+                    ef = self.storage.cap_ef_search_counted(ef, &self.metrics);
                     let mut k = limit.saturating_mul(4).max(ef);
                     // A honored oversampling widens the probe the same way
                     // dense collections do; rescoring stays exact because
                     // probe scores are discarded below.
                     ef = self
                         .storage
-                        .cap_ef_search(ef.saturating_mul(quant_oversample));
+                        .cap_ef_search_counted(ef.saturating_mul(quant_oversample), &self.metrics);
                     let mut hits: Vec<(f32, u32)> = Vec::new();
                     let mut rounds = 0usize;
                     let mut kept = 0usize;
@@ -258,7 +258,7 @@ impl NamedStore {
                             break;
                         }
                         rounds += 1;
-                        ef = self.storage.cap_ef_search(ef.saturating_mul(2));
+                        ef = self.storage.cap_ef_search_counted(ef.saturating_mul(2), &self.metrics);
                         k = k.saturating_mul(2).max(needed.saturating_add(ef));
                     }
                     if rounds > 0 {
@@ -327,7 +327,7 @@ impl NamedStore {
             zero_point: dtype_params.zero_point,
         };
         let mut scratch = Vec::new();
-        let mut scored: Vec<(u32, f32)> = Vec::new();
+        let mut collector = TopKCollector::new(offset, limit);
         for (slot, sparse_score) in candidates {
             if !accept(slot)? {
                 continue;
@@ -375,10 +375,10 @@ impl NamedStore {
             if threshold.is_some_and(|bound| score < bound) {
                 continue;
             }
-            scored.push((slot, score));
+            collector.push(slot, score);
         }
 
-        truncate_topk(&mut scored, offset, limit);
+        let scored = collector.finish();
 
         let with_payload = query
             .with_payload

@@ -498,6 +498,43 @@ impl CollectionStore {
             }
         }
 
+        // Rebuilding whole groups is a build like any other: reserve its
+        // transient graph bytes before touching a group. The first-group
+        // incremental inserts above operate on the already-resident graph
+        // and need no reservation. A refused reservation retains the
+        // pending slots for the next tick; exact scan covers them meanwhile.
+        let _build_guard = if rebuild_starts.is_empty() {
+            None
+        } else {
+            let live_in_groups: u64 = {
+                let tombstones = files.tombstones.load();
+                rebuild_starts
+                    .iter()
+                    .map(|&start| {
+                        let end = (start as u64 + group_slots).min(boundary as u64) as u32;
+                        (start..end).filter(|slot| !tombstones.bit(*slot as usize)).count()
+                            as u64
+                    })
+                    .sum()
+            };
+            self.begin_build(crate::storage::build_budget::hnsw_plan(
+                &config,
+                live_in_groups,
+            ))
+        };
+        if _build_guard.is_none() && !rebuild_starts.is_empty() {
+            for &start in &rebuild_starts {
+                let end = (start as u64 + group_slots).min(boundary as u64) as u32;
+                retained_on_failure.extend(
+                    pending
+                        .iter()
+                        .copied()
+                        .filter(|slot| *slot >= start && *slot < end),
+                );
+            }
+            rebuild_starts.clear();
+        }
+
         for start in rebuild_starts {
             let end = (start as u64 + group_slots).min(boundary as u64) as u32;
             match self.rebuild_segment_hnsw(

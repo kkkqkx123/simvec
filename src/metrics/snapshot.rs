@@ -154,6 +154,14 @@ pub struct MetricsSnapshot {
     pub quota_soft_degraded: u64,
     /// Hard quota rejections observed (growth refused).
     pub quota_hard_rejects: u64,
+    /// Builds and drains skipped because build/engine budget admission
+    /// refused; the collection keeps serving exact scan.
+    #[serde(default)]
+    pub build_budget_skips: u64,
+    /// Queries whose requested ef_search was clamped by the configured
+    /// `max_query_ef_search` cap.
+    #[serde(default)]
+    pub ef_search_clamps: u64,
 
     // Commit queue.
     /// WAL batch flushes. Compare with `wal_txns_flushed` for the group size.

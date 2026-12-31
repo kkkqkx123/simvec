@@ -120,9 +120,13 @@ pub(crate) fn ivf_plan(
     let slot_lists = (segments as u64)
         .saturating_mul(lists)
         .saturating_mul(32);
+    // One extra sample allowance covers Elkan's bound matrix, whose caller
+    // ceiling is capped at the sample budget, so matrix plus sample stay
+    // inside the reservation.
     BuildPlan {
         extra: sample_bytes
             .saturating_mul(ivf_spherical_factor(metric))
+            .saturating_add(sample_bytes)
             .saturating_add(centroids)
             .saturating_add(slot_lists),
         sample_bytes,
@@ -141,8 +145,17 @@ pub(crate) fn quant_plan(
             .saturating_mul(4),
         _ => 0,
     };
+    // Product training runs k-means per subspace; one extra sample allowance
+    // covers Elkan's matrix, capped at the sample budget by the caller.
+    let elkan_allowance = if matches!(quant_type, QuantizationType::Product { .. }) {
+        sample_bytes
+    } else {
+        0
+    };
     BuildPlan {
-        extra: sample_bytes.saturating_add(codebook),
+        extra: sample_bytes
+            .saturating_add(codebook)
+            .saturating_add(elkan_allowance),
         sample_bytes,
     }
 }
@@ -245,7 +258,7 @@ mod tests {
         assert_eq!(ivf.sample_bytes, 1_000);
         assert_eq!(
             ivf.extra,
-            1_000 * 2 + 2 * 100 * (128 * 4 + 32)
+            1_000 * 2 + 1_000 + 2 * 100 * (128 * 4 + 32)
         );
 
         let hnsw = hnsw_plan(&HnswConfig::default(), 100);
@@ -260,6 +273,6 @@ mod tests {
             128,
             1_000,
         );
-        assert_eq!(pq.extra, 1_000 + 256 * 128 * 4);
+        assert_eq!(pq.extra, 1_000 + 256 * 128 * 4 + 1_000);
     }
 }

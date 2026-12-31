@@ -59,7 +59,9 @@ pub(crate) use self::score::prefer_posting_scan;
 pub(crate) use self::score::score_view;
 pub(crate) use self::score::score_view_with_norm;
 pub(crate) use self::score::sparse_candidate_scores_pruned;
+#[allow(unused_imports)]
 pub(crate) use self::score::truncate_topk;
+pub(crate) use self::score::TopKCollector;
 pub(crate) use self::score::MultiQueryScorer;
 pub use self::write::kind_upsert_record;
 

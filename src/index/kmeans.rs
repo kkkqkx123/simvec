@@ -24,7 +24,7 @@ const CONVERGENCE_TOL: f32 = 1e-3;
 const MAX_ITER: u32 = 500;
 
 /// Byte limit for Elkan's bound matrix plus one assignment temporary.
-const ELKAN_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const ELKAN_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Deterministic xorshift64* generator (no external dependency).
 pub(crate) struct XorShift(u64);
@@ -58,6 +58,11 @@ pub(crate) struct KmeansOptions {
     pub k: u32,
     pub max_iter: u32,
     pub seed: u64,
+    /// Caller-reserved byte ceiling for Elkan's bound matrix. The effective
+    /// limit is the smaller of this value and
+    /// [`ELKAN_MEMORY_LIMIT_BYTES`]; callers pass their build sample budget
+    /// so the matrix stays inside the bytes `begin_build` reserved.
+    pub memory_limit_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -323,11 +328,12 @@ pub(crate) fn train(
     // Determine whether to use Elkan's or Lloyd's. Elkan holds an n x k
     // lower-bound matrix plus a worst-case temporary of the same size per
     // assignment round.
+    let elkan_limit = (ELKAN_MEMORY_LIMIT_BYTES as u64).min(opts.memory_limit_bytes);
     let use_elkan = sample
         .len()
         .checked_mul(k)
         .and_then(|cells| cells.checked_mul(2 * std::mem::size_of::<f32>()))
-        .is_some_and(|bytes| bytes <= ELKAN_MEMORY_LIMIT_BYTES);
+        .is_some_and(|bytes| (bytes as u64) <= elkan_limit);
 
     if use_elkan {
         // Initial assignment to set up Elkan bounds.
@@ -560,6 +566,7 @@ mod tests {
 
                 max_iter: 10,
                 seed: 7,
+                memory_limit_bytes: ELKAN_MEMORY_LIMIT_BYTES as u64,
             },
         )
         .unwrap();
@@ -582,6 +589,7 @@ mod tests {
 
             max_iter: 10,
             seed: 99,
+            memory_limit_bytes: ELKAN_MEMORY_LIMIT_BYTES as u64,
         };
         let a = train(DistanceMetric::Cosine, &refs, &opts).unwrap();
         let b = train(DistanceMetric::Cosine, &refs, &opts).unwrap();
@@ -600,6 +608,7 @@ mod tests {
 
                 max_iter: 5,
                 seed: 1,
+                memory_limit_bytes: ELKAN_MEMORY_LIMIT_BYTES as u64,
             },
         )
         .unwrap();
@@ -616,6 +625,7 @@ mod tests {
 
                 max_iter: 5,
                 seed: 1,
+                memory_limit_bytes: ELKAN_MEMORY_LIMIT_BYTES as u64,
             },
         )
         .unwrap_err();
@@ -644,6 +654,7 @@ mod tests {
 
             max_iter: 20,
             seed: 42,
+            memory_limit_bytes: ELKAN_MEMORY_LIMIT_BYTES as u64,
         };
         // Both paths produce valid clustering (may differ in tie-breaks
         // but should have comparable within-cluster sum of squares).
@@ -704,6 +715,7 @@ mod tests {
 
                 max_iter: 20,
                 seed: 7,
+                memory_limit_bytes: ELKAN_MEMORY_LIMIT_BYTES as u64,
             },
         )
         .unwrap();
@@ -749,6 +761,7 @@ mod tests {
 
                 max_iter: 20,
                 seed: 7,
+                memory_limit_bytes: ELKAN_MEMORY_LIMIT_BYTES as u64,
             },
         )
         .unwrap();

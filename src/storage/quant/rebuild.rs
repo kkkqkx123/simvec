@@ -244,6 +244,8 @@ impl QuantStore {
                         k: k as u32,
                         max_iter,
                         seed: 0x9E37_79B9_7F4A_7C15u64.wrapping_add(s as u64 * 0x9E3779B9),
+                        memory_limit_bytes: sample_budget_bytes
+                            .min(crate::index::kmeans::ELKAN_MEMORY_LIMIT_BYTES as u64),
                     };
                     let result =
                         crate::index::kmeans::train(DistanceMetric::Euclid, &sample, &opts)?;

@@ -268,6 +268,20 @@ impl StorageConfig {
         }
     }
 
+    /// [`Self::cap_ef_search`] plus a metrics record when the cap actually
+    /// clamped, so recall-affecting clamps are observable per collection.
+    pub(crate) fn cap_ef_search_counted(
+        &self,
+        requested: usize,
+        metrics: &crate::metrics::Metrics,
+    ) -> usize {
+        let capped = self.cap_ef_search(requested);
+        if capped < requested {
+            metrics.record_ef_search_clamp();
+        }
+        capped
+    }
+
     /// Payload store geometry derived from the tuning knobs.
     pub fn payload_store_config(&self) -> crate::storage::payload_store::StoreConfig {
         crate::storage::payload_store::StoreConfig {

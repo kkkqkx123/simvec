@@ -2,7 +2,7 @@
 
 use std::ffi::{c_char, c_int};
 
-use crate::types::{HnswConfig, IvfConfig, QuantizationConfig};
+use crate::types::{HnswConfig, IvfConfig, QuantizationConfig, StorageConfig};
 use crate::LocalVectorEngine;
 
 use super::error::{
@@ -20,6 +20,59 @@ use super::types::simvec_engine_t;
 ///   thread-local storage readable with `simvec_last_error_text`.
 #[no_mangle]
 pub unsafe extern "C" fn simvec_open(path: *const c_char, out: *mut *mut simvec_engine_t) -> c_int {
+    open_engine(path, None, out)
+}
+
+/// Open (or create) the engine rooted at `path` with a JSON `StorageConfig`.
+///
+/// `storage_json` is a partial JSON object merged over the default storage
+/// configuration, so callers set only the knobs they care about (for
+/// example `memory_budget_bytes`); unknown field names are rejected. A null
+/// or empty string is equivalent to [`simvec_open`].
+///
+/// # Safety
+/// - `path` and `storage_json` must be valid null-terminated UTF-8 strings
+///   (or null for `storage_json`).
+/// - `out` must be a valid out pointer; on success it receives the engine
+///   handle, on failure it is set to null.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_open_with_storage_json(
+    path: *const c_char,
+    storage_json: *const c_char,
+    out: *mut *mut simvec_engine_t,
+) -> c_int {
+    if storage_json.is_null() {
+        return open_engine(path, None, out);
+    }
+    let storage = match std::ffi::CStr::from_ptr(storage_json).to_str() {
+        Ok(text) if text.trim().is_empty() => None,
+        Ok(text) => match parse_storage_json(text) {
+            Ok(storage) => Some(storage),
+            Err(err) => {
+                if !out.is_null() {
+                    *out = std::ptr::null_mut();
+                }
+                let code = error_code_from_error(&err);
+                set_thread_error(err.to_string());
+                return code as c_int;
+            }
+        },
+        Err(_) => {
+            if !out.is_null() {
+                *out = std::ptr::null_mut();
+            }
+            set_thread_error("storage_json must be a valid UTF-8 string".to_string());
+            return simvec_error_code_t::SIMVEC_INVALID_CONFIG as c_int;
+        }
+    };
+    open_engine(path, storage, out)
+}
+
+unsafe fn open_engine(
+    path: *const c_char,
+    storage: Option<StorageConfig>,
+    out: *mut *mut simvec_engine_t,
+) -> c_int {
     if out.is_null() {
         return simvec_error_code_t::SIMVEC_MISUSE as c_int;
     }
@@ -31,7 +84,11 @@ pub unsafe extern "C" fn simvec_open(path: *const c_char, out: *mut *mut simvec_
             return code as c_int;
         }
     };
-    match LocalVectorEngine::open(path) {
+    let opened = match storage {
+        Some(storage) => LocalVectorEngine::open_with_storage(path, storage),
+        None => LocalVectorEngine::open(path),
+    };
+    match opened {
         Ok(engine) => {
             let handle = Box::new(EngineHandle::new(engine));
             *out = Box::into_raw(handle) as *mut simvec_engine_t;
@@ -43,6 +100,31 @@ pub unsafe extern "C" fn simvec_open(path: *const c_char, out: *mut *mut simvec_
             code as c_int
         }
     }
+}
+
+/// Merge a partial storage JSON object over [`StorageConfig::default`].
+/// Unknown keys are rejected against the default's own field set so a typo
+/// cannot silently drop an intended limit.
+fn parse_storage_json(text: &str) -> crate::error::Result<StorageConfig> {
+    use crate::error::VectorSearchError;
+    let invalid = |message: String| VectorSearchError::InvalidConfig(message);
+    let patch: serde_json::Value = serde_json::from_str(text)
+        .map_err(|err| invalid(format!("storage_json is not valid JSON: {err}")))?;
+    let patch = patch
+        .as_object()
+        .ok_or_else(|| invalid("storage_json must be a JSON object".to_string()))?;
+    let mut merged = serde_json::to_value(StorageConfig::default())
+        .map_err(|err| invalid(format!("default StorageConfig serialization failed: {err}")))?;
+    for (key, value) in patch {
+        if merged.get(key).is_none() {
+            return Err(invalid(format!("unknown StorageConfig field '{key}'")));
+        }
+        merged[key] = value.clone();
+    }
+    let storage: StorageConfig = serde_json::from_value(merged)
+        .map_err(|err| invalid(format!("storage_json does not match StorageConfig: {err}")))?;
+    storage.validate()?;
+    Ok(storage)
 }
 
 /// Close an engine and join its maintenance worker.
