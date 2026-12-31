@@ -291,121 +291,520 @@ pub(crate) struct WalCopy<'a> {
     pub(crate) valid_end: u64,
 }
 
-/// Output accumulator for one snapshot copy pass: the manifest rows plus
-/// the count of unchanged files claimed from the base snapshot. Groups the
-/// two `&mut` outputs every `copy_snapshot_file` recursion level otherwise
-/// threads through as separate arguments.
-pub(crate) struct SnapshotFileSink<'a> {
-    pub files: &'a mut Vec<SnapshotFile>,
-    pub reused: &'a mut usize,
+/// One file scheduled for copying into the snapshot destination.
+pub(crate) struct CopyTask {
+    pub(crate) src: PathBuf,
+    /// Manifest path relative to the snapshot root.
+    pub(crate) rel: String,
+    /// `Some(valid_end)` for the single WAL log file (copy its valid prefix),
+    /// `None` for a whole file.
+    pub(crate) limit: Option<u64>,
 }
 
-pub(crate) fn copy_snapshot_file(
-    src: &Path,
-    dest_root: &Path,
-    rel: &str,
-    version: u64,
-    base: Option<&(&Path, SnapshotInfo)>,
-    sink: &mut SnapshotFileSink<'_>,
-    wal: Option<&WalCopy<'_>>,
-) -> Result<()> {
-    if src.is_dir() {
-        std::fs::create_dir_all(dest_root.join(rel))?;
-        for entry in std::fs::read_dir(src)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let child = if rel.is_empty() {
-                name
-            } else {
-                format!("{rel}/{name}")
-            };
-            copy_snapshot_file(&entry.path(), dest_root, &child, version, base, sink, wal)?;
-        }
-        return Ok(());
+/// A whole-tree copy plan: the files to copy plus the directories that must
+/// exist (and be fsynced) below the snapshot root.
+pub(crate) struct CopyPlan {
+    pub(crate) tasks: Vec<CopyTask>,
+    pub(crate) dirs: Vec<String>,
+}
+
+/// How the destination tree is made durable before the manifest is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncMode {
+    /// One `syncfs(2)` of the destination filesystem after every file is
+    /// written (Linux only; what a fresh multi-file snapshot wants, since
+    /// per-file fsync commits the journal once per file).
+    Syncfs,
+    /// `fdatasync` each written file inside its worker, then fsync each
+    /// created directory bottom-up (non-Linux, or small file sets).
+    PerFile,
+}
+
+/// Pick the durability barrier: `SIMVEC_SNAPSHOT_SYNC=perfile|syncfs`
+/// overrides; otherwise `Syncfs` on Linux when the plan writes at least
+/// [`SYNCFS_MIN_FILES`] files, `PerFile` below that.
+pub(crate) const SYNCFS_MIN_FILES: usize = 16;
+
+pub(crate) fn sync_mode_for(planned_files: usize) -> SyncMode {
+    match std::env::var("SIMVEC_SNAPSHOT_SYNC").ok().as_deref() {
+        Some("perfile") => return SyncMode::PerFile,
+        Some("syncfs") if cfg!(target_os = "linux") => return SyncMode::Syncfs,
+        _ => {}
     }
-    // The single log file is copied to its valid prefix: the rest is
-    // preallocated slack (or a torn tail), which replay treats as the end
-    // of the log. `CollectionStore::open` extends a short log back to
-    // capacity. Like every other file it is bound to the generation id:
-    // unchanged content under an unchanged generation reuses the base
-    // snapshot's hard link.
-    let limit = wal
-        .filter(|wal| {
-            src.parent() == Some(wal.root) && src.file_name().is_some_and(|name| name == "log.bin")
-        })
-        .map(|wal| wal.valid_end);
-    let target = dest_root.join(rel);
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let (len, crc32) = file_checksum_prefix(src, limit)?;
-    let reusable = base.and_then(|(base_dir, info)| {
-        info.files.iter().find(|file| {
-            file.path == rel && file.version == version && file.len == len && file.crc32 == crc32
-        })?;
-        checked_path(base_dir, rel).ok()
-    });
-    let mut linked = false;
-    if let Some(from) = reusable {
-        if from.is_file() && std::fs::hard_link(&from, &target).is_ok() {
-            linked = true;
-        }
-    }
-    if !linked {
-        match limit {
-            Some(limit) => copy_prefix(src, &target, limit)?,
-            None => copy_snapshot_bytes(src, &target)?,
-        }
+    if cfg!(target_os = "linux") && planned_files >= SYNCFS_MIN_FILES {
+        SyncMode::Syncfs
     } else {
-        *sink.reused += 1;
+        SyncMode::PerFile
     }
-    sink.files.push(SnapshotFile {
-        path: rel.to_string(),
-        version,
-        len,
-        crc32,
-    });
+}
+
+fn limit_for(src: &Path, wal: Option<&WalCopy<'_>>) -> Option<u64> {
+    wal.filter(|wal| {
+        src.parent() == Some(wal.root) && src.file_name().is_some_and(|name| name == "log.bin")
+    })
+    .map(|wal| wal.valid_end)
+}
+
+/// Plan a single file copy (the `generation.bin` file copied before the
+/// probe callback).
+pub(crate) fn plan_file(src: &Path, rel: &str, wal: Option<&WalCopy<'_>>) -> CopyPlan {
+    CopyPlan {
+        tasks: vec![CopyTask {
+            src: src.to_path_buf(),
+            rel: rel.to_string(),
+            limit: limit_for(src, wal),
+        }],
+        dirs: Vec::new(),
+    }
+}
+
+fn walk_tree(
+    root: &Path,
+    rel: &str,
+    wal: Option<&WalCopy<'_>>,
+    plan: &mut CopyPlan,
+) -> Result<()> {
+    plan.dirs.push(rel.to_string());
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child_rel = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            walk_tree(&path, &child_rel, wal, plan)?;
+        } else {
+            plan.tasks.push(CopyTask {
+                limit: limit_for(&path, wal),
+                src: path,
+                rel: child_rel,
+            });
+        }
+    }
     Ok(())
 }
 
-/// Copy the first `limit` bytes of `src` into a new file at `target`.
-///
-/// Used for WAL segments, whose trailing preallocated slack is not part of the
-/// log. The destination is a fresh file, so it ends exactly at `limit`.
-fn copy_prefix(src: &Path, target: &Path, limit: u64) -> Result<()> {
-    use std::io::{Read, Write};
+/// Plan copying the directory tree at `root` into `rel` under the snapshot
+/// root.
+pub(crate) fn plan_tree(root: &Path, rel: &str, wal: Option<&WalCopy<'_>>) -> Result<CopyPlan> {
+    let mut plan = CopyPlan {
+        tasks: Vec::new(),
+        dirs: Vec::new(),
+    };
+    walk_tree(root, rel, wal, &mut plan)?;
+    Ok(plan)
+}
 
-    let mut input = std::fs::File::open(src)?;
-    let mut output = std::fs::File::create(target)?;
-    let mut buffer = [0u8; 64 * 1024];
-    let mut copied = 0u64;
-    while copied < limit {
-        let want = (limit - copied).min(buffer.len() as u64) as usize;
+/// Probe-once clone capability for one snapshot pass: `FICLONE` is tried on
+/// the first cloneable file; an "unsupported" errno latches the whole pass
+/// onto the stream path so ext4-like volumes pay the probe only once instead
+/// of once per file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloneState {
+    Untried,
+    Supported,
+    Unsupported,
+}
+
+#[cfg(test)]
+static CLONE_ATTEMPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Test-only: how many `FICLONE` calls the copy engine issued so far.
+#[cfg(test)]
+pub(crate) fn clone_attempts() -> usize {
+    CLONE_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Test-only: reset the `FICLONE` attempt counter.
+#[cfg(test)]
+pub(crate) fn reset_clone_attempts() {
+    CLONE_ATTEMPTS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Clone-probe state shared by every `execute_copy` call of one snapshot
+/// pass, so `FICLONE` is probed only once per pass (not once per sub-plan).
+pub(crate) struct CopySession {
+    clone_state: std::sync::Mutex<CloneState>,
+}
+
+impl CopySession {
+    pub(crate) fn new() -> Self {
+        CopySession {
+            clone_state: std::sync::Mutex::new(CloneState::Untried),
+        }
+    }
+}
+
+struct CopyCtx<'a> {
+    session: &'a CopySession,
+    sync: SyncMode,
+}
+
+enum CloneOutcome {
+    Cloned,
+    Unsupported,
+}
+
+fn clone_errno_unsupported(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EOPNOTSUPP)
+            | Some(libc::EXDEV)
+            | Some(libc::EINVAL)
+            | Some(libc::ENOTTY)
+            | Some(libc::EISDIR)
+            | Some(libc::EPERM)
+    )
+}
+
+/// Try to clone `src` into `target`, consulting (and latching) the pass-wide
+/// probe state. Only the probe decision is serialized; the syscall itself
+/// runs under the short lock so two workers never probe twice.
+fn try_clone(src: &Path, target: &Path, ctx: &CopyCtx<'_>) -> Result<CloneOutcome> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut state = ctx
+            .session
+            .clone_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *state == CloneState::Unsupported {
+            return Ok(CloneOutcome::Unsupported);
+        }
+        if *state == CloneState::Untried {
+            #[cfg(test)]
+            CLONE_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        match clone_file_io(src, target) {
+            Ok(()) => {
+                *state = CloneState::Supported;
+                Ok(CloneOutcome::Cloned)
+            }
+            Err(err) if clone_errno_unsupported(&err) => {
+                *state = CloneState::Unsupported;
+                Ok(CloneOutcome::Unsupported)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (src, target, ctx);
+        Ok(CloneOutcome::Unsupported)
+    }
+}
+
+/// Copy `src` (or its first `limit` bytes) into a fresh `target` in a single
+/// open of the source: read, hash and write share one pass. Returns the
+/// copied length and CRC32; `fdatasync`s the destination when the pass is in
+/// [`SyncMode::PerFile`].
+fn stream_copy(src: &Path, target: &Path, limit: Option<u64>, sync: SyncMode) -> Result<(u64, u32)> {
+    let mut input = File::open(src)?;
+    let mut output = File::create(target)?;
+    let mut hasher = crate::checksum::Hasher::new();
+    let mut buffer = vec![0u8; 256 * 1024];
+    let mut len = 0u64;
+    loop {
+        let remaining = match limit {
+            Some(limit) => limit.saturating_sub(len),
+            None => u64::MAX,
+        };
+        if remaining == 0 {
+            break;
+        }
+        let want = remaining.min(buffer.len() as u64) as usize;
         let read = input.read(&mut buffer[..want])?;
         if read == 0 {
             break;
         }
+        hasher.update(&buffer[..read]);
         output.write_all(&buffer[..read])?;
-        copied += read as u64;
+        len += read as u64;
     }
-    Ok(())
+    if sync == SyncMode::PerFile {
+        output.sync_data()?;
+    }
+    Ok((len, hasher.finalize()))
 }
 
+/// Hash a source file first (no destination write), used by the incremental
+/// path and by the clone path where the CRC still has to come from the bytes.
+fn hash_only(src: &Path, limit: Option<u64>) -> Result<(u64, u32)> {
+    file_checksum_prefix(src, limit)
+}
+
+/// Copy one task into `dest`. Returns the manifest row and whether the file
+/// was hard-linked from the base snapshot.
+fn copy_one(
+    task: &CopyTask,
+    dest: &Path,
+    version: u64,
+    base: Option<(&Path, &std::collections::HashMap<&str, &SnapshotFile>)>,
+    ctx: &CopyCtx<'_>,
+) -> Result<(SnapshotFile, bool)> {
+    let target = dest.join(&task.rel);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    // Incremental pass (a verified base exists): hash the source first, then
+    // claim the base hard link when all four fields agree, else stream it
+    // into place. Only changed files are read twice, and they are read while
+    // the snapshot gate still holds the tree stable.
+    if let Some((base_dir, index)) = base {
+        let (len, crc32) = hash_only(&task.src, task.limit)?;
+        let mut reused = false;
+        if let Some(row) = index.get(task.rel.as_str()) {
+            if row.version == version && row.len == len && row.crc32 == crc32 {
+                if let Ok(from) = checked_path(base_dir, &task.rel) {
+                    if from.is_file() && std::fs::hard_link(&from, &target).is_ok() {
+                        reused = true;
+                    }
+                }
+            }
+        }
+        if !reused {
+            stream_copy(&task.src, &target, task.limit, ctx.sync)?;
+        }
+        return Ok((
+            SnapshotFile {
+                path: task.rel.clone(),
+                version,
+                len,
+                crc32,
+            },
+            reused,
+        ));
+    }
+
+    // Whole-file non-incremental copy: clone when the volume supports it
+    // (CRC still comes from reading the source once), otherwise a single
+    // stream pass over the source.
+    if task.limit.is_none() {
+        if let CloneOutcome::Cloned = try_clone(&task.src, &target, ctx)? {
+            let (len, crc32) = hash_only(&task.src, None)?;
+            return Ok((
+                SnapshotFile {
+                    path: task.rel.clone(),
+                    version,
+                    len,
+                    crc32,
+                },
+                false,
+            ));
+        }
+    }
+    let (len, crc32) = stream_copy(&task.src, &target, task.limit, ctx.sync)?;
+    Ok((
+        SnapshotFile {
+            path: task.rel.clone(),
+            version,
+            len,
+            crc32,
+        },
+        false,
+    ))
+}
+
+/// Result of executing one copy plan.
+pub(crate) struct CopyOutcome {
+    pub(crate) files: Vec<SnapshotFile>,
+    pub(crate) reused: usize,
+}
+
+/// Copy every file in `plan` into `dest` (in parallel for multi-file plans),
+/// create the planned directories, then make the tree durable under `sync`.
+#[cfg(test)]
+pub(crate) fn execute_copy(
+    plan: &CopyPlan,
+    dest: &Path,
+    version: u64,
+    base: Option<(&Path, &SnapshotInfo)>,
+    sync: SyncMode,
+) -> Result<CopyOutcome> {
+    execute_copy_in(&CopySession::new(), plan, dest, version, base, sync)
+}
+
+/// Like [`execute_copy`], but shares the pass-wide clone probe state in
+/// `session` across sub-plans.
+pub(crate) fn execute_copy_in(
+    session: &CopySession,
+    plan: &CopyPlan,
+    dest: &Path,
+    version: u64,
+    base: Option<(&Path, &SnapshotInfo)>,
+    sync: SyncMode,
+) -> Result<CopyOutcome> {
+    let index: Option<std::collections::HashMap<&str, &SnapshotFile>> = base.map(|(_, info)| {
+        info.files
+            .iter()
+            .map(|row| (row.path.as_str(), row))
+            .collect()
+    });
+    let base_ctx = base.map(|(dir, _)| (dir, index.as_ref().unwrap()));
+
+    for dir in &plan.dirs {
+        std::fs::create_dir_all(dest.join(dir))?;
+    }
+    if let Some(first) = plan.tasks.first() {
+        if let Some(parent) = dest.join(&first.rel).parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let ctx = CopyCtx { session, sync };
+
+    let results: Vec<Result<(SnapshotFile, bool)>> = if plan.tasks.len() <= 1 {
+        plan.tasks
+            .iter()
+            .map(|task| copy_one(task, dest, version, base_ctx, &ctx))
+            .collect()
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(plan.tasks.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<(SnapshotFile, bool)>)>();
+        let mut slots: Vec<Option<Result<(SnapshotFile, bool)>>> =
+            (0..plan.tasks.len()).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let tx = tx.clone();
+                let next = &next;
+                let failed = &failed;
+                let ctx = &ctx;
+                scope.spawn(move || loop {
+                    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= plan.tasks.len() {
+                        break;
+                    }
+                    let result = {
+                        let task = &plan.tasks[idx];
+                        let parent_ok = match dest.join(&task.rel).parent() {
+                            Some(parent) => std::fs::create_dir_all(parent),
+                            None => Ok(()),
+                        };
+                        match parent_ok {
+                            Ok(()) => copy_one(task, dest, version, base_ctx, ctx),
+                            Err(e) => Err(e.into()),
+                        }
+                    };
+                    let is_err = result.is_err();
+                    let _ = tx.send((idx, result));
+                    if is_err {
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                });
+            }
+            drop(tx);
+            for (idx, result) in rx {
+                slots[idx] = Some(result);
+            }
+        });
+        slots
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| Err(VectorSearchError::Io(std::io::Error::other("copy worker stopped before this file")))))
+            .collect()
+    };
+
+    let mut files = Vec::with_capacity(results.len());
+    let mut reused = 0usize;
+    let mut first_err: Option<VectorSearchError> = None;
+    for result in results {
+        match result {
+            Ok((row, was_reused)) => {
+                if was_reused {
+                    reused += 1;
+                }
+                files.push(row);
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    // Manifest determinism: rows sorted by path (verify does not depend on
+    // order, but two snapshots of the same tree produce identical manifests).
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    sync_tree(dest, &plan.dirs, sync)?;
+    Ok(CopyOutcome { files, reused })
+}
+
+/// Make the copied tree durable. `Syncfs` issues one `syncfs(2)` against the
+/// destination; `PerFile` fsyncs each created directory bottom-up (files
+/// were `fdatasync`ed inside their worker).
+fn sync_tree(dest: &Path, dirs: &[String], sync: SyncMode) -> Result<()> {
+    match sync {
+        SyncMode::Syncfs => {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::io::AsRawFd;
+                let dir = File::open(dest)?;
+                let rc = unsafe { libc::syncfs(dir.as_raw_fd()) };
+                if rc != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                return Ok(());
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = dest;
+                let _ = dirs;
+                return Ok(());
+            }
+        }
+        SyncMode::PerFile => {
+            let mut all: Vec<String> = dirs.to_vec();
+            all.push(String::new());
+            // Deepest first, then the root.
+            all.sort_by(|a, b| b.matches('/').count().cmp(&a.matches('/').count()));
+            all.dedup();
+            for rel in all {
+                let path = if rel.is_empty() { dest.to_path_buf() } else { dest.join(&rel) };
+                File::open(&path)?.sync_all()?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Copy the first `limit` bytes of `src` into a new file at `target`.
+///
 /// Copy a whole file into a fresh destination, preferring a copy-on-write
 /// clone: a reflink shares the source's extents instead of reading them, and
-/// `std::fs::copy` covers filesystems that cannot clone.
+/// `std::fs::copy` covers filesystems that cannot clone. Used by
+/// [`restore_snapshot`]; the snapshot copy path uses the single-pass
+/// engine above instead.
 fn copy_snapshot_bytes(src: &Path, target: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
-    if clone_file(src, target).is_ok() {
+    if clone_file_io(src, target).is_ok() {
         return Ok(());
     }
     std::fs::copy(src, target)?;
     Ok(())
 }
 
-/// Ask the filesystem to clone `src` into `target` (`FICLONE`).
+/// Ask the filesystem to clone `src` into `target` (`FICLONE`). On failure
+/// the partially created destination is removed and the raw errno is
+/// returned so the caller can tell "unsupported volume" from a real error.
 #[cfg(target_os = "linux")]
-fn clone_file(src: &Path, target: &Path) -> std::io::Result<()> {
+fn clone_file_io(src: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
 
     // `FICLONE` from <linux/fs.h>: `_IOW(0x94, 9, int)`.
@@ -420,4 +819,100 @@ fn clone_file(src: &Path, target: &Path) -> std::io::Result<()> {
     drop(dest);
     let _ = std::fs::remove_file(target);
     Err(err)
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    fn fixture(files: usize) -> tempfile::TempDir {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(src.path().join("sub")).unwrap();
+        for i in 0..files {
+            std::fs::write(
+                src.path().join(format!("sub/f{i}.bin")),
+                vec![(i as u8).wrapping_mul(7); 100 + i],
+            )
+            .unwrap();
+        }
+        src
+    }
+
+    #[test]
+    fn sync_modes_produce_identical_manifests() {
+        let src = fixture(20);
+        let mut modes = vec![SyncMode::PerFile];
+        if cfg!(target_os = "linux") {
+            modes.push(SyncMode::Syncfs);
+        }
+        let mut manifests = Vec::new();
+        for (k, mode) in modes.iter().enumerate() {
+            let dest = tempfile::tempdir().unwrap();
+            let root = dest.path().join(format!("snap{k}"));
+            std::fs::create_dir_all(&root).unwrap();
+            let plan = plan_tree(&src.path().join("sub"), "sub", None).unwrap();
+            assert_eq!(plan.tasks.len(), 20);
+            let out = execute_copy(&plan, &root, 7, None, *mode).unwrap();
+            assert_eq!(out.files.len(), 20);
+            manifests.push(
+                out.files
+                    .iter()
+                    .map(|f| (f.path.clone(), f.version, f.len, f.crc32))
+                    .collect::<Vec<_>>(),
+            );
+            // Every file is on disk with the recorded length.
+            for row in &out.files {
+                assert_eq!(std::fs::metadata(root.join(&row.path)).unwrap().len(), row.len);
+            }
+        }
+        assert_eq!(manifests[0], *manifests.last().unwrap());
+        // Sorted by path.
+        let mut sorted = manifests[0].clone();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(manifests[0], sorted);
+    }
+
+    #[test]
+    fn clone_probe_is_latched_once_for_a_multi_file_plan() {
+        reset_clone_attempts();
+        let src = fixture(12);
+        let dest = tempfile::tempdir().unwrap();
+        let root = dest.path().join("snap");
+        std::fs::create_dir_all(&root).unwrap();
+        let plan = plan_tree(&src.path().join("sub"), "sub", None).unwrap();
+        let out = execute_copy(&plan, &root, 1, None, SyncMode::PerFile).unwrap();
+        assert_eq!(out.files.len(), 12);
+        assert!(
+            clone_attempts() <= 1,
+            "clone probe must be latched after the first attempt, got {}",
+            clone_attempts()
+        );
+    }
+
+    #[test]
+    fn incremental_plan_reuses_and_rewrites() {
+        let src = fixture(4);
+        let base = tempfile::tempdir().unwrap();
+        let base_root = base.path().join("base");
+        std::fs::create_dir_all(&base_root).unwrap();
+        let plan = plan_tree(&src.path().join("sub"), "sub", None).unwrap();
+        let first = execute_copy(&plan, &base_root, 3, None, SyncMode::PerFile).unwrap();
+        assert_eq!(first.reused, 0);
+        let info = SnapshotInfo {
+            version: SNAPSHOT_FORMAT_VERSION,
+            generation: 3,
+            lsn: 0,
+            reused_files: 0,
+            files: first.files.clone(),
+        };
+        // Change one file, then copy incrementally: only that file is copied.
+        std::fs::write(src.path().join("sub/f2.bin"), vec![9u8; 555]).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let dest_root = dest.path().join("inc");
+        std::fs::create_dir_all(&dest_root).unwrap();
+        let second = execute_copy(&plan, &dest_root, 3, Some((base_root.as_path(), &info)), SyncMode::PerFile).unwrap();
+        assert_eq!(second.reused, 3, "unchanged files are linked");
+        let changed = second.files.iter().find(|f| f.path == "sub/f2.bin").unwrap();
+        assert_eq!(changed.len, 555);
+    }
 }

@@ -24,12 +24,21 @@ pub(crate) struct StoreInner {
     /// point writes.
     pub(super) cold: Vec<segments::ColdIdTracker>,
     /// Ids reserved by the commit queue's reserve step for transactions that
-    /// are not applied yet. Presence only — slot numbers are assigned at
-    /// apply time in log order, so live and replay derive identical numbers
-    /// by construction. An id stays here from reserve until the applier
-    /// publishes it, letting a concurrent transaction upserting the same id
-    /// share the forthcoming slot instead of counting a second one.
-    pub(super) reserved: IdMap<()>,
+    /// are not applied yet, with the number of outstanding reservations.
+    /// Slot numbers are assigned at apply time in log order, so live and
+    /// replay derive identical numbers by construction. An id stays here from
+    /// reserve until the applier publishes it, letting a concurrent
+    /// transaction upserting the same id share the forthcoming slot instead
+    /// of counting a second one.
+    ///
+    /// The count matters because a queued ticket can still be cancelled
+    /// before the worker takes it: every reserve increments, the publish
+    /// drops the whole entry (the id is known from then on), and a cancelled
+    /// or rolled-back batch decrements once per upsert. A plain presence set
+    /// would lose the reservation of a later ticket sharing the id the moment
+    /// an earlier one is cancelled, and `max_points` admission would then
+    /// admit one point too many.
+    pub(super) reserved: IdMap<u32>,
     /// Next log sequence number to hand out. Initialized above the water mark
     /// replayed at open, so a replayed record can never collide with a new
     /// one.

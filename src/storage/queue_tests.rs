@@ -498,3 +498,317 @@ fn failed_batch_retry_checkpoint_reopen_is_identical() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// QUEUE-TIMEOUT contract: only still-queued tickets can be cancelled; a
+// ticket the worker already took is awaited to its real outcome; poison
+// separates definite (never logged) from uncertain (durable in WAL).
+// ---------------------------------------------------------------------------
+
+/// A ticket that times out while still queued is removed from the queue and
+/// settled as a *definite* failure: it must never reach the WAL or be
+/// applied later when the worker is released.
+#[test]
+fn queued_ticket_timeout_never_applies() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col");
+    let store = store(&store_dir);
+    spawn_worker(&store);
+    let valid_before = store.wal().valid_range().unwrap().0;
+
+    store.queue.hold_flush();
+    while !store.queue.worker_parked() {
+        std::thread::yield_now();
+    }
+    store
+        .queue
+        .set_stall_timeout_override(Some(Duration::from_millis(60)));
+
+    let err = store
+        .apply_ops(&[upsert_op(&point(42))])
+        .expect_err("a queued ticket past its stall deadline must be cancelled");
+    assert!(
+        err.to_string().contains(COMMIT_CANCELLED_MESSAGE),
+        "unexpected error: {err}"
+    );
+    assert_eq!(store.count(), 1, "a cancelled ticket must not be applied");
+    assert!(store.get(&PointId::Num(42)).unwrap().is_none());
+    assert_eq!(
+        store.wal().valid_range().unwrap().0,
+        valid_before,
+        "a cancelled ticket must never be appended to the WAL"
+    );
+    assert_eq!(store.metrics().snapshot().commit_cancelled, 1);
+    assert_eq!(store.metrics().snapshot().commit_outcome_uncertain, 0);
+    assert_eq!(store.queue.in_flight(), 0, "cancel must drop in_flight");
+
+    // Releasing the worker later must not resurrect the cancelled ticket.
+    store.queue.release_flush();
+    store
+        .queue
+        .set_stall_timeout_override(None);
+    store
+        .apply_ops(&[upsert_op(&point(43))])
+        .expect("the queue keeps serving after a cancel");
+    assert_eq!(store.count(), 2);
+    assert!(store.get(&PointId::Num(42)).unwrap().is_none());
+
+    drop(store);
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(reopened.count(), 2);
+    assert!(reopened.get(&PointId::Num(42)).unwrap().is_none());
+    assert!(reopened.get(&PointId::Num(43)).unwrap().is_some());
+}
+
+/// Cancelling the last queued ticket must drop `in_flight` to zero and wake
+/// a quiescing maintenance pass; otherwise every checkpoint would deadlock.
+#[test]
+fn cancel_wakes_quiesce() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir.path().join("col"));
+    spawn_worker(&store);
+
+    store.queue.hold_flush();
+    while !store.queue.worker_parked() {
+        std::thread::yield_now();
+    }
+    store
+        .queue
+        .set_stall_timeout_override(Some(Duration::from_millis(60)));
+    store
+        .apply_ops(&[upsert_op(&point(7))])
+        .expect_err("must be cancelled");
+    store.queue.set_stall_timeout_override(None);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let checker = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let live = store.checkpoint().unwrap();
+            tx.send(live).unwrap();
+        })
+    };
+    let live = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("quiesce must observe the cancelled ticket leaving in_flight");
+    assert_eq!(live, 1, "the seed point is the only live point");
+    checker.join().unwrap();
+    store.queue.release_flush();
+}
+
+/// Once the worker has taken the ticket, the stall deadline no longer
+/// applies: the waiter must not return a timeout error while the worker is
+/// slow, and must receive the real outcome when the worker finishes.
+#[test]
+fn taken_ticket_ignores_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir.path().join("col"));
+    spawn_worker(&store);
+
+    store.queue.hold_taken_flush();
+    store
+        .queue
+        .set_stall_timeout_override(Some(Duration::from_millis(60)));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let outcome = store.apply_ops(&[upsert_op(&point(5))]);
+            tx.send(outcome.map_err(|e| e.to_string())).unwrap();
+        })
+    };
+    while !store.queue.worker_parked_taken() {
+        std::thread::yield_now();
+    }
+    // Hold the ticket in `Taken` well past the injected stall deadline.
+    std::thread::sleep(Duration::from_millis(180));
+    assert!(
+        matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        "a taken ticket must not fail with a timeout while the worker holds it"
+    );
+
+    store.queue.release_taken_flush();
+    let outcome = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the worker settles the taken ticket");
+    assert!(outcome.is_ok(), "taken ticket must apply: {outcome:?}");
+    writer.join().unwrap();
+    store.queue.set_stall_timeout_override(None);
+    assert_eq!(store.count(), 2);
+    assert!(store.get(&PointId::Num(5)).unwrap().is_some());
+}
+
+/// A worker panic before the WAL append leaves the ticket `Taken`: it was
+/// never logged, so its waiter gets a definite failure and no uncertain
+/// settlement is counted.
+#[test]
+fn poison_taken_panic_is_definite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir.path().join("col"));
+    spawn_worker(&store);
+
+    store.queue.panic_before_next_flush();
+    let err = store
+        .apply_ops(&[upsert_op(&point(2))])
+        .expect_err("a panicking worker fails its waiter");
+    let message = err.to_string();
+    assert!(
+        message.contains("commit queue failed before logging") && message.contains("panicked"),
+        "unexpected message: {message}"
+    );
+    let metrics = store.metrics().snapshot();
+    assert_eq!(metrics.commit_outcome_uncertain, 0);
+    assert_eq!(metrics.commit_cancelled, 0);
+    assert_eq!(store.count(), 1);
+}
+
+/// A worker panic after the batch was logged leaves the ticket `Logged`:
+/// the waiter gets an *uncertain* failure, counted once, and the record is
+/// replayed on reopen (the transaction takes effect even though the caller
+/// saw an error).
+#[test]
+fn poison_logged_is_uncertain_and_replays() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col");
+    let store = store(&store_dir);
+    spawn_worker(&store);
+
+    store.queue.panic_after_logged_next();
+    let err = store
+        .apply_ops(&[upsert_op(&point(8))])
+        .expect_err("a panicking worker fails its waiter");
+    let message = err.to_string();
+    assert!(
+        message.contains("commit outcome uncertain") && message.contains("durable in WAL"),
+        "unexpected message: {message}"
+    );
+    let metrics = store.metrics().snapshot();
+    assert_eq!(metrics.commit_outcome_uncertain, 1);
+    assert_eq!(metrics.commit_cancelled, 0);
+    // The apply never ran in memory, yet the record is durable in the WAL.
+    assert_eq!(store.count(), 1);
+
+    drop(store);
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(reopened.count(), 2, "the logged record must replay on reopen");
+    assert!(reopened.get(&PointId::Num(8)).unwrap().is_some());
+}
+
+/// `poison` classifies waiters by phase: queued and taken tickets are
+/// definite failures, appended/logged tickets are uncertain.
+#[test]
+fn poison_mixed_batch_classification() {
+    let queue = Arc::new(CommitQueue::new());
+    let queued = Arc::new(Completion::with_progress(Arc::clone(&queue.progress)));
+    let taken = Arc::new(Completion::with_progress(Arc::clone(&queue.progress)));
+    let logged = Arc::new(Completion::with_progress(Arc::clone(&queue.progress)));
+    {
+        let mut state = queue.state.lock();
+        queued.set_phase(PHASE_QUEUED);
+        taken.set_phase(PHASE_TAKEN);
+        logged.set_phase(PHASE_LOGGED);
+        state.queue.push_back(Ticket {
+            ops: Vec::new(),
+            completion: Arc::clone(&queued),
+            enqueued_at: Instant::now(),
+        });
+        state.waiters.push(Arc::clone(&queued));
+        state.waiters.push(Arc::clone(&taken));
+        state.waiters.push(Arc::clone(&logged));
+        state.in_flight = 3;
+    }
+    let uncertain = queue.poison("injected");
+    assert_eq!(uncertain, 1, "only the logged waiter is uncertain");
+    let queued_msg = queued.wait(Duration::from_millis(10)).unwrap_err().to_string();
+    let taken_msg = taken.wait(Duration::from_millis(10)).unwrap_err().to_string();
+    let logged_msg = logged.wait(Duration::from_millis(10)).unwrap_err().to_string();
+    assert!(queued_msg.contains("commit queue failed before logging"), "{queued_msg}");
+    assert!(taken_msg.contains("commit queue failed before logging"), "{taken_msg}");
+    assert!(logged_msg.contains("commit outcome uncertain"), "{logged_msg}");
+    assert!(queued_msg.contains("injected") && logged_msg.contains("injected"));
+    assert_eq!(queue.in_flight(), 0);
+}
+
+/// A cancelled ticket hands its id reservation back, so `max_points`
+/// admission does not stay poisoned by a write that never happened.
+#[test]
+fn cancel_releases_reservation_for_later_ticket() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col");
+    let store = CollectionStore::create(
+        &store_dir,
+        "col",
+        // One slot is taken by `spawn_worker`'s seed point.
+        &config().with_max_points(3),
+    )
+    .unwrap();
+    spawn_worker(&store);
+
+    store.queue.hold_flush();
+    while !store.queue.worker_parked() {
+        std::thread::yield_now();
+    }
+    store
+        .queue
+        .set_stall_timeout_override(Some(Duration::from_millis(60)));
+    store
+        .apply_ops(&[upsert_op(&point(1))])
+        .expect_err("queued ticket must be cancelled");
+    store.queue.set_stall_timeout_override(None);
+    {
+        let inner = store.inner.read();
+        assert!(
+            !inner.reserved.contains_id(&PointId::Num(1)),
+            "a cancelled ticket must leave no reservation"
+        );
+    }
+    store.queue.release_flush();
+
+    // Both remaining slots must be usable: without the release above the
+    // second insert would be rejected as CapacityExceeded (live 1 + leaked
+    // reservation 1 + new 1 > 3 in the old presence-set code).
+    store.apply_ops(&[upsert_op(&point(2))]).unwrap();
+    store.apply_ops(&[upsert_op(&point(3))]).unwrap();
+    assert_eq!(store.count(), 3, "seed point plus the two applied writes");
+    let err = store
+        .apply_ops(&[upsert_op(&point(4))])
+        .expect_err("capacity must still be enforced");
+    assert!(matches!(err, VectorSearchError::CapacityExceeded { .. }));
+}
+
+/// Reservation increments are per-upsert reference counts: two tickets
+/// sharing a new id each add one, and handing one back leaves the other's
+/// share in place.
+#[test]
+fn reservation_counts_are_shared_between_tickets() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir.path().join("col"));
+    let ops = vec![upsert_op(&point(11))];
+    let id = PointId::Num(11);
+
+    let (first, second) = {
+        let mut inner = store.inner.write();
+        let first = store.reserve_slots_locked(&mut inner, &ops);
+        let second = store.reserve_slots_locked(&mut inner, &ops);
+        assert_eq!(first, vec![id.clone()]);
+        assert_eq!(second, vec![id.clone()]);
+        assert_eq!(
+            inner.reserved.get_value(&id),
+            Some(2),
+            "two tickets share two increments"
+        );
+        (first, second)
+    };
+    {
+        let mut inner = store.inner.write();
+        super::super::store_write::release_reserved_ids(&mut inner, &first);
+        assert_eq!(
+            inner.reserved.get_value(&id),
+            Some(1),
+            "the other ticket's share must survive"
+        );
+        super::super::store_write::release_reserved_ids(&mut inner, &second);
+        assert_eq!(inner.reserved.get_value(&id), None);
+    }
+}

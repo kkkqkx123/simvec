@@ -172,6 +172,14 @@ pub struct Metrics {
     apply_queue_depth: AtomicU64,
     /// Cumulative time writers spent waiting for flush + apply, nanoseconds.
     apply_wait_nanos: AtomicU64,
+    /// Transactions cancelled while still queued because the applier made no
+    /// progress within the stall budget. Definite failures: never logged,
+    /// never applied, safe to retry.
+    commit_cancelled: AtomicU64,
+    /// Transactions whose failure is *uncertain*: the record was already in
+    /// the WAL (append started, or `Logged` when the queue was poisoned), so
+    /// replay on reopen decides whether they take effect.
+    commit_outcome_uncertain: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -246,6 +254,8 @@ impl Default for Metrics {
             wal_txns_flushed: AtomicU64::new(0),
             apply_queue_depth: AtomicU64::new(0),
             apply_wait_nanos: AtomicU64::new(0),
+            commit_cancelled: AtomicU64::new(0),
+            commit_outcome_uncertain: AtomicU64::new(0),
         }
     }
 }
@@ -580,6 +590,19 @@ impl Metrics {
         self.apply_queue_depth.store(depth, Ordering::Relaxed);
     }
 
+    /// Record one transaction cancelled while still queued (definite
+    /// failure: it never reached the WAL and can be retried immediately).
+    pub fn record_commit_cancelled(&self) {
+        self.commit_cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record `txns` transactions settled as *uncertain*: durable in the WAL,
+    /// outcome decided by replay on reopen.
+    pub fn record_commit_outcome_uncertain(&self, txns: u64) {
+        self.commit_outcome_uncertain
+            .fetch_add(txns, Ordering::Relaxed);
+    }
+
     /// Record how long one writer waited between enqueue and apply.
     pub fn record_apply_wait(&self, waited: Duration) {
         self.apply_wait_nanos
@@ -668,6 +691,8 @@ impl Metrics {
             wal_txns_flushed: self.wal_txns_flushed.load(Ordering::Relaxed),
             apply_queue_depth: self.apply_queue_depth.load(Ordering::Relaxed),
             apply_wait_nanos: self.apply_wait_nanos.load(Ordering::Relaxed),
+            commit_cancelled: self.commit_cancelled.load(Ordering::Relaxed),
+            commit_outcome_uncertain: self.commit_outcome_uncertain.load(Ordering::Relaxed),
         }
     }
 
@@ -739,6 +764,8 @@ impl Metrics {
             &self.wal_txns_flushed,
             &self.apply_queue_depth,
             &self.apply_wait_nanos,
+            &self.commit_cancelled,
+            &self.commit_outcome_uncertain,
         ] {
             counter.store(0, Ordering::Relaxed);
         }

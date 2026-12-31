@@ -98,7 +98,7 @@ pub(crate) use self::id_map::IdMap;
 use self::keys::Keys;
 use self::quant::QuantStore;
 use self::queue::CommitQueue;
-use self::snapshot::{copy_snapshot_file, SnapshotFileSink, WalCopy};
+use self::snapshot::WalCopy;
 use self::vectors::Vectors;
 
 use crate::error::{Result, VectorSearchError};
@@ -332,44 +332,52 @@ impl CollectionStore {
         let _pin = pin;
 
         std::fs::create_dir_all(dest)?;
-        let mut files = Vec::new();
-        let mut reused_files = 0;
-        let mut sink = SnapshotFileSink {
-            files: &mut files,
-            reused: &mut reused_files,
-        };
-        let mut copy = |src: &Path, rel: &str| -> Result<()> {
-            copy_snapshot_file(
-                src,
-                dest,
-                rel,
-                generation.id(),
-                base.as_ref(),
-                &mut sink,
-                None,
-            )
-        };
-        copy(&self.dir.join("generation.bin"), "generation.bin")?;
-        on_copy(self);
         let generation_rel = format!("{}/g{:020}", generation::GENERATIONS_DIR, generation.id());
-        copy(&generation.path(), &generation_rel)?;
-        // The log file is copied to its valid prefix and bound to the
-        // current generation id like every other file.
         let wal_dir = self.dir.join("wal");
         let valid_end = self.wal.valid_range().map(|(_, end)| end).unwrap_or(0);
         let wal_copy = WalCopy {
             root: &wal_dir,
             valid_end,
         };
-        copy_snapshot_file(
-            &wal_dir,
+
+        // `generation.bin` is copied first, in the same single-threaded
+        // context as before, so the probe callback below still runs after the
+        // first file is in place and before the bulk copy is dispatched.
+        let mut files = Vec::new();
+        let mut reused_files = 0usize;
+        // One probe state for the whole snapshot pass: FICLONE is attempted at
+        // most once even though the pass copies in two sub-plans.
+        let session = snapshot::CopySession::new();
+        let head = snapshot::plan_file(&self.dir.join("generation.bin"), "generation.bin", Some(&wal_copy));
+        let head_outcome = snapshot::execute_copy_in(
+            &session,
+            &head,
             dest,
-            "wal",
             generation.id(),
-            base.as_ref(),
-            &mut sink,
-            Some(&wal_copy),
+            base.as_ref().map(|(dir, info)| (*dir, info)),
+            snapshot::SyncMode::PerFile,
         )?;
+        files.extend(head_outcome.files);
+        reused_files += head_outcome.reused;
+
+        on_copy(self);
+
+        let mut plan = snapshot::plan_tree(&generation.path(), &generation_rel, Some(&wal_copy))?;
+        let mut wal_plan = snapshot::plan_tree(&wal_dir, "wal", Some(&wal_copy))?;
+        plan.tasks.append(&mut wal_plan.tasks);
+        plan.dirs.append(&mut wal_plan.dirs);
+
+        let sync = snapshot::sync_mode_for(plan.tasks.len());
+        let outcome = snapshot::execute_copy_in(
+            &session,
+            &plan,
+            dest,
+            generation.id(),
+            base.as_ref().map(|(dir, info)| (*dir, info)),
+            sync,
+        )?;
+        files.extend(outcome.files);
+        reused_files += outcome.reused;
 
         let info = SnapshotInfo {
             version: snapshot::SNAPSHOT_FORMAT_VERSION,
@@ -379,7 +387,6 @@ impl CollectionStore {
             files,
         };
         snapshot::write_info(&dest.join(snapshot::SNAPSHOT_MANIFEST_FILE), &info)?;
-        generation::sync_tree(dest)?;
         Ok(info)
     }
 

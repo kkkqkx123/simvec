@@ -23,6 +23,34 @@ fn stale_for_id(inner: &StoreInner, id: &PointId, lsn: u64) -> bool {
         .is_some_and(|version| version >= lsn)
 }
 
+/// Drop one unit of reservation for `id`, removing the entry at zero.
+///
+/// Shared by the two paths that undo reservations without publishing the id:
+/// a batch rolled back before logging (`abort_unlogged_batch`) and a ticket
+/// cancelled while still queued. Both must decrement exactly the increments
+/// `reserve_slots_locked` recorded for them; a missing entry is a no-op
+/// (another ticket may already have published the id and dropped the entry).
+fn decrement_reserved(inner: &mut StoreInner, id: &PointId) {
+    let Some(count) = inner.reserved.get_value(id) else {
+        return;
+    };
+    if count <= 1 {
+        inner.reserved.remove_value(id);
+    } else {
+        inner.reserved.insert_value(id, count - 1);
+    }
+}
+
+/// Hand back the reservation increments of a ticket that was cancelled while
+/// still queued (it never reached the applier, so nothing else will release
+/// them). Only the increments recorded for that ticket are removed; shares
+/// held by other queued tickets for the same id stay counted.
+pub(super) fn release_reserved_ids(inner: &mut StoreInner, ids: &[PointId]) {
+    for id in ids {
+        decrement_reserved(inner, id);
+    }
+}
+
 impl CollectionStore {
     /// Apply a WAL-backed transaction.
     ///
@@ -42,6 +70,30 @@ impl CollectionStore {
     /// Nothing is applied before its record is durable, and the call returns
     /// only once the transaction is applied, so `get`/`search` see exactly
     /// what a successful return promises.
+    ///
+    /// # Errors
+    ///
+    /// Failures come in two classes, both surfaced as
+    /// [`VectorSearchError::Internal`] with a stable message prefix:
+    ///
+    /// - **Definite (never applied, safe to retry immediately):** validation
+    ///   or quota rejections before enqueueing; a ticket cancelled while
+    ///   still queued (`"commit queue apply timed out; transaction cancelled
+    ///   before logging"`); a batch that failed payload validation or the
+    ///   WAL group commit before anything was logged; a poisoned queue whose
+    ///   ticket had not started the WAL append
+    ///   (`"commit queue failed before logging: …"`).
+    /// - **Uncertain (durable in the WAL, resolved by replay on reopen):**
+    ///   anything after the WAL append started — a worker panic during the
+    ///   append, an apply failure, or a poisoned queue whose ticket was
+    ///   already logged (`"commit outcome uncertain (durable in WAL,
+    ///   resolved by replay on reopen): …"`). Do not treat these as "did not
+    ///   happen"; retrying the same ids is an idempotent version overwrite,
+    ///   but the transaction may already be visible after a reopen.
+    ///
+    /// A stall timeout can only ever produce a definite failure: the queue
+    /// cancels the ticket while it is still queued, and a ticket the worker
+    /// has already taken is awaited to its settlement instead of timing out.
     pub fn apply_txn(&self, ops: &[WalRecord]) -> Result<()> {
         self.ensure_not_poisoned()?;
         assert_not_applying();
@@ -91,7 +143,7 @@ impl CollectionStore {
         // could never let that pass finish.
         let permit = self.queue.begin_write();
         let enqueued = std::time::Instant::now();
-        let (completion, reservation, collection) = {
+        let (completion, reservation, reserved_ids, collection) = {
             let mut inner = self.inner.write();
             validate_admission_locked(&inner, ops)?;
             let fresh = ops
@@ -117,15 +169,24 @@ impl CollectionStore {
             self.check_byte_quota_locked(&inner, fresh, payload_bytes)?;
             let reservation =
                 self.reserve_engine_budget_locked(&inner, fresh, payload_bytes)?;
-            self.reserve_slots_locked(&mut inner, ops);
+            let reserved_ids = self.reserve_slots_locked(&mut inner, ops);
             // The id reservations and the queue position are fixed in this
             // one critical section: together they are the log order. The
             // worker assigns LSNs and slot numbers later, in that same order.
             let completion = CommitQueue::enqueue(&self.queue, &self.self_weak, ops.to_vec())?;
-            (completion, reservation, inner.meta.collection.clone())
+            (completion, reservation, reserved_ids, inner.meta.collection.clone())
         };
         drop(permit);
-        let outcome = completion.wait(timeout_for_ops(ops.len()));
+        // Stall deadline: test builds may shorten it to make the cancel path
+        // deterministic. Production always uses the per-size budget.
+        #[cfg(test)]
+        let timeout = self
+            .queue
+            .stall_timeout_override()
+            .unwrap_or_else(|| timeout_for_ops(ops.len()));
+        #[cfg(not(test))]
+        let timeout = timeout_for_ops(ops.len());
+        let outcome = completion.wait_queued(&self.queue, timeout);
         self.metrics.record_apply_wait(enqueued.elapsed());
         match &outcome {
             Ok(()) => {
@@ -134,6 +195,16 @@ impl CollectionStore {
                 }
             }
             Err(_) => {
+                if completion.was_cancelled() {
+                    // The ticket never reached the log: drop the id
+                    // reservations it added so `max_points` admission and
+                    // later writers sharing an id see the state as if the
+                    // transaction had never been submitted.
+                    let mut inner = self.inner.write();
+                    release_reserved_ids(&mut inner, &reserved_ids);
+                    drop(inner);
+                    self.metrics.record_commit_cancelled();
+                }
                 if let Some(reservation) = reservation {
                     reservation.release();
                 }
@@ -207,7 +278,18 @@ impl CollectionStore {
     /// numbers are deliberately not assigned here: they are assigned at apply
     /// time in log order, which is the only numbering live and replay can
     /// both derive.
-    pub(super) fn reserve_slots_locked(&self, inner: &mut StoreInner, ops: &[WalRecord]) {
+    ///
+    /// Each upsert of an id that is not live increments the id's reservation
+    /// count; the returned ids are exactly the increments this ticket made,
+    /// so a cancelled ticket can hand them back without touching the shares
+    /// of other tickets (`release_reserved_ids`). A ticket that reaches apply
+    /// drops the whole entry in `apply_upsert_locked` instead: the id is live
+    /// from then on and admission sees it through `live_count`.
+    pub(super) fn reserve_slots_locked(
+        &self,
+        inner: &mut StoreInner,
+        ops: &[WalRecord],
+    ) -> Vec<PointId> {
         let fresh = ops
             .iter()
             .filter(|op| matches!(op, WalRecord::Upsert { .. }))
@@ -217,6 +299,7 @@ impl CollectionStore {
             inner.reverse.reserve(fresh);
             inner.versions.reserve(fresh);
         }
+        let mut reserved = Vec::new();
         let frozen_max = inner.frozen_numeric_max();
         for op in ops {
             let WalRecord::Upsert { point } = op else {
@@ -228,15 +311,18 @@ impl CollectionStore {
             // cold scan per fresh point while ingestion is sequential.
             let known = match &id {
                 PointId::Num(n) if frozen_max.is_some_and(|m| *n > m) => {
-                    inner.reverse.get(&id).is_some() || inner.reserved.contains_id(&id)
+                    inner.reverse.get(&id).is_some()
                 }
-                _ => inner.contains_id(&id) || inner.reserved.contains_id(&id),
+                _ => inner.contains_id(&id),
             };
             if known {
                 continue;
             }
-            inner.reserved.insert_value(&id, ());
+            let count = inner.reserved.get_value(&id).unwrap_or(0);
+            inner.reserved.insert_value(&id, count + 1);
+            reserved.push(id);
         }
+        reserved
     }
 
     /// Assign contiguous LSNs for one flushed batch, in queue order. The only
@@ -265,9 +351,7 @@ impl CollectionStore {
         for ticket in batch {
             for op in &ticket.ops {
                 if let WalRecord::Upsert { point } = op {
-                    inner
-                        .reserved
-                        .remove_value(&PointId::from(point.id.as_str()));
+                    decrement_reserved(&mut inner, &PointId::from(point.id.as_str()));
                 }
             }
         }
@@ -483,8 +567,9 @@ impl CollectionStore {
         // Timing only splits the existing steps for measurement; the order
         // and the error propagation stay exactly as before.
         let keys_started = std::time::Instant::now();
-        // The id keeps its water mark but not its slot. `reserved` only marks
-        // presence for new ids, so a consumed reservation is cleared here.
+        // The id keeps its water mark but not its slot. The reservation entry
+        // is dropped whole: once the id is published it is live, and live ids
+        // are seen through `live_count` / `reverse` rather than reservations.
         inner.reserved.remove_value(&id);
         let slot = match previous {
             Some(old) if inner.replaying => old,

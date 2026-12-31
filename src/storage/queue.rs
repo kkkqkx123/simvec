@@ -42,6 +42,7 @@
 //! holds `inner` while waiting, so no cycle forms.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -78,6 +79,35 @@ pub(crate) fn timeout_for_ops(ops_len: usize) -> Duration {
     APPLY_WAIT_TIMEOUT.saturating_add(Duration::from_millis(10 * ops_len as u64))
 }
 
+/// Ticket phases observed by waiters and by `poison`.
+///
+/// Transitions happen while holding `CommitQueue::state`, so "still in
+/// `queue`" (and therefore cancellable) and "already taken by the worker"
+/// are mutually exclusive facts:
+///
+/// ```text
+/// Queued ─take_batch─▶ Taken ─before append─▶ Appending ─append Ok─▶ Logged
+///   │                    │                       │                    │
+///   ├ cancel/poison (D)  ├ validation/WAL err (D)├ panic (U)          ├ Ok / apply err (U)
+///   ▼                    ▼                       ▼                    ▼
+/// Settled(D)           Settled(D)              Settled(U)           Settled
+/// ```
+///
+/// D = definite failure (never logged, safe to retry immediately);
+/// U = uncertain (durable in the WAL, resolved by replay on reopen).
+const PHASE_QUEUED: u8 = 0;
+const PHASE_TAKEN: u8 = 1;
+const PHASE_APPENDING: u8 = 2;
+const PHASE_LOGGED: u8 = 3;
+const PHASE_SETTLED: u8 = 4;
+
+/// Message of a cancelled ticket: the wait timed out while the ticket was
+/// still queued, and it was removed before it could reach the WAL. Definite:
+/// never applied, safe to retry. The leading phrase stays stable for logs and
+/// error matching.
+pub(crate) const COMMIT_CANCELLED_MESSAGE: &str =
+    "commit queue apply timed out; transaction cancelled before logging";
+
 /// Completion slot shared between one writer and the queue worker.
 ///
 /// `progress` is the queue's liveness water mark, shared so the waiter can
@@ -88,33 +118,58 @@ pub(crate) struct Completion {
     outcome: Mutex<Option<Result<()>>>,
     settled: Condvar,
     progress: Option<Arc<Mutex<Instant>>>,
+    /// One of `PHASE_*`. Written only while holding `CommitQueue::state`
+    /// (or after the ticket is unreachable from the queue).
+    phase: AtomicU8,
+    /// Set when the ticket was cancelled while queued; the caller then hands
+    /// back the reservation increments it recorded at enqueue time.
+    cancelled: AtomicBool,
 }
 
 impl Completion {
     #[cfg(test)]
     fn new() -> Self {
-        Self {
-            outcome: Mutex::new(None),
-            settled: Condvar::new(),
-            progress: None,
-        }
+        Self::with_phase(None)
     }
 
     fn with_progress(progress: Arc<Mutex<Instant>>) -> Self {
+        Self::with_phase(Some(progress))
+    }
+
+    fn with_phase(progress: Option<Arc<Mutex<Instant>>>) -> Self {
         Self {
             outcome: Mutex::new(None),
             settled: Condvar::new(),
-            progress: Some(progress),
+            progress,
+            phase: AtomicU8::new(PHASE_QUEUED),
+            cancelled: AtomicBool::new(false),
         }
     }
 
+    fn set_phase(&self, phase: u8) {
+        self.phase.store(phase, Ordering::Release);
+    }
+
+    fn phase(&self) -> u8 {
+        self.phase.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn was_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
     fn settle(self: &Arc<Self>, outcome: Result<()>) {
+        self.set_phase(PHASE_SETTLED);
         *self.outcome.lock() = Some(outcome);
         self.settled.notify_all();
     }
 
     /// Block until the worker settles this ticket, or until `timeout`
     /// elapses with no worker progress.
+    ///
+    /// Standalone form used by tests and by queue-less callers: a deadline
+    /// miss is reported locally without cancelling anything.
+    #[cfg(test)]
     pub(crate) fn wait(&self, timeout: Duration) -> Result<()> {
         let mut outcome = self.outcome.lock();
         if outcome.is_none() {
@@ -145,13 +200,83 @@ impl Completion {
         }
     }
 
+    /// Wait for this ticket's settlement with the queue's cancellation rule.
+    ///
+    /// While the ticket is still `Queued`, the stall deadline applies: once
+    /// `timeout` passes without worker progress the ticket is removed from
+    /// the queue (`CommitQueue::try_cancel`) and settled as a *definite*
+    /// failure — it never reaches the WAL, so the writer may retry at once.
+    ///
+    /// Once the worker has taken the ticket (`Taken` or later) the deadline
+    /// no longer applies: the outcome is whatever the worker settles (Ok, a
+    /// definite pre-log failure, or an uncertain post-log failure). The
+    /// worker settles or poisons every taken ticket, so this wait always
+    /// ends in a real outcome rather than a guessed timeout error.
+    pub(crate) fn wait_queued(
+        self: &Arc<Self>,
+        queue: &CommitQueue,
+        timeout: Duration,
+    ) -> Result<()> {
+        let mut outcome = self.outcome.lock();
+        let mut last_progress = Instant::now();
+        let slice = Duration::from_millis(25)
+            .min(timeout)
+            .max(Duration::from_millis(1));
+        let mut drain_poison = false;
+        loop {
+            if let Some(result) = outcome.take() {
+                return result;
+            }
+            if drain_poison || self.phase() != PHASE_QUEUED {
+                // The worker owns the ticket (or a poison is settling it):
+                // there is no deadline to enforce any more, only the outcome.
+                self.settled.wait(&mut outcome);
+                continue;
+            }
+            if let Some(latest) = self.latest_progress() {
+                if latest > last_progress {
+                    last_progress = latest;
+                }
+            }
+            if Instant::now().duration_since(last_progress) >= timeout {
+                // Drop the outcome lock before taking the queue state lock:
+                // the lock order is `state -> outcome` (settle / poison take
+                // `state` first and the outcome lock only after releasing it).
+                drop(outcome);
+                let cancel = queue.try_cancel(self);
+                outcome = self.outcome.lock();
+                match cancel {
+                    CancelOutcome::Cancelled | CancelOutcome::AlreadyTaken => {}
+                    CancelOutcome::Poisoned => drain_poison = true,
+                }
+                // Re-check: a cancel settled the outcome; a take moved the
+                // phase past Queued; a poison is about to settle us.
+                continue;
+            }
+            self.settled.wait_for(&mut outcome, slice);
+        }
+    }
+
     fn latest_progress(&self) -> Option<Instant> {
         self.progress.as_ref().map(|progress| *progress.lock())
     }
 
+    #[cfg(test)]
     fn timed_out() -> VectorSearchError {
-        VectorSearchError::Internal("commit queue apply timed out".to_string())
+        VectorSearchError::Internal(COMMIT_CANCELLED_MESSAGE.to_string())
     }
+}
+
+/// Result of a waiter's attempt to cancel its still-queued ticket.
+pub(super) enum CancelOutcome {
+    /// The ticket was still queued and has been removed and settled as a
+    /// definite failure.
+    Cancelled,
+    /// The worker already took the ticket; the waiter must wait for its
+    /// real outcome without a deadline.
+    AlreadyTaken,
+    /// The queue is poisoned; the poison pass settles every waiter.
+    Poisoned,
 }
 
 /// One queued transaction: its ops and the caller waiting on it. The LSN is
@@ -210,6 +335,17 @@ struct QueueState {
     /// Test-only: make the worker panic before flushing its next batch.
     #[cfg(test)]
     panic_before_flush: bool,
+    /// Test-only: park the worker after it took its batch, before the WAL
+    /// append. Lets a test hold a ticket in the `Taken` phase deterministically.
+    #[cfg(test)]
+    hold_taken: bool,
+    /// Test-only: true while the worker is parked on `hold_taken`.
+    #[cfg(test)]
+    parked_taken: bool,
+    /// Test-only: make the worker panic after the batch was logged, before
+    /// it is applied (the `Logged` phase).
+    #[cfg(test)]
+    panic_after_logged: bool,
 }
 
 /// Guard over a maintenance critical section (checkpoint / compaction).
@@ -278,6 +414,10 @@ pub(crate) struct CommitQueue {
     /// batch, finishes a WAL flush, settles a ticket or applies a chunk of
     /// ops. Waiters extend their stall deadline while it moves.
     progress: Arc<Mutex<Instant>>,
+    /// Test-only: replaces `timeout_for_ops` so the cancel path can be made
+    /// deterministic without waiting out the production 30s budget.
+    #[cfg(test)]
+    stall_timeout: Mutex<Option<Duration>>,
 }
 
 impl CommitQueue {
@@ -301,9 +441,17 @@ impl CommitQueue {
                 parked: false,
                 #[cfg(test)]
                 panic_before_flush: false,
+                #[cfg(test)]
+                hold_taken: false,
+                #[cfg(test)]
+                parked_taken: false,
+                #[cfg(test)]
+                panic_after_logged: false,
             }),
             work: Condvar::new(),
             drained: Condvar::new(),
+            #[cfg(test)]
+            stall_timeout: Mutex::new(None),
         }
     }
 
@@ -366,6 +514,12 @@ impl CommitQueue {
             }
             if !state.queue.is_empty() {
                 let batch: Vec<Ticket> = std::mem::take(&mut state.queue).into_iter().collect();
+                // Flip to Taken while the state lock is still held: a waiter
+                // that then finds its ticket missing from `queue` in
+                // `try_cancel` is guaranteed to see PHASE_TAKEN afterwards.
+                for ticket in &batch {
+                    ticket.completion.set_phase(PHASE_TAKEN);
+                }
                 drop(state);
                 // The worker is alive and took work: stall deadlines extend.
                 self.note_progress();
@@ -385,6 +539,8 @@ impl CommitQueue {
     /// one flush per batch, apply per ticket) so writers can split their
     /// wait without touching the log or apply order.
     fn run_batch(&self, store: &CollectionStore, batch: Vec<Ticket>) {
+        #[cfg(test)]
+        self.hold_taken_for_test();
         let taken_at = Instant::now();
         for ticket in &batch {
             store
@@ -411,6 +567,12 @@ impl CommitQueue {
             .enumerate()
             .map(|(index, ticket)| (base + index as u64, ticket.ops.as_slice()))
             .collect();
+        // From here on the log may receive bytes: a panic or any other
+        // failure is "uncertain" (durable, decided by replay), never a
+        // definite "did not happen".
+        for ticket in &batch {
+            ticket.completion.set_phase(PHASE_APPENDING);
+        }
         let flush_started = Instant::now();
         let flush_outcome = store.wal().append_batch(&logged);
         store
@@ -428,27 +590,53 @@ impl CommitQueue {
             }
             return;
         }
+        // The batch is durable: every ticket is now in the `Logged` phase,
+        // and a finished flush is genuine worker progress.
+        for ticket in &batch {
+            ticket.completion.set_phase(PHASE_LOGGED);
+        }
         store.metrics().record_wal_flush(batch.len());
-        // The batch is durable: a finished flush is genuine worker progress.
         self.note_progress();
         // The record is durable but not applied: replay must reconstruct it.
         super::fault::fault_point("wal_after_append");
+        #[cfg(test)]
+        if self.take_panic_after_logged() {
+            panic!("test-injected panic after logged");
+        }
         for (index, ticket) in batch.iter().enumerate() {
             let outcome = store.apply_queued_txn(base + index as u64, &ticket.ops, Some(self));
             // Applied but not acknowledged: the caller must still see the
             // transaction after a crash, and replay must not double-count it.
             super::fault::fault_point("apply_before_ack");
             let failure = outcome.as_ref().err().map(|e| e.to_string());
-            self.settle(&ticket.completion, outcome);
             if let Some(message) = failure {
                 // An apply error can leave the live slot numbering diverging
                 // from what replay rebuilds, so the queue stops accepting
                 // writes rather than risking silent corruption. Reads keep
                 // working on the applied state; poisoning also settles the
                 // rest of this batch, whose waiters must not hang.
-                self.poison(&message);
+                //
+                // Every logged ticket is uncertain, including the failed one:
+                // its record is durable and part of it may have been applied.
+                // The failed ticket is removed from the waiter list first so
+                // `poison` does not settle it with the generic uncertain text
+                // (it carries its own failure reason), while its `+1` is still
+                // recorded before any waiter of the rest is woken.
+                {
+                    let mut state = self.state.lock();
+                    state
+                        .waiters
+                        .retain(|w| !Arc::ptr_eq(w, &ticket.completion));
+                }
+                self.poison_with(&message, &|rest| {
+                    store
+                        .metrics()
+                        .record_commit_outcome_uncertain(rest as u64 + 1);
+                });
+                self.settle(&ticket.completion, outcome);
                 return;
             }
+            self.settle(&ticket.completion, outcome);
         }
     }
 
@@ -471,11 +659,25 @@ impl CommitQueue {
     }
 
     /// Fail every unsettled transaction and refuse new ones.
-    fn poison(&self, reason: &str) {
+    ///
+    /// Returns how many waiters were settled as *uncertain* (their ticket was
+    /// already in `Appending` or `Logged`, so the record may be in the WAL).
+    /// The rest — still `Queued` (cleared from the queue here) or `Taken`
+    /// before the append — are settled as definite failures: they can never
+    /// reach the log.
+    #[cfg(test)]
+    fn poison(&self, reason: &str) -> usize {
+        self.poison_with(reason, &|_| {})
+    }
+
+    /// [`Self::poison`] with a callback invoked after the waiters have been
+    /// classified but **before** any of them is woken, so the uncertain count
+    /// is observable in the metrics by the time a waiter returns.
+    fn poison_with(&self, reason: &str, on_uncertain: &dyn Fn(usize)) -> usize {
         let (waiters, drained) = {
             let mut state = self.state.lock();
             if state.poisoned {
-                return;
+                return 0;
             }
             state.poisoned = true;
             state.queue.clear();
@@ -486,11 +688,70 @@ impl CommitQueue {
         if drained {
             self.drained.notify_all();
         }
-        let message = format!("commit queue failed: {reason}");
+        let failed = format!("commit queue failed before logging: {reason}");
+        let uncertain = format!(
+            "commit outcome uncertain (durable in WAL, resolved by replay on reopen): {reason}"
+        );
+        let mut uncertain_waiters = Vec::new();
+        let mut definite_waiters = Vec::new();
         for waiter in waiters {
-            waiter.settle(Err(internal(&message)));
+            let phase = waiter.phase();
+            if phase == PHASE_APPENDING || phase == PHASE_LOGGED {
+                uncertain_waiters.push(waiter);
+            } else {
+                definite_waiters.push(waiter);
+            }
+        }
+        // Record the count before waking anyone: a waiter that returns from
+        // `wait_queued` must already see `commit_outcome_uncertain`.
+        let uncertain_count = uncertain_waiters.len();
+        on_uncertain(uncertain_count);
+        for waiter in uncertain_waiters {
+            waiter.settle(Err(internal(&uncertain)));
+        }
+        for waiter in definite_waiters {
+            waiter.settle(Err(internal(&failed)));
         }
         self.work.notify_all();
+        uncertain_count
+    }
+
+    /// Remove a ticket that is still queued and settle it as a definite
+    /// failure (never logged, never applied).
+    ///
+    /// The membership test and the removal happen under the queue state
+    /// lock, the same lock `take_batch` holds while it flips a whole batch to
+    /// `PHASE_TAKEN`: either the waiter removes the ticket here, or the
+    /// worker has it and the waiter must wait for the worker's outcome.
+    /// Cancelling never advances the queue's progress water mark (it is not
+    /// worker liveness) and does not touch LSNs (none were assigned yet).
+    fn try_cancel(&self, completion: &Arc<Completion>) -> CancelOutcome {
+        let mut state = self.state.lock();
+        if state.poisoned {
+            return CancelOutcome::Poisoned;
+        }
+        let Some(position) = state
+            .queue
+            .iter()
+            .position(|ticket| Arc::ptr_eq(&ticket.completion, completion))
+        else {
+            return CancelOutcome::AlreadyTaken;
+        };
+        let ticket = state
+            .queue
+            .remove(position)
+            .expect("position was just found in the queue");
+        ticket.completion.set_phase(PHASE_SETTLED);
+        ticket.completion.cancelled.store(true, Ordering::Release);
+        state.waiters.retain(|w| !Arc::ptr_eq(w, completion));
+        state.in_flight = state.in_flight.saturating_sub(1);
+        let drained = state.in_flight == 0;
+        drop(state);
+        if drained {
+            self.drained.notify_all();
+        }
+        completion.settle(Err(internal(COMMIT_CANCELLED_MESSAGE)));
+        CancelOutcome::Cancelled
     }
 
     /// Record one unit of worker advancement for waiting writers.
@@ -580,19 +841,32 @@ fn internal(message: &str) -> VectorSearchError {
 fn worker_main(queue: Arc<CommitQueue>, store: Weak<CollectionStore>) {
     // A panicking worker must not leave its waiters blocked: unwinding drops
     // this guard, which poisons the queue and fails every unsettled ticket.
+    // Tickets that had already started the WAL append are settled as
+    // uncertain; the store's counter records how many.
     struct WorkerGuard {
         queue: Arc<CommitQueue>,
+        store: Weak<CollectionStore>,
         stopped_cleanly: bool,
     }
     impl Drop for WorkerGuard {
         fn drop(&mut self) {
             if !self.stopped_cleanly {
-                self.queue.poison("commit queue worker panicked");
+                self.queue
+                    .poison_with("commit queue worker panicked", &|uncertain| {
+                        if uncertain > 0 {
+                            if let Some(store) = self.store.upgrade() {
+                                store
+                                    .metrics()
+                                    .record_commit_outcome_uncertain(uncertain as u64);
+                            }
+                        }
+                    });
             }
         }
     }
     let mut guard = WorkerGuard {
         queue: Arc::clone(&queue),
+        store: Weak::clone(&store),
         stopped_cleanly: false,
     };
     set_commit_worker(true);
@@ -664,6 +938,69 @@ impl CommitQueue {
         let requested = state.panic_before_flush;
         state.panic_before_flush = false;
         requested
+    }
+
+    /// Test-only: ask the worker to panic after its next batch is logged
+    /// (phase `Logged`, before apply).
+    #[cfg(test)]
+    pub(crate) fn panic_after_logged_next(&self) {
+        self.state.lock().panic_after_logged = true;
+    }
+
+    #[cfg(test)]
+    fn take_panic_after_logged(&self) -> bool {
+        let mut state = self.state.lock();
+        let requested = state.panic_after_logged;
+        state.panic_after_logged = false;
+        requested
+    }
+
+    /// Test-only: park the worker after it took its batch, before the WAL
+    /// append. The tickets are in the `Taken` phase while parked, so a test
+    /// can hold a writer past its stall deadline and observe that the wait
+    /// no longer times out once the worker owns the ticket.
+    #[cfg(test)]
+    pub(crate) fn hold_taken_flush(&self) {
+        let mut state = self.state.lock();
+        state.hold_taken = true;
+        drop(state);
+        self.work.notify_all();
+    }
+
+    /// Test-only: release a worker parked on `hold_taken`.
+    #[cfg(test)]
+    pub(crate) fn release_taken_flush(&self) {
+        let mut state = self.state.lock();
+        state.hold_taken = false;
+        drop(state);
+        self.work.notify_all();
+    }
+
+    /// Whether the worker is parked on `hold_taken`. Test-only observation.
+    #[cfg(test)]
+    pub(crate) fn worker_parked_taken(&self) -> bool {
+        self.state.lock().parked_taken
+    }
+
+    #[cfg(test)]
+    fn hold_taken_for_test(&self) {
+        let mut state = self.state.lock();
+        state.parked_taken = true;
+        while state.hold_taken && !state.shutdown {
+            self.work.wait(&mut state);
+        }
+        state.parked_taken = false;
+    }
+
+    /// Test-only: replace the per-transaction stall timeout.
+    #[cfg(test)]
+    pub(crate) fn set_stall_timeout_override(&self, timeout: Option<Duration>) {
+        *self.stall_timeout.lock() = timeout;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_timeout_override(&self) -> Option<Duration> {
+        *self.stall_timeout.lock()
     }
 }
 

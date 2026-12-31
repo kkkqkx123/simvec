@@ -94,6 +94,24 @@ JS、Go、Java、R 与 wasm 的打开接口仍不传该结构，一律使用缺�
 
 五端齐全。Rust 侧按集合分组后逐集合提交的语义保持不变。
 
+提交队列（`CommitQueue`）的完成契约由 `apply_txn` 的文档注释定义，五个绑定
+不改错误码（仍是 `SIMVEC_INTERNAL` / 内部错误），只靠稳定文案区分两类失败：
+
+- **D 类（确定未生效，可立即重试）**：入队前校验/配额拒绝；工单仍在队列里
+  被超时取消（`commit queue apply timed out; transaction cancelled before logging`）；
+  工单被取走但尚未进入 `wal().append_batch` 时失败
+  （`commit queue failed before logging: …`）。未入日志、未应用、以后也不会发生。
+- **U 类（结果待定）**：已进入 `append_batch` 之后才失败
+  （`commit outcome uncertain (durable in WAL, resolved by replay on reopen): …`）。
+  事务已在 WAL 中，重开会回放决定最终是否生效；不可按未生效处理，按 id 重试是
+  版本覆盖、幂等。
+
+只有「仍在队列中」的工单会被超时取消，工单一旦被 worker 取走就不再超时，
+因此超时只可能返回 D 类错误。两个计数可从集合指标读取：
+`commit_cancelled`（取消的工单数，OpenMetrics `simvec_commit_cancelled_total`）
+与 `commit_outcome_uncertain`（结算为 U 类的工单数，OpenMetrics
+`simvec_commit_outcome_uncertain_total`）。
+
 ## 读取与检索
 
 | 能力 | C API | Python Engine | JS Engine | Go Engine | Java Engine | R |
@@ -137,6 +155,11 @@ JS、Go、Java、R 与 wasm 的打开接口仍不传该结构，一律使用缺�
 | 全局维护扫描 | `simvec_run_maintenance_sweep` | `run_maintenance_sweep` | `runMaintenanceSweep` | `RunMaintenanceSweep` | `runMaintenanceSweep` | `simvec_run_maintenance_sweep` |
 
 该分组五端完全对齐。存储调优仅经原生引擎入口可达，不经绑定暴露。
+
+提交队列的两个新计数随集合指标快照给出：`commit_cancelled`（工单在入日志前
+被超时取消，该次写未生效）与 `commit_outcome_uncertain`（工单已进入 WAL 后失败，
+结果待重开回放确定）；OpenMetrics 名为 `simvec_commit_cancelled_total` 与
+`simvec_commit_outcome_uncertain_total`。
 
 ## 文件快照
 

@@ -268,6 +268,20 @@ impl MetricsSnapshot {
             "apply_wait_nanos",
             self.apply_wait_nanos,
         );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "commit_cancelled_total",
+            self.commit_cancelled,
+        );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "commit_outcome_uncertain_total",
+            self.commit_outcome_uncertain,
+        );
         // Trailing windows: metadata gauges plus the merged distribution.
         for (name, window) in [
             ("search_window", &self.search_window),

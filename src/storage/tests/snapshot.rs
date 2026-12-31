@@ -674,3 +674,95 @@ fn test_cold_views_hold_frozen_ids_after_reload() {
     assert_eq!(again.slot_of(&PointId::from(4u64)), Some(4));
     assert!(again.get(&uuid).unwrap().is_some());
 }
+
+#[test]
+fn test_snapshot_manifest_is_sorted_and_matches_incremental_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_rows");
+    let full_dir = dir.path().join("snap_full");
+    let inc_dir = dir.path().join("snap_inc");
+    let store = CollectionStore::create(&store_dir, "col_rows", &config(4)).unwrap();
+    upsert_logged(&store, &point(1, 4));
+    upsert_logged(&store, &point(2, 4));
+    store.checkpoint().unwrap();
+    upsert_logged(&store, &point(3, 4));
+
+    let full = store.snapshot_to(&full_dir).unwrap();
+    let inc = store.snapshot_to_incremental(&full_dir, &inc_dir).unwrap();
+    assert_eq!(full.reused_files, 0, "a full snapshot reuses nothing");
+    assert_eq!(inc.reused_files, inc.files.len(), "identical state reuses everything");
+    let rows = |info: &SnapshotInfo| {
+        info.files
+            .iter()
+            .map(|f| (f.path.clone(), f.version, f.len, f.crc32))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&full), rows(&inc), "manifest rows are byte-for-byte equal");
+    let mut sorted = rows(&full);
+    sorted.sort();
+    assert_eq!(rows(&full), sorted, "manifest rows are sorted by path");
+    assert_eq!(verify_snapshot(&full_dir).unwrap().files.len(), full.files.len());
+    assert_eq!(verify_snapshot(&inc_dir).unwrap().files.len(), inc.files.len());
+}
+
+#[test]
+fn test_clone_probe_is_attempted_at_most_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_probe");
+    let snap_dir = dir.path().join("snap_probe");
+    let store = CollectionStore::create(&store_dir, "col_probe", &config(16)).unwrap();
+    upsert_logged(&store, &point(1, 16));
+    upsert_logged(&store, &point(2, 16));
+    store.checkpoint().unwrap();
+    upsert_logged(&store, &point(3, 16));
+    snapshot::reset_clone_attempts();
+    let info = store.snapshot_to(&snap_dir).unwrap();
+    assert!(info.files.len() > 1, "fixture must copy several files");
+    assert!(
+        snapshot::clone_attempts() <= 1,
+        "FICLONE must be probed at most once per pass, got {}",
+        snapshot::clone_attempts()
+    );
+    verify_snapshot(&snap_dir).unwrap();
+}
+
+#[test]
+fn test_snapshot_stays_consistent_when_files_are_replaced_during_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("col_replace");
+    let snap_dir = dir.path().join("snap_replace");
+    let store = CollectionStore::create(&store_dir, "col_replace", &config(4)).unwrap();
+    upsert_logged(&store, &point(1, 4));
+    upsert_logged(&store, &point(2, 4));
+    store.checkpoint().unwrap();
+    upsert_logged(&store, &point(3, 4));
+
+    let generation_dir = store.generation.read().path();
+    let info = store
+        .snapshot_with_probe(&snap_dir, |_store| {
+            // Replace every generation file atomically (tmp + rename) while the
+            // snapshot window is open, the same shape `save_hnsw_at` uses.
+            for entry in std::fs::read_dir(&generation_dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    continue;
+                }
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes.extend_from_slice(b"replaced-in-window");
+                let tmp = path.with_extension("tmp-window");
+                std::fs::write(&tmp, &bytes).unwrap();
+                std::fs::rename(&tmp, &path).unwrap();
+            }
+        })
+        .unwrap();
+    verify_snapshot(&snap_dir).unwrap();
+    // Every copied file matches its manifest row byte-for-byte (single open,
+    // hash and write in one pass: no hash-then-reopen window).
+    for row in &info.files {
+        let bytes = std::fs::read(snap_dir.join(&row.path)).unwrap();
+        assert_eq!(bytes.len() as u64, row.len, "{}", row.path);
+        let mut hasher = crate::checksum::Hasher::new();
+        hasher.update(&bytes);
+        assert_eq!(hasher.finalize(), row.crc32, "{}", row.path);
+    }
+}

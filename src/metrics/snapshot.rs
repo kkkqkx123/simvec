@@ -172,4 +172,12 @@ pub struct MetricsSnapshot {
     pub apply_queue_depth: u64,
     /// Cumulative time writers spent waiting for flush + apply, nanoseconds.
     pub apply_wait_nanos: u64,
+    /// Transactions cancelled while still queued after a stall timeout:
+    /// definite failures, never logged, safe to retry.
+    #[serde(default)]
+    pub commit_cancelled: u64,
+    /// Transactions settled as uncertain: the record may be in the WAL, and
+    /// replay on reopen decides whether they take effect.
+    #[serde(default)]
+    pub commit_outcome_uncertain: u64,
 }
