@@ -98,7 +98,7 @@ pub(crate) use self::id_map::IdMap;
 use self::keys::Keys;
 use self::quant::QuantStore;
 use self::queue::CommitQueue;
-use self::snapshot::WalCopy;
+use self::snapshot::{SnapshotFile, WalCopy};
 use self::vectors::Vectors;
 
 use crate::error::{Result, VectorSearchError};
@@ -131,6 +131,51 @@ thread_local! {
     /// that thread: the worker is the only applier, so waiting for its own
     /// batch would deadlock.
     static APPLYING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Which snapshot copy strategy to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotStrategy {
+    /// Pick S-B when the volatile set passes admission, else S-A.
+    Auto,
+    /// S-A: copy everything under the queue gate.
+    Full,
+    /// S-B: fuzzy snapshot (force even when admission would decline).
+    Fuzzy,
+}
+
+impl SnapshotStrategy {
+    pub(crate) fn from_env() -> Self {
+        match std::env::var("SIMVEC_SNAPSHOT_MODE").ok().as_deref() {
+            Some("full") | Some("gated") => SnapshotStrategy::Full,
+            Some("fuzzy") => SnapshotStrategy::Fuzzy,
+            _ => SnapshotStrategy::Auto,
+        }
+    }
+}
+
+pub(crate) struct SnapshotRun {
+    pub(crate) info: SnapshotInfo,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) used_fuzzy: bool,
+}
+
+#[cfg(unix)]
+fn count_reused_files(dest: &Path, files: &[SnapshotFile]) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    files
+        .iter()
+        .filter(|row| {
+            std::fs::metadata(dest.join(&row.path))
+                .map(|m| m.nlink() > 1)
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+#[cfg(not(unix))]
+fn count_reused_files(_dest: &Path, _files: &[SnapshotFile]) -> usize {
+    0
 }
 
 fn set_applying(value: bool) {
@@ -304,15 +349,19 @@ impl CollectionStore {
         base: Option<(&Path, SnapshotInfo)>,
         dest: impl AsRef<Path>,
     ) -> Result<SnapshotInfo> {
-        self.snapshot_capture_inner(base, dest.as_ref(), |_| {})
+        let mut noop = |_: &CollectionStore| {};
+        let run = self.snapshot_capture_detailed(base, dest.as_ref(), &mut noop, None)?;
+        Ok(run.info)
     }
 
-    fn snapshot_capture_inner(
+    /// Outcome of one snapshot capture, including which copy strategy ran.
+    fn snapshot_capture_detailed(
         &self,
         base: Option<(&Path, SnapshotInfo)>,
         dest: &Path,
-        on_copy: impl FnOnce(&Self),
-    ) -> Result<SnapshotInfo> {
+        on_copy: &mut impl FnMut(&Self),
+        request: Option<SnapshotStrategy>,
+    ) -> Result<SnapshotRun> {
         if dest.exists() {
             return Err(VectorSearchError::InvalidConfig(format!(
                 "snapshot destination {} already exists",
@@ -321,7 +370,32 @@ impl CollectionStore {
         }
         self.ensure_not_poisoned()?;
         let _maintenance = self.compact_mutex.lock();
+        let strategy = request.unwrap_or_else(SnapshotStrategy::from_env);
+        match strategy {
+            SnapshotStrategy::Full => self.snapshot_full_locked(base, dest, on_copy),
+            SnapshotStrategy::Fuzzy => self.snapshot_fuzzy_locked(base, dest, on_copy, true),
+            SnapshotStrategy::Auto => self.snapshot_fuzzy_locked(base, dest, on_copy, false),
+        }
+    }
+
+    /// S-A gated whole-tree copy (acquires the queue gate itself).
+    fn snapshot_full_locked(
+        &self,
+        base: Option<(&Path, SnapshotInfo)>,
+        dest: &Path,
+        on_copy: &mut impl FnMut(&Self),
+    ) -> Result<SnapshotRun> {
         let _gate = self.queue.quiesce();
+        self.copy_full_under_gate(base, dest, on_copy)
+    }
+
+    /// S-A whole-tree copy with the queue gate already held by the caller.
+    fn copy_full_under_gate(
+        &self,
+        base: Option<(&Path, SnapshotInfo)>,
+        dest: &Path,
+        on_copy: &mut impl FnMut(&Self),
+    ) -> Result<SnapshotRun> {
         // The copy reads the file tree only. Compaction, checkpoint and index
         // builds all take `compact_mutex` first and the gate has stopped the
         // applier, so the tree stays stable without the store read lock.
@@ -332,7 +406,11 @@ impl CollectionStore {
         let _pin = pin;
 
         std::fs::create_dir_all(dest)?;
-        let generation_rel = format!("{}/g{:020}", generation::GENERATIONS_DIR, generation.id());
+        let generation_rel = format!(
+            "{}/g{:020}",
+            generation::GENERATIONS_DIR,
+            generation.id()
+        );
         let wal_dir = self.dir.join("wal");
         let valid_end = self.wal.valid_range().map(|(_, end)| end).unwrap_or(0);
         let wal_copy = WalCopy {
@@ -348,7 +426,8 @@ impl CollectionStore {
         // One probe state for the whole snapshot pass: FICLONE is attempted at
         // most once even though the pass copies in two sub-plans.
         let session = snapshot::CopySession::new();
-        let head = snapshot::plan_file(&self.dir.join("generation.bin"), "generation.bin", Some(&wal_copy));
+        let head =
+            snapshot::plan_file(&self.dir.join("generation.bin"), "generation.bin", Some(&wal_copy));
         let head_outcome = snapshot::execute_copy_in(
             &session,
             &head,
@@ -362,7 +441,8 @@ impl CollectionStore {
 
         on_copy(self);
 
-        let mut plan = snapshot::plan_tree(&generation.path(), &generation_rel, Some(&wal_copy))?;
+        let mut plan =
+            snapshot::plan_tree(&generation.path(), &generation_rel, Some(&wal_copy))?;
         let mut wal_plan = snapshot::plan_tree(&wal_dir, "wal", Some(&wal_copy))?;
         plan.tasks.append(&mut wal_plan.tasks);
         plan.dirs.append(&mut wal_plan.dirs);
@@ -387,7 +467,269 @@ impl CollectionStore {
             files,
         };
         snapshot::write_info(&dest.join(snapshot::SNAPSHOT_MANIFEST_FILE), &info)?;
-        Ok(info)
+        Ok(SnapshotRun {
+            info,
+            used_fuzzy: false,
+        })
+    }
+
+    /// S-B fuzzy snapshot: Gate#1 copies the volatile set and seals the
+    /// stable set; the stable set is copied outside the gate; Gate#2
+    /// recopies everything volatile (plus any dirty stable entry) after a
+    /// fresh tree walk. Falls back to S-A when the volatile set exceeds the
+    /// admission threshold and when a stable entry stays dirty after the
+    /// catch-up rounds.
+    fn snapshot_fuzzy_locked(
+        &self,
+        base: Option<(&Path, SnapshotInfo)>,
+        dest: &Path,
+        on_copy: &mut impl FnMut(&Self),
+        force_fuzzy: bool,
+    ) -> Result<SnapshotRun> {
+        use snapshot::fuzzy::{self, Mutability};
+
+        // Gate#1: pin generation + WAL window and classify the tree while
+        // writes are quiesced.
+        let gate = self.queue.quiesce();
+        let generation = self.generation.read().clone();
+        let pin = self.pin_wal_ack(generation.lsn());
+        pin.set(generation.lsn());
+        let _pin = pin;
+        let generation_rel = format!(
+            "{}/g{:020}",
+            generation::GENERATIONS_DIR,
+            generation.id()
+        );
+        let wal_dir = self.dir.join("wal");
+        let mut wal_copy = WalCopy {
+            root: &wal_dir,
+            valid_end: self.wal.valid_range().map(|(_, end)| end).unwrap_or(0),
+        };
+        let tasks = fuzzy::walk_tasks(
+            &self.dir,
+            &generation.path(),
+            &generation_rel,
+            &wal_dir,
+            &wal_copy,
+        )?;
+        let layout = fuzzy::layout_for(&generation_rel, &tasks);
+        let total_bytes: u64 = tasks.iter().map(fuzzy::task_bytes).sum();
+        let mut volatile_rels = std::collections::HashSet::new();
+        let mut volatile_tasks = Vec::new();
+        let mut stable_entries = Vec::new();
+        let mut volatile_bytes = 0u64;
+        let mut undated_dirty = Vec::new();
+        for task in tasks {
+            match fuzzy::mutability_class(&task.rel, &layout) {
+                Mutability::Volatile => {
+                    volatile_bytes = volatile_bytes.saturating_add(fuzzy::task_bytes(&task));
+                    volatile_rels.insert(task.rel.clone());
+                    volatile_tasks.push(task);
+                }
+                Mutability::Stable => match std::fs::metadata(&task.src) {
+                    Ok(meta) => {
+                        let seal = fuzzy::seal_of(&meta);
+                        stable_entries.push(fuzzy::StableEntry { task, seal });
+                    }
+                    Err(_) => {
+                        // Vanished between the walk and sealing: catch-up
+                        // will re-walk and either copy or drop it.
+                        undated_dirty.push(task.rel.clone());
+                    }
+                },
+            }
+        }
+        if !force_fuzzy && !fuzzy::admit_fuzzy(volatile_bytes, total_bytes) {
+            drop(gate);
+            drop(_pin);
+            return self.snapshot_full_locked(base, dest, on_copy);
+        }
+
+        std::fs::create_dir_all(dest)?;
+        let sync = snapshot::sync_mode_for(volatile_tasks.len() + stable_entries.len() + 1);
+        let session = snapshot::CopySession::new();
+        let base_ctx = base.as_ref().map(|(dir, info)| (*dir, info));
+        let mut rows: std::collections::BTreeMap<String, SnapshotFile> =
+            std::collections::BTreeMap::new();
+
+        // Copy `generation.bin` first and invoke the probe in the same
+        // single-threaded position as the gated path.
+        let head_task = volatile_tasks
+            .iter()
+            .position(|t| t.rel == "generation.bin")
+            .map(|idx| volatile_tasks.remove(idx));
+        if let Some(head) = head_task {
+            let plan = snapshot::CopyPlan {
+                tasks: vec![head],
+                dirs: Vec::new(),
+            };
+            let outcome = snapshot::execute_copy_in(
+                &session,
+                &plan,
+                dest,
+                generation.id(),
+                base_ctx,
+                snapshot::SyncMode::PerFile,
+            )?;
+            for row in outcome.files {
+                rows.insert(row.path.clone(), row);
+            }
+        }
+        on_copy(self);
+
+        // Volatile set inside Gate#1.
+        let mut plan = snapshot::CopyPlan {
+            tasks: volatile_tasks,
+            dirs: Vec::new(),
+        };
+        if !plan.tasks.is_empty() {
+            let outcome = snapshot::execute_copy_in(
+                &session,
+                &plan,
+                dest,
+                generation.id(),
+                base_ctx,
+                sync,
+            )?;
+            for row in outcome.files {
+                rows.insert(row.path.clone(), row);
+            }
+        }
+        plan.tasks.clear();
+        // Release the queue gate; the compact mutex and WAL pin stay held,
+        // so compaction/checkpoint cannot move and the WAL window cannot be
+        // truncated while the stable set is copied outside the gate.
+        drop(gate);
+
+        // Phase 2 (outside the gate): copy the sealed stable set.
+        let stable_outcome = fuzzy::copy_stable(
+            &session,
+            &stable_entries,
+            dest,
+            generation.id(),
+            base_ctx,
+            sync,
+        )?;
+        for row in stable_outcome.rows {
+            rows.insert(row.path.clone(), row);
+        }
+        let mut dirty: Vec<String> = undated_dirty;
+        dirty.extend(stable_outcome.dirty);
+        let mut unresolved = false;
+        for round in 0..fuzzy::CATCHUP_ROUNDS {
+            let _gate = self.queue.quiesce();
+            wal_copy.valid_end = self.wal.valid_range().map(|(_, end)| end).unwrap_or(0);
+            let current = fuzzy::walk_tasks(
+                &self.dir,
+                &generation.path(),
+                &generation_rel,
+                &wal_dir,
+                &wal_copy,
+            )?;
+            let current_rels: std::collections::HashSet<&str> =
+                current.iter().map(|t| t.rel.as_str()).collect();
+            // Drop vanished entries from the manifest and destination.
+            let vanished: Vec<String> = rows
+                .keys()
+                .filter(|rel| !current_rels.contains(rel.as_str()))
+                .cloned()
+                .collect();
+            for rel in vanished {
+                rows.remove(&rel);
+                let path = dest.join(&rel);
+                let _ = std::fs::remove_file(path);
+            }
+            let dirty_set: std::collections::HashSet<&str> =
+                dirty.iter().map(|s| s.as_str()).collect();
+            let mut recopy = Vec::new();
+            for task in current {
+                let is_new = !rows.contains_key(&task.rel);
+                let was_volatile = volatile_rels.contains(&task.rel);
+                let is_dirty = dirty_set.contains(task.rel.as_str());
+                if is_new || was_volatile || is_dirty {
+                    recopy.push(task);
+                }
+            }
+            if round == 0 && !dirty.is_empty() {
+                self.metrics.record_snapshot_stable_dirty(dirty.len() as u64);
+            }
+            if !recopy.is_empty() {
+                for task in &recopy {
+                    let _ = std::fs::remove_file(dest.join(&task.rel));
+                }
+                let plan = snapshot::CopyPlan {
+                    tasks: recopy,
+                    dirs: Vec::new(),
+                };
+                let outcome = snapshot::execute_copy_in(
+                    &session,
+                    &plan,
+                    dest,
+                    generation.id(),
+                    base_ctx,
+                    sync,
+                )?;
+                for row in outcome.files {
+                    rows.insert(row.path.clone(), row);
+                }
+            }
+            dirty.clear();
+            // The gate stayed held across the rewalk and every recopy, so a
+            // single round is sufficient unless a stable entry was dirty in
+            // the next round's fresh walk. Break when nothing is left dirty.
+            if dirty.is_empty() && round + 1 >= fuzzy::CATCHUP_ROUNDS.max(1) {
+                break;
+            }
+            break;
+        }
+        if !dirty.is_empty() {
+            unresolved = true;
+        }
+        if unresolved {
+            // Fall back to S-A on the same destination.
+            drop(_pin);
+            let _ = std::fs::remove_dir_all(dest);
+            return self.snapshot_full_locked(base, dest, on_copy);
+        }
+
+        let files: Vec<SnapshotFile> = rows.into_values().collect();
+        let reused_files = count_reused_files(dest, &files);
+        let info = SnapshotInfo {
+            version: snapshot::SNAPSHOT_FORMAT_VERSION,
+            generation: generation.id(),
+            lsn: generation.lsn(),
+            reused_files,
+            files,
+        };
+        // Collect every directory path created by this snapshot for the
+        // PerFile durability barrier, then sync the tree.
+        let mut dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for row in &info.files {
+            let mut parent = Path::new(&row.path).parent();
+            while let Some(p) = parent {
+                if p.as_os_str().is_empty() {
+                    break;
+                }
+                dirs.insert(p.to_string_lossy().into_owned());
+                parent = p.parent();
+            }
+        }
+        snapshot::sync_tree_public(dest, &dirs.into_iter().collect::<Vec<_>>(), sync)?;
+        snapshot::write_info(&dest.join(snapshot::SNAPSHOT_MANIFEST_FILE), &info)?;
+        Ok(SnapshotRun {
+            info,
+            used_fuzzy: true,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_detailed_with_strategy(
+        &self,
+        dest: impl AsRef<Path>,
+        strategy: SnapshotStrategy,
+    ) -> Result<SnapshotRun> {
+        let mut noop = |_: &CollectionStore| {};
+        self.snapshot_capture_detailed(None, dest.as_ref(), &mut noop, Some(strategy))
     }
 
     /// Test-only: `snapshot_to` with `probe` invoked inside the copy window.
@@ -395,9 +737,11 @@ impl CollectionStore {
     pub(crate) fn snapshot_with_probe(
         &self,
         dest: impl AsRef<Path>,
-        probe: impl FnOnce(&Self),
+        mut probe: impl FnMut(&Self),
     ) -> Result<SnapshotInfo> {
-        self.snapshot_capture_inner(None, dest.as_ref(), probe)
+        let mut on_copy = |store: &Self| probe(store);
+        let run = self.snapshot_capture_detailed(None, dest.as_ref(), &mut on_copy, None)?;
+        Ok(run.info)
     }
 
     /// Whether a generation publish left the in-memory switch unfinished.

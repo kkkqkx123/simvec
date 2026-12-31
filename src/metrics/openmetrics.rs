@@ -282,6 +282,13 @@ impl MetricsSnapshot {
             "commit_outcome_uncertain_total",
             self.commit_outcome_uncertain,
         );
+        om_counter(
+            &mut out,
+            prefix,
+            labels,
+            "snapshot_stable_dirty_total",
+            self.snapshot_stable_dirty_total,
+        );
         // Trailing windows: metadata gauges plus the merged distribution.
         for (name, window) in [
             ("search_window", &self.search_window),

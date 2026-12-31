@@ -180,4 +180,8 @@ pub struct MetricsSnapshot {
     /// replay on reopen decides whether they take effect.
     #[serde(default)]
     pub commit_outcome_uncertain: u64,
+    /// Stable snapshot files whose seal changed during the lock-free copy
+    /// phase and were recopied under the catch-up gate (expected zero).
+    #[serde(default)]
+    pub snapshot_stable_dirty_total: u64,
 }

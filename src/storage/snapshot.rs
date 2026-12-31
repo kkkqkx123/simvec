@@ -14,6 +14,8 @@ use serde::Serialize;
 use super::{generation, CollectionStore};
 use crate::error::{Result, VectorSearchError};
 
+pub(crate) mod fuzzy;
+
 const SNAPSHOT_MAGIC: [u8; 4] = *b"SVPC";
 const SNAPSHOT_VERSION: u16 = 1;
 
@@ -749,6 +751,10 @@ pub(crate) fn execute_copy_in(
 /// Make the copied tree durable. `Syncfs` issues one `syncfs(2)` against the
 /// destination; `PerFile` fsyncs each created directory bottom-up (files
 /// were `fdatasync`ed inside their worker).
+pub(crate) fn sync_tree_public(dest: &Path, dirs: &[String], sync: SyncMode) -> Result<()> {
+    sync_tree(dest, dirs, sync)
+}
+
 fn sync_tree(dest: &Path, dirs: &[String], sync: SyncMode) -> Result<()> {
     match sync {
         SyncMode::Syncfs => {

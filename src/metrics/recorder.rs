@@ -180,6 +180,9 @@ pub struct Metrics {
     /// the WAL (append started, or `Logged` when the queue was poisoned), so
     /// replay on reopen decides whether they take effect.
     commit_outcome_uncertain: AtomicU64,
+    /// Stable files observed modified during the lock-free snapshot phase and
+    /// recopied under the catch-up gate.
+    snapshot_stable_dirty_total: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -256,6 +259,7 @@ impl Default for Metrics {
             apply_wait_nanos: AtomicU64::new(0),
             commit_cancelled: AtomicU64::new(0),
             commit_outcome_uncertain: AtomicU64::new(0),
+            snapshot_stable_dirty_total: AtomicU64::new(0),
         }
     }
 }
@@ -603,6 +607,13 @@ impl Metrics {
             .fetch_add(txns, Ordering::Relaxed);
     }
 
+    /// Record `files` stable snapshot entries that failed their seal check
+    /// during the lock-free phase and had to be recopied under the gate.
+    pub fn record_snapshot_stable_dirty(&self, files: u64) {
+        self.snapshot_stable_dirty_total
+            .fetch_add(files, Ordering::Relaxed);
+    }
+
     /// Record how long one writer waited between enqueue and apply.
     pub fn record_apply_wait(&self, waited: Duration) {
         self.apply_wait_nanos
@@ -693,6 +704,9 @@ impl Metrics {
             apply_wait_nanos: self.apply_wait_nanos.load(Ordering::Relaxed),
             commit_cancelled: self.commit_cancelled.load(Ordering::Relaxed),
             commit_outcome_uncertain: self.commit_outcome_uncertain.load(Ordering::Relaxed),
+            snapshot_stable_dirty_total: self
+                .snapshot_stable_dirty_total
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -766,6 +780,7 @@ impl Metrics {
             &self.apply_wait_nanos,
             &self.commit_cancelled,
             &self.commit_outcome_uncertain,
+            &self.snapshot_stable_dirty_total,
         ] {
             counter.store(0, Ordering::Relaxed);
         }

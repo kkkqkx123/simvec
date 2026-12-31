@@ -253,8 +253,55 @@ impl CollectionStore {
 
         let old_vectors = files.vectors.snapshot();
         let step = plan.segment_slots.max(1);
+        // C-A clean-prefix reuse: complete leading segments with no
+        // tombstones keep their slot numbering identity (dead_before == 0),
+        // so their vectors/keys/payload files are byte-identical and are
+        // hard-linked instead of rewritten.
+        let old_next = plan.map.len() as u64;
+        let mut reuse_prefix_end = 0u64;
+        {
+            let mut start = 0u64;
+            while start + step as u64 <= old_next {
+                let begin = start as usize;
+                let end = (start + step as u64) as usize;
+                let identity = plan.map.get(begin..end).is_some_and(|rows| {
+                    rows.iter()
+                        .enumerate()
+                        .all(|(offset, &new)| new != u32::MAX && new as usize == begin + offset)
+                });
+                if !identity {
+                    break;
+                }
+                reuse_prefix_end = start + step as u64;
+                start = reuse_prefix_end;
+            }
+        }
         for start in (0..plan.new_capacity).step_by(step as usize) {
             let end = (start + step as u64).min(plan.new_capacity);
+            let seg_dir = segments::segment_dir(dir, start as u32);
+            if u64::from(start) < reuse_prefix_end {
+                let old_seg_dir = segments::segment_path(files.dir(), start as u32);
+                let linked_vectors = std::fs::hard_link(
+                    old_seg_dir.join("vectors.bin"),
+                    seg_dir.join("vectors.bin"),
+                )
+                .is_ok();
+                if linked_vectors {
+                    let old_dtype = old_seg_dir.join(super::vectors::VECTOR_DTYPE_FILE);
+                    if std::fs::hard_link(
+                        &old_dtype,
+                        seg_dir.join(super::vectors::VECTOR_DTYPE_FILE),
+                    )
+                    .is_err()
+                    {
+                        super::snapshot::write(
+                            &seg_dir.join(super::vectors::VECTOR_DTYPE_FILE),
+                            &files.vectors.dtype_meta(),
+                        )?;
+                    }
+                    continue;
+                }
+            }
             let map: Vec<u32> = plan
                 .map
                 .iter()
@@ -266,7 +313,6 @@ impl CollectionStore {
                     }
                 })
                 .collect();
-            let seg_dir = segments::segment_dir(dir, start as u32);
             write_vectors_file(
                 &seg_dir.join("vectors.bin"),
                 plan.dim,
@@ -311,6 +357,14 @@ impl CollectionStore {
             }
             for start in (0..plan.new_capacity).step_by(step as usize) {
                 let end = (start + step as u64).min(plan.new_capacity);
+                let seg_dir = segments::segment_dir(dir, start as u32);
+                if u64::from(start) < reuse_prefix_end {
+                    let old_keys =
+                        segments::segment_path(files.dir(), start as u32).join("keys.bin");
+                    if std::fs::hard_link(&old_keys, seg_dir.join("keys.bin")).is_ok() {
+                        continue;
+                    }
+                }
                 let entries: Vec<DirEntry> = live_keys
                     .iter()
                     .filter(|(slot, _)| *slot >= start as u32 && *slot < end as u32)
@@ -321,7 +375,7 @@ impl CollectionStore {
                     })
                     .collect();
                 write_dir_file(
-                    &segments::segment_dir(dir, start as u32).join("keys.bin"),
+                    &seg_dir.join("keys.bin"),
                     *b"VKEY",
                     KEY_REC_SIZE,
                     end - start,
@@ -342,8 +396,13 @@ impl CollectionStore {
             .as_ref()
             .as_ref()
             .expect("PayloadStore must be present");
-        let new_store =
-            old_store.compact_to(dir, plan.segment_slots, plan.new_capacity, &live_slots)?;
+        let new_store = old_store.compact_to(
+            dir,
+            plan.segment_slots,
+            plan.new_capacity,
+            &live_slots,
+            reuse_prefix_end,
+        )?;
         // Rebuild the field postings against compacted slot numbers before
         // the generation is published. The staged file carries the staged
         // generation and lsn so open can use it without rebuilding.

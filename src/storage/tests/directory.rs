@@ -396,3 +396,84 @@ fn test_segment_entries_and_selective_compaction() {
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].tombstone_count, 2);
 }
+
+/// C-A: clean leading segments keep their inode across compaction; the first
+/// segment containing garbage is rewritten along with everything after it.
+#[test]
+fn test_compaction_reuses_clean_prefix_files() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("col_prefix_reuse");
+    let store =
+        CollectionStore::create_with_segment_slots(&store_dir, "col_prefix_reuse", &config(4), 4)
+            .unwrap();
+    for id in 1..=12u64 {
+        let mut payload = HashMap::new();
+        payload.insert("tag".to_string(), serde_json::json!(format!("p{id}")));
+        upsert_logged(&store, &point_with_payload(id, 4, payload));
+    }
+    store.checkpoint().unwrap();
+    // Garbage only in the last (third) segment; segments 0 and 4 are clean.
+    for id in 9..=12u64 {
+        delete_logged(&store, &PointId::from(id));
+    }
+    store.checkpoint().unwrap();
+    let old_gen = store.generation.read().path();
+    let inode = |gen: &std::path::Path, seg: &str, file: &str| {
+        std::fs::metadata(gen.join("segments").join(seg).join(file))
+            .unwrap()
+            .ino()
+    };
+    let old0 = inode(&old_gen, "0000000000", "vectors.bin");
+    let old4 = inode(&old_gen, "0000000004", "vectors.bin");
+    let old8 = inode(&old_gen, "0000000008", "vectors.bin");
+    let old0_keys = inode(&old_gen, "0000000000", "keys.bin");
+    let old0_payload = inode(&old_gen, "0000000000", "payloads_store/config.json");
+
+    assert_eq!(store.compact().unwrap(), 8);
+    let new_gen = store.generation.read().path();
+    assert_eq!(
+        inode(&new_gen, "0000000000", "vectors.bin"),
+        old0,
+        "clean segment 0 vectors must be hard-linked"
+    );
+    assert_eq!(
+        inode(&new_gen, "0000000004", "vectors.bin"),
+        old4,
+        "clean segment 4 vectors must be hard-linked"
+    );
+    assert_eq!(
+        inode(&new_gen, "0000000000", "keys.bin"),
+        old0_keys,
+        "clean segment 0 keys must be hard-linked"
+    );
+    assert_eq!(
+        inode(&new_gen, "0000000000", "payloads_store/config.json"),
+        old0_payload,
+        "clean segment 0 payload store must be hard-linked"
+    );
+    assert_ne!(
+        inode(&new_gen, "0000000000", "id_tracker.bin"),
+        old_gen.join("segments/0000000000/id_tracker.bin").metadata().unwrap().ino(),
+        "id trackers are rewritten even for reused segments"
+    );
+    // Segment 8 held the garbage and must be rewritten (or dropped when all
+    // of its rows were dead).
+    let new8 = new_gen.join("segments/0000000008/vectors.bin");
+    if new8.exists() {
+        assert_ne!(new8.metadata().unwrap().ino(), old8);
+    }
+    assert_eq!(store.count(), 8);
+    assert_eq!(
+        store.get(&PointId::from(1u64)).unwrap().unwrap().payload.unwrap().get("tag"),
+        Some(&serde_json::json!("p1"))
+    );
+    drop(store);
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(reopened.count(), 8);
+    assert_eq!(
+        reopened.get(&PointId::from(5u64)).unwrap().unwrap().payload.unwrap().get("tag"),
+        Some(&serde_json::json!("p5"))
+    );
+}

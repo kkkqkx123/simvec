@@ -154,12 +154,19 @@ impl SegmentPayloadStore {
     }
 
     /// Rebuild a compacted generation's per-segment payload stores.
+    ///
+    /// Segments whose start is below `reuse_prefix_end` are clean-prefix
+    /// segments: compaction kept their slot numbering identity, so the whole
+    /// `payloads_store/` directory is hard-linked from the old generation
+    /// (zero bytes written) and only opened for validation. Everything else
+    /// is compacted into fresh stores as before.
     pub fn compact_to(
         &self,
         dest: &Path,
         segment_slots: u32,
         new_capacity: u64,
         live_slots: &[(u32, u32)],
+        reuse_prefix_end: u64,
     ) -> Result<Self> {
         let count = new_capacity.div_ceil(segment_slots as u64).max(1) as usize;
         let sources = self.stores.read();
@@ -168,6 +175,14 @@ impl SegmentPayloadStore {
             let start = index as u32 * segment_slots;
             let end = start + segment_slots;
             let path = segment_dir(dest, start).join("payloads_store");
+            if u64::from(start) < reuse_prefix_end {
+                let src_path = segment_dir(&self.base, start).join("payloads_store");
+                if src_path.is_dir() && hard_link_tree(&src_path, &path).is_ok() {
+                    let store = PayloadStore::open(&path)?;
+                    stores.push(Arc::new(store));
+                    continue;
+                }
+            }
             let store = PayloadStore::create(&path, self.config.clone())?;
             for &(old_slot, new_slot) in live_slots {
                 if new_slot < start || new_slot >= end {
@@ -193,4 +208,21 @@ impl SegmentPayloadStore {
             stores: RwLock::new(stores),
         })
     }
+}
+
+/// Hard-link every regular file of `src` into a fresh directory tree at
+/// `dest`, preserving sub-paths. Used by clean-prefix compaction reuse.
+pub(crate) fn hard_link_tree(src: &Path, dest: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            hard_link_tree(&from, &to)?;
+        } else {
+            std::fs::hard_link(&from, &to)?;
+        }
+    }
+    Ok(())
 }
