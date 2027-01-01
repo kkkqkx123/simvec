@@ -19,6 +19,7 @@ impl NamedStore {
         let mut inner = self.inner.lock();
         let result = self.checkpoint_from_locked(&mut inner);
         if result.is_ok() {
+            self.reconcile_engine_budget();
             self.metrics().record_checkpoint(started.elapsed());
         }
         result

@@ -109,6 +109,14 @@ impl CollectionStore {
     /// surfaces as [`VectorSearchError::InsufficientSpace`] instead of a
     /// half-rewritten collection.
     pub fn compact(&self) -> Result<u64> {
+        let result = self.compact_inner();
+        if result.is_ok() {
+            self.reconcile_engine_budget();
+        }
+        result
+    }
+
+    fn compact_inner(&self) -> Result<u64> {
         self.ensure_not_poisoned()?;
         let _compact_guard = self.compact_mutex.lock();
         self.ensure_compaction_space()?;

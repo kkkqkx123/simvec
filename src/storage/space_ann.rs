@@ -408,6 +408,23 @@ impl SpaceAnn {
         self.quant.is_some()
     }
 
+    /// Conservative resident capacity of the published graph plus any
+    /// per-space quantized codes/codebook.
+    pub(crate) fn accounted_bytes(&self) -> u64 {
+        let per_node = 64 + (2 * self.config.m as u64 + 1) * 4;
+        let nodes = self
+            .index
+            .load()
+            .as_ref()
+            .as_ref()
+            .map_or(0, |index| index.node_count() as u64);
+        let mut total = nodes.saturating_mul(per_node);
+        if let Some(quant) = &self.quant {
+            total = total.saturating_add(quant.allocated_bytes());
+        }
+        total
+    }
+
     /// Whether this space traverses quantized codes (observability + tests).
     pub(crate) fn quantization_state(&self) -> &'static str {
         match self.quant.as_ref() {

@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::error::{Result, VectorSearchError};
 use crate::filter;
 use crate::types::{PointId, VectorFilter, VectorPoint, VectorSpaceConfig};
 
-use super::NamedStore;
+use super::{Inner, NamedStore};
 
 impl NamedStore {
     /// Declared named-vector spaces.
@@ -105,12 +106,46 @@ impl NamedStore {
             .values()
             .map(|space| space.heap_bytes())
             .sum();
+        let aux = self
+            .payload_index_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(self.norms_bytes.load(Ordering::Relaxed));
+        let ann_bytes: u64 = self
+            .ann
+            .load()
+            .values()
+            .map(|space| space.accounted_bytes())
+            .sum();
         vectors
             .saturating_add(postings)
             .saturating_add(postings_heap)
             .saturating_add(self.payload_bytes())
+            .saturating_add(aux)
+            .saturating_add(ann_bytes)
             .saturating_add(self.wal.appended_bytes())
             .saturating_add(self.wal.blob_bytes())
+    }
+
+    /// Refresh the lock-free quota caches from `inner` after a mutation batch
+    /// changed point payloads, field indexes or sparse norms. Callers must
+    /// hold the inner lock.
+    pub(crate) fn refresh_memory_caches(&self, inner: &Inner) {
+        self.payload_resident_bytes.store(
+            inner.resident_payload_bytes,
+            Ordering::Relaxed,
+        );
+        self.payload_index_bytes.store(
+            inner.payload_indexes.estimated_bytes(),
+            Ordering::Relaxed,
+        );
+        let norms: u64 = inner
+            .norms
+            .values()
+            .map(|space| {
+                space.capacity() as u64 * std::mem::size_of::<(u32, f32)>() as u64
+            })
+            .sum();
+        self.norms_bytes.store(norms, Ordering::Relaxed);
     }
 
     /// Whether the collection's admission estimate has crossed its optional
@@ -220,14 +255,18 @@ impl NamedStore {
                 .dtype_map
                 .get(name)
                 .map_or(crate::types::VectorDataType::F32, |(dtype, _)| *dtype);
-            let vectors = if meta.kind == crate::types::VectorKind::Dense {
-                let per_vector = dtype.bytes_per_vector(meta.vector_size) as u64;
-                let count = meta
-                    .multi_config
-                    .map_or(1, |cfg| cfg.max_vectors_per_point.max(1) as u64);
-                per_vector.saturating_mul(count)
-            } else {
-                0
+            let vectors = match meta.kind {
+                crate::types::VectorKind::Dense => {
+                    dtype.bytes_per_vector(meta.vector_size) as u64
+                }
+                crate::types::VectorKind::Multi => {
+                    let per_vector = dtype.bytes_per_vector(meta.vector_size) as u64;
+                    let count = meta
+                        .multi_config
+                        .map_or(1, |cfg| cfg.max_vectors_per_point.max(1) as u64);
+                    per_vector.saturating_mul(count)
+                }
+                crate::types::VectorKind::Sparse => 0,
             };
             total = total.saturating_add(vectors);
         }
@@ -320,14 +359,21 @@ impl NamedStore {
         )
     }
 
-    /// Committed JSON bytes held in `payloads.bin`, outside the snapshot.
+    /// Payload bytes charged to the quota: committed JSON bytes held in
+    /// `payloads.bin` plus the larger current serialized size of live
+    /// in-memory payloads (which includes payloads not yet checkpointed).
     pub fn payload_bytes(&self) -> u64 {
-        self.payloads.load().len()
+        self.payloads
+            .load()
+            .len()
+            .max(self.payload_resident_bytes.load(Ordering::Relaxed))
     }
 
-    /// Approximate resident size: the point directory, the norm caches, the
-    /// posting dictionaries and the pending posting window. The vectors
-    /// themselves live in the mapped blob file.
+    /// Lower-bound estimate of heap structures held resident: the point
+    /// directory, norm caches, heap posting dictionaries/pending window,
+    /// live payload bytes, payload field indexes and named ANN/quant
+    /// structures. Mapped vector blobs/arenas and posting bucket files are
+    /// deliberately excluded (they are counted by `quota_used_bytes`).
     pub fn memory_bytes(&self) -> u64 {
         let inner = self.inner.lock();
         let directory = inner.points.capacity() as u64
@@ -337,28 +383,24 @@ impl NamedStore {
             .values()
             .map(|space| space.capacity() as u64 * std::mem::size_of::<(u32, f32)>() as u64)
             .sum();
-        let postings: u64 = self
-            .postings
+        let ann_bytes: u64 = self
+            .ann
             .load()
             .values()
-            .map(|space| space.memory_bytes())
-            .sum();
-        let arena: u64 = self
-            .multi
-            .load()
-            .values()
-            .map(|arena| arena.mapped_bytes())
+            .map(|space| space.accounted_bytes())
             .sum();
         directory
-            + norms
-            + postings
-            + self
-                .blobs
-                .load()
-                .values()
-                .map(|blobs| blobs.mapped_bytes())
-                .sum::<u64>()
-            + arena
+            .saturating_add(norms)
+            .saturating_add(inner.resident_payload_bytes)
+            .saturating_add(inner.payload_indexes.estimated_bytes())
+            .saturating_add(ann_bytes)
+            .saturating_add(
+                self.postings
+                    .load()
+                    .values()
+                    .map(|space| space.heap_bytes())
+                    .sum::<u64>(),
+            )
     }
 
     /// Decode one space's vector for result materialization. Multi spaces read

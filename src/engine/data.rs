@@ -416,20 +416,30 @@ impl LocalVectorEngine {
         field: &str,
         schema: PayloadSchemaType,
     ) -> Result<()> {
-        match self.require_handle(collection)? {
+        let handle = self.require_handle(collection)?;
+        let result = match &handle {
             SpaceHandle::Dense(store) => store.create_payload_index(field, schema),
             SpaceHandle::Kind(store) => store.create_payload_index(field, schema),
             SpaceHandle::Named(store) => store.create_payload_index(field, schema),
+        };
+        if result.is_ok() {
+            handle.reconcile_memory_budget();
         }
+        result
     }
 
     /// Drop the payload field index on `field`. Returns whether it existed.
     pub fn delete_payload_index(&self, collection: &str, field: &str) -> Result<bool> {
-        match self.require_handle(collection)? {
+        let handle = self.require_handle(collection)?;
+        let result = match &handle {
             SpaceHandle::Dense(store) => store.delete_payload_index(field),
             SpaceHandle::Kind(store) => store.delete_payload_index(field),
             SpaceHandle::Named(store) => store.delete_payload_index(field),
+        };
+        if result.as_ref().is_ok_and(|deleted| *deleted) {
+            handle.reconcile_memory_budget();
         }
+        result
     }
 
     /// All declared payload indexes as `(field, schema_type)` pairs.

@@ -75,6 +75,13 @@ impl Pages {
         })
     }
 
+    /// Bytes occupied by materialised payload pages. Pages are fixed-size
+    /// files, so the count of open page files times the configured page size
+    /// is their exact file footprint on disk.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.page_files.read().values().map(|entry| entry._len).sum()
+    }
+
     /// Ensure a page exists (creating it if necessary).
     pub fn ensure_page(&self, page_id: usize, config: &StoreConfig) -> Result<()> {
         let page_id = page_id as u32;

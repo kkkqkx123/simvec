@@ -161,10 +161,12 @@ impl MemoryCollection {
 
     fn check_byte_quota(&self, collection: &str, projected: u64) -> Result<()> {
         if self.config.soft_bytes.is_some_and(|soft| projected > soft) {
+            self.metrics.record_quota_soft_hit();
             tracing::warn!(collection = %collection, projected, "memory byte soft quota crossed");
         }
         if let Some(hard) = self.config.max_bytes {
             if projected > hard {
+                self.metrics.record_quota_hard_reject();
                 return Err(VectorSearchError::InsufficientSpace {
                     operation: format!("write into {collection}"),
                     needed: projected,

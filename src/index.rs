@@ -375,6 +375,26 @@ impl IvfIndex {
         self.config.store(Arc::new(config));
     }
 
+    /// Tenant-estimate of the resident IVF structures: centroid vectors,
+    /// per-list slot memberships and the slot -> list lookup table. Used by
+    /// the dense collection's quota and resident-memory accounting.
+    pub(crate) fn memory_bytes(&self) -> u64 {
+        let centroids: u64 = self
+            .centroids
+            .iter()
+            .map(|centroid| centroid.capacity() as u64 * 4 + 24)
+            .sum();
+        let lists: u64 = self
+            .lists
+            .iter()
+            .map(|list| list.read().capacity() as u64 * 4 + 24)
+            .sum();
+        let slot_list = self.slot_list.read().capacity() as u64 * 4;
+        centroids
+            .saturating_add(lists)
+            .saturating_add(slot_list)
+    }
+
     pub(crate) fn default_nprobe(&self) -> usize {
         let cfg = self.config.load();
         cfg.clamp_nprobe(None, self.list_count())

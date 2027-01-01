@@ -220,6 +220,7 @@ impl CollectionStore {
             self.wal.truncate_through(effective)?;
         }
         self.clear_maintenance_error();
+        self.reconcile_engine_budget();
         self.metrics.record_checkpoint(started.elapsed());
         tracing::debug!(
             collection = %collection,

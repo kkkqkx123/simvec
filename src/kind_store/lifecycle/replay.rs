@@ -31,26 +31,32 @@ impl KindStore {
                     let Some(slot) = inner.reverse.get_str(point_id) else {
                         continue;
                     };
-                    if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
+                    let delta = if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
                         let payload = payload
                             .as_ref()
                             .map(|p| serde_json::from_str(p))
                             .transpose()?;
-                        point.replace_payload(payload);
-                    }
+                        point.replace_payload(payload)
+                    } else {
+                        0
+                    };
+                    inner.apply_payload_delta(delta);
                 }
                 WalRecord::DeletePayloadKeys { point_id, keys } => {
                     let Some(slot) = inner.reverse.get_str(point_id) else {
                         continue;
                     };
-                    if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
+                    let delta = if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
                         if let Some(payload) = &mut point.payload {
                             for key in keys {
                                 payload.remove(key);
                             }
                         }
-                        point.touch_payload();
-                    }
+                        point.touch_payload()
+                    } else {
+                        0
+                    };
+                    inner.apply_payload_delta(delta);
                 }
                 WalRecord::SetPayloadField {
                     point_id,
@@ -60,12 +66,15 @@ impl KindStore {
                     let Some(slot) = inner.reverse.get_str(point_id) else {
                         continue;
                     };
-                    if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
+                    let delta = if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
                         let payload = point.payload.get_or_insert_with(Default::default);
                         let value: serde_json::Value = serde_json::from_str(value)?;
                         payload.insert(key.clone(), value);
-                        point.touch_payload();
-                    }
+                        point.touch_payload()
+                    } else {
+                        0
+                    };
+                    inner.apply_payload_delta(delta);
                 }
                 WalRecord::Compact => {}
                 WalRecord::Upsert { .. }

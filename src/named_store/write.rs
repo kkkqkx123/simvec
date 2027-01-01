@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use crate::error::{Result, VectorSearchError};
@@ -30,6 +30,18 @@ fn validate_payload(payload: Option<&str>, max_payload_bytes: Option<u64>) -> Re
 /// the projection charges the shared per-term constant per nonzero. Dense
 /// and multi spaces contribute nothing here; their per-point projection
 /// already covers the vector bytes.
+fn validate_merged_payload(payload: &Payload, max_payload_bytes: Option<u64>) -> Result<()> {
+    if let Some(max) = max_payload_bytes {
+        let len = serde_json::to_string(payload)?.len() as u64;
+        if len > max {
+            return Err(VectorSearchError::InvalidConfig(format!(
+                "payload size {len} exceeds max_payload_bytes {max}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn sparse_projection_bytes(vectors: &BTreeMap<String, VectorData>) -> u64 {
     vectors.values().fold(0u64, |acc, data| match data {
         VectorData::Sparse { indices, .. } => acc.saturating_add(
@@ -181,7 +193,7 @@ impl NamedStore {
                     .saturating_add(sparse_projection_bytes(vectors))
                     .saturating_add(payload.as_ref().map_or(0, |s| s.len() as u64)),
                 WalRecord::PatchNamedVectors { vectors, .. } => self
-                    .quota_per_point_bytes()
+                    .patch_projection_bytes(vectors)
                     .saturating_add(sparse_projection_bytes(vectors)),
                 WalRecord::SetPayload { payload, .. } => {
                     payload.as_ref().map_or(0, |s| s.len() as u64)
@@ -262,27 +274,33 @@ impl NamedStore {
                     let Some(slot) = inner.reverse.get_str(&point_id) else {
                         continue;
                     };
-                    if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
+                    let delta = if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
                         let payload = payload
                             .as_ref()
                             .map(|p| serde_json::from_str(p))
                             .transpose()?;
-                        point.replace_payload(payload);
-                    }
+                        point.replace_payload(payload)
+                    } else {
+                        0
+                    };
+                    inner.apply_payload_delta(delta);
                     self.sync_slot_index(inner, slot);
                 }
                 WalRecord::DeletePayloadKeys { point_id, keys } => {
                     let Some(slot) = inner.reverse.get_str(&point_id) else {
                         continue;
                     };
-                    if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
+                    let delta = if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
                         if let Some(payload) = &mut point.payload {
                             for key in keys {
-                                payload.remove(&key);
+                                payload.remove(key);
                             }
                         }
-                        point.touch_payload();
-                    }
+                        point.touch_payload()
+                    } else {
+                        0
+                    };
+                    inner.apply_payload_delta(delta);
                     self.sync_slot_index(inner, slot);
                 }
                 WalRecord::SetPayloadField {
@@ -293,12 +311,15 @@ impl NamedStore {
                     let Some(slot) = inner.reverse.get_str(&point_id) else {
                         continue;
                     };
-                    if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
+                    let delta = if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
                         let payload = point.payload.get_or_insert_with(Default::default);
                         let value: serde_json::Value = serde_json::from_str(&value)?;
-                        payload.insert(key, value);
-                        point.touch_payload();
-                    }
+                        payload.insert(key.clone(), value);
+                        point.touch_payload()
+                    } else {
+                        0
+                    };
+                    inner.apply_payload_delta(delta);
                     self.sync_slot_index(inner, slot);
                 }
                 WalRecord::Upsert { .. } | WalRecord::Compact | WalRecord::Quantize => {
@@ -313,6 +334,7 @@ impl NamedStore {
         if !ann_insert.is_empty() || !ann_heal.is_empty() || !ann_replace.is_empty() {
             self.sync_ann_incremental(inner, &ann_insert, &ann_heal, &ann_replace);
         }
+        self.refresh_memory_caches(inner);
         self.metrics()
             .record_apply_txn(upserts, deletes, started.elapsed());
         if let Some(reservation) = memory_reservation {
@@ -322,6 +344,37 @@ impl NamedStore {
         // fsync here would put it inside the writer's lock hold and on its
         // critical path.
         Ok(())
+    }
+
+    /// Conservative vector-byte projection for an in-place patch. A patch
+    /// appends new blobs without allocating a point slot, so the per-point
+    /// projection (which is only multiplied by upsert count) does not cover
+    /// it; charge the patched dense/multi spaces directly.
+    fn patch_projection_bytes(&self, vectors: &BTreeMap<String, VectorData>) -> u64 {
+        let spaces = self.spaces.read();
+        let mut total = 0u64;
+        for (space, data) in vectors {
+            if !matches!(data, VectorData::Dense(_) | VectorData::Multi(_)) {
+                continue;
+            }
+            let Some(meta) = spaces.get(space) else {
+                continue;
+            };
+            let dtype = self
+                .dtype_map
+                .get(space)
+                .map_or(meta.dtype, |(dtype, _)| *dtype);
+            let count = if meta.kind == crate::types::VectorKind::Multi {
+                meta.multi_config
+                    .map_or(1, |cfg| cfg.max_vectors_per_point.max(1) as u64)
+            } else {
+                1
+            };
+            total = total.saturating_add(
+                (dtype.bytes_per_vector(meta.vector_size) as u64).saturating_mul(count),
+            );
+        }
+        total
     }
 
     /// Validate a whole record batch before any byte reaches the WAL.
@@ -342,6 +395,18 @@ impl NamedStore {
                 inner.reverse.contains_str(id)
             }
         };
+        let mut simulated_payloads: HashMap<String, Option<Payload>> = HashMap::new();
+        let current_payload = |id: &String, simulated: &HashMap<String, Option<Payload>>| {
+            if let Some(payload) = simulated.get(id) {
+                return payload.clone();
+            }
+            inner
+                .reverse
+                .get_str(id)
+                .and_then(|slot| inner.points.get(slot as usize))
+                .and_then(|point| point.as_ref())
+                .and_then(|point| point.payload.clone())
+        };
         for record in records {
             match record {
                 WalRecord::UpsertVectors {
@@ -350,6 +415,11 @@ impl NamedStore {
                     payload,
                 } => {
                     validate_payload(payload.as_deref(), self.storage.max_payload_bytes)?;
+                    let parsed_payload = payload
+                        .as_deref()
+                        .map(serde_json::from_str::<Payload>)
+                        .transpose()?;
+                    simulated_payloads.insert(id.clone(), parsed_payload);
                     let live = is_live(id, &present, &absent);
                     // An existing point may be upserted with a subset of its
                     // spaces; undeclared spaces are preserved. A new point
@@ -386,6 +456,7 @@ impl NamedStore {
                     if is_live(point_id, &present, &absent) {
                         present.remove(point_id);
                         absent.insert(point_id.clone());
+                        simulated_payloads.insert(point_id.clone(), None);
                         projected_live = projected_live.saturating_sub(1);
                     }
                 }
@@ -394,17 +465,41 @@ impl NamedStore {
                         if is_live(point_id, &present, &absent) {
                             present.remove(point_id);
                             absent.insert(point_id.clone());
+                            simulated_payloads.insert(point_id.clone(), None);
                             projected_live = projected_live.saturating_sub(1);
                         }
                     }
                 }
-                WalRecord::SetPayload { payload, .. } => {
+                WalRecord::SetPayload { point_id, payload } => {
                     validate_payload(payload.as_deref(), self.storage.max_payload_bytes)?;
+                    let parsed = payload
+                        .as_deref()
+                        .map(serde_json::from_str::<Payload>)
+                        .transpose()?;
+                    simulated_payloads.insert(point_id.clone(), parsed);
                 }
-                WalRecord::SetPayloadField { value, .. } => {
-                    serde_json::from_str::<serde_json::Value>(value)?;
+                WalRecord::SetPayloadField {
+                    point_id,
+                    key,
+                    value,
+                } => {
+                    let parsed_value: serde_json::Value = serde_json::from_str(value)?;
+                    let mut payload = current_payload(point_id, &simulated_payloads)
+                        .unwrap_or_default();
+                    payload.insert(key.clone(), parsed_value);
+                    validate_merged_payload(&payload, self.storage.max_payload_bytes)?;
+                    simulated_payloads.insert(point_id.clone(), Some(payload));
                 }
-                WalRecord::DeletePayloadKeys { .. } => {}
+                WalRecord::DeletePayloadKeys { point_id, keys } => {
+                    if let Some(mut payload) = current_payload(point_id, &simulated_payloads) {
+                        for key in keys {
+                            payload.remove(&key);
+                        }
+                        simulated_payloads.insert(point_id.clone(), Some(payload));
+                    } else {
+                        simulated_payloads.insert(point_id.clone(), None);
+                    }
+                }
                 WalRecord::Upsert { .. } | WalRecord::Compact | WalRecord::Quantize => {
                     return Err(VectorSearchError::Internal(
                         "named store commit received an unsupported record".to_string(),
@@ -427,7 +522,8 @@ impl NamedStore {
                     vectors, payload, ..
                 } => sparse_projection_bytes(vectors)
                     .saturating_add(payload.as_ref().map_or(0, |s| s.len() as u64)),
-                WalRecord::PatchNamedVectors { vectors, .. } => sparse_projection_bytes(vectors),
+                WalRecord::PatchNamedVectors { vectors, .. } => sparse_projection_bytes(vectors)
+                    .saturating_add(self.patch_projection_bytes(vectors)),
                 WalRecord::SetPayload { payload, .. } => {
                     payload.as_ref().map_or(0, |s| s.len() as u64)
                 }
@@ -545,7 +641,9 @@ impl NamedStore {
                 .and_then(|p| p.payload.clone());
             inner.payload_indexes.register_slot(slot, payload.as_ref());
         }
-        inner.payload_indexes.save_defs(&self.dir)?;
+        let saved = inner.payload_indexes.save_defs(&self.dir);
+        self.refresh_memory_caches(&inner);
+        saved?;
         Ok(())
     }
 
@@ -557,7 +655,9 @@ impl NamedStore {
         if !inner.payload_indexes.delete(field) {
             return Ok(false);
         }
-        inner.payload_indexes.save_defs(&self.dir)?;
+        let saved = inner.payload_indexes.save_defs(&self.dir);
+        self.refresh_memory_caches(&inner);
+        saved?;
         Ok(true)
     }
 

@@ -72,19 +72,36 @@ struct KindPoint {
     /// Handle to the vector bytes in `points.bin`.
     blob: BlobRef,
     payload: Option<Payload>,
+    /// Serialized JSON size of `payload` (0 when absent), kept current across
+    /// checkpoints so quota accounting sees uncheckpointed payload bytes.
+    payload_bytes: u64,
     /// Handle to the committed JSON bytes in `payloads.bin`. `None` means the
     /// in-memory payload has changed since the last checkpoint.
     payload_blob: Option<BlobRef>,
 }
 
 impl KindPoint {
-    fn replace_payload(&mut self, payload: Option<Payload>) {
-        self.payload = payload;
-        self.payload_blob = None;
+    fn payload_len(payload: Option<&Payload>) -> u64 {
+        payload.map_or(0, |payload| {
+            serde_json::to_vec(payload)
+                .map(|bytes| bytes.len() as u64)
+                .unwrap_or(0)
+        })
     }
 
-    fn touch_payload(&mut self) {
+    fn replace_payload(&mut self, payload: Option<Payload>) -> i64 {
+        let old = self.payload_bytes;
+        self.payload = payload;
         self.payload_blob = None;
+        self.payload_bytes = Self::payload_len(self.payload.as_ref());
+        self.payload_bytes as i64 - old as i64
+    }
+
+    fn touch_payload(&mut self) -> i64 {
+        let old = self.payload_bytes;
+        self.payload_blob = None;
+        self.payload_bytes = Self::payload_len(self.payload.as_ref());
+        self.payload_bytes as i64 - old as i64
     }
 }
 
@@ -103,6 +120,9 @@ struct Inner {
     /// persisted in `payload_indexes.json`; contents are rebuilt from the
     /// authoritative payload stream on open and after compaction.
     payload_indexes: crate::storage::PayloadIndexManager,
+    /// Sum of `payload_bytes` over live points (current serialized payloads,
+    /// including ones not yet appended to `payloads.bin`).
+    resident_payload_bytes: u64,
     next_lsn: u64,
     live_count: u64,
 }
@@ -146,6 +166,12 @@ pub struct KindStore {
     soft_bytes: Option<u64>,
     /// Hard byte quota (reject growth).
     max_bytes: Option<u64>,
+    /// Cached quota inputs derived from `Inner` so lock-free quota reads from
+    /// the WAL/apply path never need to acquire the point lock (re-entrant
+    /// calls while that lock is held would deadlock).
+    payload_resident_bytes: AtomicU64,
+    payload_index_bytes: AtomicU64,
+    norms_bytes: AtomicU64,
     /// Serializes WAL append, in-memory apply and checkpoint/truncate.
     gate: Mutex<()>,
     /// Time spent waiting for the checkpoint gate, in microseconds.

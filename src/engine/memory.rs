@@ -199,14 +199,20 @@ impl MemoryAccount {
         let committed = state.charges.get(collection).copied().unwrap_or(0);
         let base = current.max(committed);
         let delta = projected.saturating_sub(base);
-        if let Some(budget) = self.budget {
-            let total = state.total();
-            if total.saturating_add(delta) > budget {
-                return Err(VectorSearchError::InsufficientSpace {
-                    operation: format!("upsert into {collection} (engine memory budget)"),
-                    needed: total.saturating_add(delta),
-                    available: budget,
-                });
+        // A non-growing operation (delete, payload clear, or a write covered by
+        // existing headroom) must stay admissible even when the account is
+        // already over budget; otherwise an over-budget collection could never
+        // reclaim space through deletes.
+        if delta > 0 {
+            if let Some(budget) = self.budget {
+                let total = state.total();
+                if total.saturating_add(delta) > budget {
+                    return Err(VectorSearchError::InsufficientSpace {
+                        operation: format!("write into {collection} (engine memory budget)"),
+                        needed: total.saturating_add(delta),
+                        available: budget,
+                    });
+                }
             }
         }
         state.reserved = state.reserved.saturating_add(delta);

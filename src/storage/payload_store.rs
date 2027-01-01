@@ -495,6 +495,11 @@ impl PayloadStore {
         self.put_at(slot, Some(&merged), lsn)
     }
 
+    /// Bytes occupied by materialised payload pages of this store.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.pages.read().allocated_bytes()
+    }
+
     /// Number of blocks needed for a given byte length.
     fn blocks_needed(&self, len: usize) -> u32 {
         len.div_ceil(self.config.block_size) as u32

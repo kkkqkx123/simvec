@@ -76,12 +76,12 @@ pub struct CollectionInfo {
     pub status: CollectionStatus,
     /// Published ANN index state, `None` while no index is published.
     pub index: Option<IndexInfo>,
-    /// Estimated resident index footprint in bytes (vectors, payload pages,
-    /// pointer table, directory files, ANN graph and the current WAL), so
-    /// callers can judge whether a collection fits the host before writing.
-    /// Quota admission uses `maintenance_status.quota_used_bytes`, not this
-    /// field added to anything: `memory_bytes` is a resident estimate while
-    /// `quota_used_bytes` is the authoritative admission projection.
+    /// Lower-bound estimate of heap-resident structures in bytes (point
+    /// directory, filter/payload indexes, posting dictionaries, named ANN
+    /// nodes and payload data), excluding mapped vector/payload files and the
+    /// WAL. Quota admission uses `maintenance_status.quota_used_bytes`
+    /// (`maintenance_status.quota_used_bytes` is the authoritative admission
+    /// estimate); `memory_bytes` is display-only and the two must not be added.
     pub memory_bytes: u64,
     /// Soft byte quota mirrored from config. `None` = no soft limit.
     #[serde(default)]

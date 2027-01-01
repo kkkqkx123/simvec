@@ -46,7 +46,18 @@ impl CollectionStore {
         let blocks_per_page =
             (self.storage.payload_page_size / self.storage.payload_block_size).max(1) as u64;
         let pages = allocated_existing.div_ceil(blocks_per_page).max(1);
-        total += pages * self.storage.payload_page_size as u64;
+        // The slot-based page count is a lower-bound layout estimate; large
+        // payloads can consume many blocks per slot. Use the actual
+        // materialised page bytes across all present payload segments when
+        // that is larger, so payload-heavy collections are not under-counted.
+        let actual_payload_bytes = {
+            let ps_guard = data.payload_store.load();
+            ps_guard
+                .as_ref()
+                .as_ref()
+                .map_or(0, |ps| ps.allocated_bytes())
+        };
+        total += (pages * self.storage.payload_page_size as u64).max(actual_payload_bytes);
         // Directory files: keys (8 B/slot) plus the tombstone bitmap
         // (1 bit/slot, rounded up to whole bytes), both full-width per
         // present segment.
@@ -67,6 +78,15 @@ impl CollectionStore {
                 }
             };
         }
+        // IVF lists/centroids are resident heap state owned by the segment
+        // index, not covered by the vector-file terms above.
+        let ivf_bytes: u64 = data
+            .ivf_segments
+            .load()
+            .iter()
+            .map(|segment| segment.index.memory_bytes())
+            .sum();
+        total = total.saturating_add(ivf_bytes);
         // Auxiliary in-memory filter structures not backed by files.
         total = total.saturating_add(inner.filter_bitmap.allocated_bytes() as u64);
         total = total.saturating_add(inner.payload_indexes.estimated_bytes());
@@ -103,6 +123,23 @@ impl CollectionStore {
                 total = total.saturating_add(codebook.len() as u64 * 4);
             }
         }
+        let ivf_bytes: u64 = data
+            .ivf_segments
+            .load()
+            .iter()
+            .map(|segment| segment.index.memory_bytes())
+            .sum();
+        total = total.saturating_add(ivf_bytes);
+        let hnsw_bytes: u64 = data
+            .hnsw_segments
+            .load()
+            .iter()
+            .map(|segment| {
+                let per_node = 64 + (2 * segment.graph.m() as u64 + 1) * 4;
+                segment.graph.node_count() as u64 * per_node
+            })
+            .sum();
+        total = total.saturating_add(hnsw_bytes);
         total
     }
 
@@ -199,10 +236,72 @@ impl CollectionStore {
         fresh: u64,
         payload_bytes: u64,
     ) -> u64 {
-        let dim = inner.meta.vector_size;
-        let stride = self.data_arc().vectors.dtype_meta().bytes_per_vector(dim) as u64;
+        if fresh == 0 && payload_bytes == 0 {
+            return self.estimate_locked(inner);
+        }
+        let meta = &inner.meta;
+        let dim = meta.vector_size;
+        let data = self.data_arc();
+        let stride = data.vectors.dtype_meta().bytes_per_vector(dim) as u64;
+        let segment_slots = meta.segment_slots as u64;
+        let physical_slots = data.vectors.existing_segment_count() as u64 * segment_slots;
+        let allocated = physical_slots
+            .saturating_sub(meta.slot_capacity.saturating_sub(meta.next_slot));
+        let next_slot = meta.next_slot.saturating_add(fresh);
+        // `Vectors::grow_to` materialises whole segments, so a quota-bound
+        // growth can add more address space than the batch strictly needs.
+        // Project that full capacity step (vectors, keys, tombstones and
+        // quant codes) instead of only `fresh * stride`.
+        let projected_capacity = if next_slot > meta.slot_capacity {
+            let seg = segment_slots.max(1);
+            next_slot
+                .div_ceil(seg)
+                .saturating_mul(seg)
+                .max(meta.slot_capacity)
+        } else {
+            meta.slot_capacity
+        };
+        let capacity_growth = projected_capacity.saturating_sub(meta.slot_capacity);
+        let mut extra = capacity_growth.saturating_mul(stride);
+        extra = extra.saturating_add(capacity_growth.saturating_mul(8));
+        // Tombstone bitmap rounds each absolute capacity up to whole bytes.
+        extra = extra.saturating_add(
+            projected_capacity
+                .div_ceil(8)
+                .saturating_sub(meta.slot_capacity.div_ceil(8)),
+        );
+        if let Some(qc) = meta.quantization_config.as_ref() {
+            extra = extra.saturating_add(
+                capacity_growth.saturating_mul(qc.quant_bytes_per_vector(dim) as u64),
+            );
+        }
+        // Per allocated slot terms: payload pointer table plus HNSW nodes.
+        extra = extra.saturating_add(fresh.saturating_mul(12));
+        if let IndexConfig::Hnsw(hnsw) = &meta.index {
+            let per_node = 64 + (2 * hnsw.m as u64 + 1) * 4;
+            extra = extra.saturating_add(fresh.saturating_mul(per_node));
+        }
+        // Payload data pages grow stepwise; charge the page boundary delta in
+        // addition to the raw payload bytes supplied by the caller.
+        let blocks_per_page =
+            (self.storage.payload_page_size / self.storage.payload_block_size).max(1) as u64;
+        let pages_now = allocated.div_ceil(blocks_per_page).max(1);
+        let pages_next = allocated
+            .saturating_add(fresh)
+            .div_ceil(blocks_per_page)
+            .max(1);
+        extra = extra.saturating_add(
+            pages_next
+                .saturating_sub(pages_now)
+                .saturating_mul(self.storage.payload_page_size as u64),
+        );
+        // WAL record framing/overhead on top of the payload bytes.
+        extra = extra.saturating_add(fresh.saturating_mul(64));
+        if payload_bytes > 0 {
+            extra = extra.saturating_add(64);
+        }
         self.estimate_locked(inner)
-            .saturating_add(fresh.saturating_mul(stride))
+            .saturating_add(extra)
             .saturating_add(payload_bytes)
     }
 
@@ -244,10 +343,9 @@ impl CollectionStore {
 
     /// Grow storage to accommodate `needed_slots` slots (0-indexed high water).
     ///
-    /// Refuses to grow past the collection's optional `max_points` cap: the
-    /// cap is the caller's admission contract, so an over-limit upsert fails
-    /// loudly instead of silently allocating index memory the host may not
-    /// have.
+    /// `max_points` is enforced against the live-id set by admission
+    /// validation before the WAL append; capacity growth itself must accept
+    /// overwrites that allocate a fresh slot at the live cap.
     pub(crate) fn ensure_capacity(&self, inner: &mut StoreInner, needed_slots: u64) -> Result<()> {
         if needed_slots <= inner.meta.slot_capacity {
             return Ok(());
@@ -296,20 +394,11 @@ impl CollectionStore {
             needed_slots
         };
         let meta = &mut inner.meta;
-        if let Some(cap) = meta.max_points {
-            // The cap bounds live points, not the slot address space: a
-            // reclaimed or tombstoned slot still occupies an address, so
-            // comparing the frontier would reject writes the admission path
-            // already accepted.
-            let live = meta.live_count + 1;
-            if live > cap {
-                return Err(VectorSearchError::CapacityExceeded {
-                    collection: meta.collection.clone(),
-                    max_points: cap,
-                    requested: live,
-                });
-            }
-        }
+        // `max_points` is enforced by `validate_admission_locked` against the
+        // live-id set before the WAL append. Capacity growth is triggered by
+        // any upsert (including overwrites, which allocate a fresh slot), so
+        // re-checking `live_count + 1` here would reject a legal overwrite at
+        // the cap once the address space needs another segment.
         let data = self.data_arc();
         data.vectors.grow_to(target)?;
         let new_capacity = data.vectors.slot_capacity();

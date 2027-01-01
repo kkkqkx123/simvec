@@ -11,11 +11,27 @@ impl Inner {
         let Some(point) = self.points[slot as usize].take() else {
             return;
         };
+        self.resident_payload_bytes = self
+            .resident_payload_bytes
+            .saturating_sub(point.payload_bytes);
         self.reverse.remove(&point.id);
         for norms in self.norms.values_mut() {
             norms.remove(&slot);
         }
         self.live_count -= 1;
+    }
+
+    /// Fold a point's payload byte delta into the resident total.
+    pub(super) fn apply_payload_delta(&mut self, delta: i64) {
+        if delta >= 0 {
+            self.resident_payload_bytes = self
+                .resident_payload_bytes
+                .saturating_add(delta as u64);
+        } else {
+            self.resident_payload_bytes = self
+                .resident_payload_bytes
+                .saturating_sub(delta.unsigned_abs());
+        }
     }
 
     /// Register one named sparse vector in the postings index and cache its

@@ -49,6 +49,21 @@ pub(crate) struct SpaceQuant {
 }
 
 impl SpaceQuant {
+    /// Conservative resident/file size of this space's quantized codes and
+    /// codebook, used by named-store quota and resident accounting.
+    pub(crate) fn allocated_bytes(&self) -> u64 {
+        let mut total: u64 = self
+            .store
+            .snapshot()
+            .iter()
+            .map(|segment| segment.len() as u64)
+            .sum();
+        if let Some(codebook) = self.store.meta_snapshot().codebook.as_ref() {
+            total = total.saturating_add(codebook.len() as u64 * 4);
+        }
+        total
+    }
+
     /// Directory holding one space's codes, next to its `ann/` directory.
     pub(crate) fn quant_dir(gen_dir: &std::path::Path, space: &str) -> std::path::PathBuf {
         spaces_meta::segment_dir(gen_dir, space, 0)

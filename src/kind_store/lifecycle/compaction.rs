@@ -104,7 +104,14 @@ impl KindStore {
         inner.points = staged_state.points;
         inner.reverse = staged_state.reverse;
         inner.norms = staged_state.norms;
+        inner.resident_payload_bytes = inner
+            .points
+            .iter()
+            .flatten()
+            .map(|point| point.payload_bytes)
+            .sum();
         self.rebuild_payload_indexes_in(&mut inner);
+        self.refresh_memory_caches(&inner);
         inner
             .payload_indexes
             .save(&data_dir, next_generation_id, lsn)?;
@@ -115,6 +122,7 @@ impl KindStore {
         old_generation.retire()?;
         self.generation_poisoned
             .store(false, std::sync::atomic::Ordering::Release);
+        self.reconcile_engine_budget();
         self.metrics().record_compaction(started.elapsed());
         Ok(reclaimed)
     }
@@ -193,11 +201,13 @@ impl KindStore {
                     }
                 }
                 reverse.insert(&point.id, slot);
+                let payload_bytes = KindPoint::payload_len(point.payload.as_ref());
                 points.push(Some(KindPoint {
                     id: point.id.clone(),
                     blob,
                     payload_blob,
                     payload: point.payload.clone(),
+                    payload_bytes,
                 }));
             }
         }

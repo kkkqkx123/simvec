@@ -35,6 +35,7 @@ impl NamedStore {
         index: &crate::types::IndexConfig,
         storage: &crate::types::StorageConfig,
     ) -> Result<Arc<Self>> {
+        storage.validate()?;
         let mut config = CollectionConfig::with_named(spaces.clone());
         config.max_points = max_points;
         config.soft_bytes = quotas.soft_bytes;
@@ -113,6 +114,9 @@ impl NamedStore {
             max_points,
             soft_bytes: quotas.soft_bytes,
             max_bytes: quotas.max_bytes,
+            payload_resident_bytes: AtomicU64::new(0),
+            payload_index_bytes: AtomicU64::new(0),
+            norms_bytes: AtomicU64::new(0),
             inner: Mutex::new(Inner::default()),
             wal,
             storage: storage.clone(),
@@ -152,6 +156,7 @@ impl NamedStore {
         storage: &crate::types::StorageConfig,
         warm_on_open: bool,
     ) -> Result<Arc<Self>> {
+        storage.validate()?;
         let dir_lock = CollectionLock::acquire(dir)?;
         let generation = Generation::open(dir)?;
         let wal = Wal::open_or_create(&dir.join("wal"), storage.wal_segment_bytes)?;
@@ -261,6 +266,9 @@ impl NamedStore {
             max_points: meta.max_points,
             soft_bytes: meta.soft_bytes,
             max_bytes: meta.max_bytes,
+            payload_resident_bytes: AtomicU64::new(0),
+            payload_index_bytes: AtomicU64::new(0),
+            norms_bytes: AtomicU64::new(0),
             inner: Mutex::new(Inner::default()),
             wal,
             storage: storage.clone(),
@@ -308,6 +316,7 @@ impl NamedStore {
     pub(crate) fn rebuild_payload_indexes(&self) {
         let mut inner = self.inner.lock();
         self.rebuild_payload_indexes_in(&mut inner);
+        self.refresh_memory_caches(&inner);
     }
 
     /// Rebuild field-index contents from `inner`'s live payloads, assuming the
@@ -449,13 +458,18 @@ impl NamedStore {
                         .insert(point.slot, norm);
                 }
             }
+            let payload_bytes = NamedPoint::payload_len(payload.as_ref());
             inner.points[point.slot as usize] = Some(NamedPoint {
                 id: PointId::from(point.id),
                 blobs: stored,
                 arena_slots,
                 payload_blob: point.payload,
                 payload,
+                payload_bytes,
             });
+            inner.resident_payload_bytes = inner
+                .resident_payload_bytes
+                .saturating_add(payload_bytes);
             inner.live_count += 1;
         }
         inner.next_lsn = snapshot.lsn.saturating_add(1);

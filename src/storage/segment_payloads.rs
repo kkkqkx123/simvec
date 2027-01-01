@@ -130,6 +130,16 @@ impl SegmentPayloadStore {
         store.persist_tracker_for_test()
     }
 
+    /// Sum of materialised payload page bytes across all present segments.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.stores
+            .read()
+            .iter()
+            .flatten()
+            .map(|store| store.allocated_bytes())
+            .sum()
+    }
+
     pub fn get(&self, slot: u32) -> Result<Option<Payload>> {
         self.with_store(slot, |store| store.get(slot))
     }

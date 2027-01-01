@@ -126,6 +126,12 @@ impl NamedStore {
         inner.points = staged_state.points;
         inner.reverse = staged_state.reverse;
         inner.norms = staged_state.norms;
+        inner.resident_payload_bytes = inner
+            .points
+            .iter()
+            .flatten()
+            .map(|point| point.payload_bytes)
+            .sum();
         let slot_capacity = inner.points.len() as u64;
         let new_ann = {
             let spaces = self.spaces.read();
@@ -157,6 +163,7 @@ impl NamedStore {
         if let Some(indexes) = staged_state.payload_indexes {
             inner.payload_indexes = indexes;
         }
+        self.refresh_memory_caches(&inner);
         // Release `inner` before the last two steps: neither the WAL truncate
         // nor deleting the old generation reads in-memory state, and both are
         // fsync-bound, so keeping the lock would put I/O back into the window
@@ -167,6 +174,7 @@ impl NamedStore {
         old_generation.retire()?;
         self.generation_poisoned
             .store(false, std::sync::atomic::Ordering::Release);
+        self.reconcile_engine_budget();
         self.metrics().record_compaction(started.elapsed());
         Ok(reclaimed)
     }
@@ -311,12 +319,14 @@ impl NamedStore {
                 }
             }
             reverse.insert(&point.id, slot);
+            let payload_bytes = NamedPoint::payload_len(point.payload.as_ref());
             points.push(Some(NamedPoint {
                 id: point.id,
                 blobs: stored,
                 arena_slots,
                 payload_blob,
                 payload: point.payload,
+                payload_bytes,
             }));
         }
 

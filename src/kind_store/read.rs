@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::error::{Result, VectorSearchError};
@@ -10,7 +11,7 @@ use crate::types::{
 };
 
 use super::{
-    prefer_posting_scan, score_view_with_norm, sparse_candidate_scores_pruned, KindStore,
+    prefer_posting_scan, score_view_with_norm, sparse_candidate_scores_pruned, Inner, KindStore,
     TopKCollector,
 };
 
@@ -81,12 +82,32 @@ impl KindStore {
     pub fn quota_used_bytes(&self) -> u64 {
         let (vectors, postings) = self.storage_bytes();
         let postings_heap = self.postings.load().heap_bytes();
+        let aux = self
+            .payload_index_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(self.norms_bytes.load(Ordering::Relaxed));
         vectors
             .saturating_add(postings)
             .saturating_add(postings_heap)
             .saturating_add(self.payload_bytes())
+            .saturating_add(aux)
             .saturating_add(self.wal.appended_bytes())
             .saturating_add(self.wal.blob_bytes())
+    }
+
+    /// Refresh lock-free quota caches from `inner`; caller holds the lock.
+    pub(crate) fn refresh_memory_caches(&self, inner: &Inner) {
+        self.payload_resident_bytes.store(
+            inner.resident_payload_bytes,
+            Ordering::Relaxed,
+        );
+        self.payload_index_bytes.store(
+            inner.payload_indexes.estimated_bytes(),
+            Ordering::Relaxed,
+        );
+        let norms = inner.norms.capacity() as u64
+            * std::mem::size_of::<(u32, f32)>() as u64;
+        self.norms_bytes.store(norms, Ordering::Relaxed);
     }
 
     /// Whether the collection's admission estimate has crossed its optional
@@ -279,20 +300,26 @@ impl KindStore {
 
     /// Committed JSON bytes held in `payloads.bin`, outside the snapshot.
     pub fn payload_bytes(&self) -> u64 {
-        self.payloads.load().len()
+        self.payloads
+            .load()
+            .len()
+            .max(self.payload_resident_bytes.load(Ordering::Relaxed))
     }
 
-    /// Approximate resident size of the live points: the directory, the term
-    /// dictionary and the pending posting window. The vectors themselves live
-    /// in the mapped blob file.
+    /// Lower-bound resident heap estimate: point directory, norm cache,
+    /// heap posting dictionary/pending window, payload bytes and payload
+    /// field indexes. Mapped blobs/arenas are excluded.
     pub fn memory_bytes(&self) -> u64 {
         let inner = self.inner.lock();
         let directory =
             inner.points.capacity() as u64 * std::mem::size_of::<Option<super::KindPoint>>() as u64;
-        let norms = (inner.norms.capacity() as u64) * (std::mem::size_of::<(u32, f32)>() as u64);
-        let postings = self.postings.load().memory_bytes();
-        let arena = self.multi().map_or(0, |arena| arena.mapped_bytes());
-        directory + norms + postings + self.blobs.load().mapped_bytes() + arena
+        let norms = inner.norms.capacity() as u64
+            * std::mem::size_of::<(u32, f32)>() as u64;
+        directory
+            .saturating_add(norms)
+            .saturating_add(inner.resident_payload_bytes)
+            .saturating_add(inner.payload_indexes.estimated_bytes())
+            .saturating_add(self.postings.load().heap_bytes())
     }
 
     /// Number of live points matching `filter`. Pure read.

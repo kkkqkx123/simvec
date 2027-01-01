@@ -24,7 +24,9 @@ impl LocalVectorEngine {
     /// entry point used by the maintenance worker.
     pub fn build_index(&self, collection: &str) -> Result<bool> {
         let store = self.store(collection)?;
-        store.build_index()
+        let built = store.build_index()?;
+        store.reconcile_engine_budget();
+        Ok(built)
     }
 
     /// Build or rebuild quantized storage for a collection.
@@ -35,7 +37,9 @@ impl LocalVectorEngine {
     /// Returns whether quantization is now ready for search.
     pub fn build_quantization(&self, collection: &str) -> Result<bool> {
         let store = self.store(collection)?;
-        store.build_quantization()
+        let built = store.build_quantization()?;
+        store.reconcile_engine_budget();
+        Ok(built)
     }
 
     /// Whether quantization is active and ready for the collection.
@@ -48,7 +52,10 @@ impl LocalVectorEngine {
     /// To delete points use collection-level deletion; to delete the whole
     /// collection and its directory use [`Engine::delete_collection`].
     pub fn drop_index(&self, collection: &str) -> Result<()> {
-        self.store(collection)?.drop_index()
+        let store = self.store(collection)?;
+        store.drop_index()?;
+        store.reconcile_engine_budget();
+        Ok(())
     }
 
     /// Alias making the non-destructive semantics explicit.

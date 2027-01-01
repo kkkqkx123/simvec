@@ -11,6 +11,7 @@ impl KindStore {
         config: &crate::types::CollectionConfig,
         storage: &crate::types::StorageConfig,
     ) -> Result<Arc<Self>> {
+        storage.validate()?;
         config.validate_kind()?;
         config.validate_quota()?;
         std::fs::create_dir_all(dir)?;
@@ -127,6 +128,9 @@ impl KindStore {
             max_points: meta.max_points,
             soft_bytes: meta.soft_bytes,
             max_bytes: meta.max_bytes,
+            payload_resident_bytes: AtomicU64::new(0),
+            payload_index_bytes: AtomicU64::new(0),
+            norms_bytes: AtomicU64::new(0),
             inner: Mutex::new(Inner::default()),
             wal,
             storage: storage.clone(),
@@ -164,6 +168,7 @@ impl KindStore {
         storage: &crate::types::StorageConfig,
         warm_on_open: bool,
     ) -> Result<Arc<Self>> {
+        storage.validate()?;
         let dir_lock = CollectionLock::acquire(dir)?;
         let generation = Generation::open(dir)?;
         let data_dir = generation.path();
@@ -262,6 +267,9 @@ impl KindStore {
             max_points: manifest.max_points,
             soft_bytes: manifest.soft_bytes,
             max_bytes: manifest.max_bytes,
+            payload_resident_bytes: AtomicU64::new(0),
+            payload_index_bytes: AtomicU64::new(0),
+            norms_bytes: AtomicU64::new(0),
             inner: Mutex::new(Inner::default()),
             wal,
             storage: storage.clone(),
@@ -310,6 +318,7 @@ impl KindStore {
     pub(crate) fn rebuild_payload_indexes(&self) {
         let mut inner = self.inner.lock();
         self.rebuild_payload_indexes_in(&mut inner);
+        self.refresh_memory_caches(&inner);
     }
 
     /// Rebuild field-index contents from `inner`'s live payloads with the
@@ -415,12 +424,17 @@ impl KindStore {
             if let Some(norm) = point.norm {
                 inner.norms.insert(point.slot, norm);
             }
+            let payload_bytes = KindPoint::payload_len(payload.as_ref());
             inner.points[point.slot as usize] = Some(KindPoint {
                 id: PointId::from(point.id),
                 blob: point.blob,
                 payload_blob: point.payload,
                 payload,
+                payload_bytes,
             });
+            inner.resident_payload_bytes = inner
+                .resident_payload_bytes
+                .saturating_add(payload_bytes);
             inner.live_count += 1;
         }
         inner.next_lsn = snapshot.lsn.saturating_add(1);

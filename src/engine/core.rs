@@ -499,6 +499,7 @@ impl LocalVectorEngine {
                 // an identical config is a no-op success.
             }
         }
+        handle.reconcile_memory_budget();
         Ok(())
     }
 
@@ -772,6 +773,7 @@ impl LocalVectorEngine {
             }
         }
         let used = store.quota_used_bytes();
+        let resident = store.resident_bytes();
         let soft_hit = meta.soft_bytes.is_some_and(|soft| used > soft);
         let poisoned = store.is_poisoned();
         Ok(CollectionInfo {
@@ -789,7 +791,7 @@ impl LocalVectorEngine {
                 CollectionStatus::Green
             },
             index: store.index_info(),
-            memory_bytes: used,
+            memory_bytes: resident,
             quota_soft_bytes: meta.soft_bytes,
             quota_hard_bytes: meta.max_bytes,
             quota_soft_exceeded: soft_hit,

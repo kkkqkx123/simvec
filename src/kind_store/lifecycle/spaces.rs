@@ -43,16 +43,29 @@ impl KindStore {
             inner.index_sparse(&self.postings.load(), slot, indices, values)?;
         }
         inner.reverse.insert_str(&id, slot);
+        let payload_bytes = KindPoint::payload_len(payload.as_ref());
         let point = KindPoint {
             id: PointId::from(id),
             blob,
             payload,
+            payload_bytes,
             payload_blob: None,
         };
         if reuse_slot {
+            if let Some(old) = inner.points[slot as usize].take() {
+                inner.resident_payload_bytes = inner
+                    .resident_payload_bytes
+                    .saturating_sub(old.payload_bytes);
+            }
             inner.points[slot as usize] = Some(point);
+            inner.resident_payload_bytes = inner
+                .resident_payload_bytes
+                .saturating_add(payload_bytes);
         } else {
             inner.points.push(Some(point));
+            inner.resident_payload_bytes = inner
+                .resident_payload_bytes
+                .saturating_add(payload_bytes);
             inner.live_count += 1;
         }
         self.sync_slot_index(inner, slot);

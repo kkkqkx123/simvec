@@ -403,8 +403,15 @@ impl VectorEngine for LocalVectorEngine {
         let collection = collection.to_string();
         let field = field.to_string();
         tokio::task::block_in_place(|| {
-            self.store(&collection)
-                .and_then(|s| s.create_payload_index(&field, schema))
+            let result = self
+                .store(&collection)
+                .and_then(|s| s.create_payload_index(&field, schema));
+            if result.is_ok() {
+                if let Ok(handle) = self.require_handle(&collection) {
+                    handle.reconcile_memory_budget();
+                }
+            }
+            result
         })
         .map_err(VectorEngineError::from)
     }
@@ -413,9 +420,16 @@ impl VectorEngine for LocalVectorEngine {
         let collection = collection.to_string();
         let field = field.to_string();
         tokio::task::block_in_place(|| {
-            self.store(&collection)
+            let result = self
+                .store(&collection)
                 .and_then(|s| s.delete_payload_index(&field))
-                .map(|_| ())
+                .map(|_| ());
+            if result.is_ok() {
+                if let Ok(handle) = self.require_handle(&collection) {
+                    handle.reconcile_memory_budget();
+                }
+            }
+            result
         })
         .map_err(VectorEngineError::from)
     }

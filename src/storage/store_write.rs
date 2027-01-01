@@ -165,10 +165,17 @@ impl CollectionStore {
                 .sum();
             // Payload-only batches are charged too: the projection term
             // carries their payload bytes, so set-payload writes cannot
-            // bypass the hard byte quota when no upsert rides along.
-            self.check_byte_quota_locked(&inner, fresh, payload_bytes)?;
-            let reservation =
-                self.reserve_engine_budget_locked(&inner, fresh, payload_bytes)?;
+            // bypass the hard byte quota when no upsert rides along. A batch
+            // with neither new slots nor payload bytes (deletes / payload
+            // clears) never grows the estimate and must stay admissible even
+            // when the collection or engine is already over budget.
+            let growth = fresh > 0 || payload_bytes > 0;
+            let reservation = if growth {
+                self.check_byte_quota_locked(&inner, fresh, payload_bytes)?;
+                self.reserve_engine_budget_locked(&inner, fresh, payload_bytes)?
+            } else {
+                None
+            };
             let reserved_ids = self.reserve_slots_locked(&mut inner, ops);
             // The id reservations and the queue position are fixed in this
             // one critical section: together they are the log order. The

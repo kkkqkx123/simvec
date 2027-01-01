@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use crate::error::{Result, VectorSearchError};
@@ -28,6 +28,18 @@ fn validate_payload(payload: Option<&str>, max_payload_bytes: Option<u64>) -> Re
 /// Admission projection for sparse growth in one record: every nonzero term
 /// can add a dictionary entry, a doc_freq entry and a pending posting, so
 /// the projection charges the shared per-term constant per nonzero.
+fn validate_merged_payload(payload: &Payload, max_payload_bytes: Option<u64>) -> Result<()> {
+    if let Some(max) = max_payload_bytes {
+        let len = serde_json::to_string(payload)?.len() as u64;
+        if len > max {
+            return Err(VectorSearchError::InvalidConfig(format!(
+                "payload size {len} exceeds max_payload_bytes {max}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn sparse_projection_bytes(vectors: &BTreeMap<String, VectorData>) -> u64 {
     vectors.values().fold(0u64, |acc, data| match data {
         VectorData::Sparse { indices, .. } => acc.saturating_add(
@@ -217,27 +229,33 @@ impl KindStore {
                     let Some(slot) = inner.reverse.get_str(&point_id) else {
                         continue;
                     };
-                    if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
+                    let delta = if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
                         let payload = payload
                             .as_ref()
                             .map(|p| serde_json::from_str(p))
                             .transpose()?;
-                        point.replace_payload(payload);
-                    }
+                        point.replace_payload(payload)
+                    } else {
+                        0
+                    };
+                    inner.apply_payload_delta(delta);
                     self.sync_slot_index(inner, slot);
                 }
                 WalRecord::DeletePayloadKeys { point_id, keys } => {
                     let Some(slot) = inner.reverse.get_str(&point_id) else {
                         continue;
                     };
-                    if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
+                    let delta = if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
                         if let Some(payload) = &mut point.payload {
                             for key in keys {
                                 payload.remove(&key);
                             }
                         }
-                        point.touch_payload();
-                    }
+                        point.touch_payload()
+                    } else {
+                        0
+                    };
+                    inner.apply_payload_delta(delta);
                     self.sync_slot_index(inner, slot);
                 }
                 WalRecord::SetPayloadField {
@@ -248,12 +266,15 @@ impl KindStore {
                     let Some(slot) = inner.reverse.get_str(&point_id) else {
                         continue;
                     };
-                    if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
+                    let delta = if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
                         let payload = point.payload.get_or_insert_with(Default::default);
                         let value: serde_json::Value = serde_json::from_str(&value)?;
                         payload.insert(key, value);
-                        point.touch_payload();
-                    }
+                        point.touch_payload()
+                    } else {
+                        0
+                    };
+                    inner.apply_payload_delta(delta);
                     self.sync_slot_index(inner, slot);
                 }
                 WalRecord::Upsert { .. }
@@ -266,6 +287,7 @@ impl KindStore {
                 }
             }
         }
+        self.refresh_memory_caches(inner);
         self.metrics()
             .record_apply_txn(upserts, deletes, started.elapsed());
         if let Some(reservation) = memory_reservation {
@@ -297,6 +319,18 @@ impl KindStore {
                 inner.reverse.contains_str(id)
             }
         };
+        let mut simulated_payloads: HashMap<String, Option<Payload>> = HashMap::new();
+        let current_payload = |id: &String, simulated: &HashMap<String, Option<Payload>>| {
+            if let Some(payload) = simulated.get(id) {
+                return payload.clone();
+            }
+            inner
+                .reverse
+                .get_str(id)
+                .and_then(|slot| inner.points.get(slot as usize))
+                .and_then(|point| point.as_ref())
+                .and_then(|point| point.payload.clone())
+        };
         for record in records {
             match record {
                 WalRecord::UpsertVectors {
@@ -307,6 +341,11 @@ impl KindStore {
                     let data = kind_data(vectors)?;
                     self.validate_data(&data)?;
                     validate_payload(payload.as_deref(), self.storage.max_payload_bytes)?;
+                    let parsed_payload = payload
+                        .as_deref()
+                        .map(serde_json::from_str::<Payload>)
+                        .transpose()?;
+                    simulated_payloads.insert(id.clone(), parsed_payload);
                     if !is_live(id, &present, &absent) {
                         if let Some(cap) = self.max_points {
                             if projected_live >= cap {
@@ -326,6 +365,7 @@ impl KindStore {
                     if is_live(point_id, &present, &absent) {
                         present.remove(point_id);
                         absent.insert(point_id.clone());
+                        simulated_payloads.insert(point_id.clone(), None);
                         projected_live = projected_live.saturating_sub(1);
                     }
                 }
@@ -334,17 +374,41 @@ impl KindStore {
                         if is_live(point_id, &present, &absent) {
                             present.remove(point_id);
                             absent.insert(point_id.clone());
+                            simulated_payloads.insert(point_id.clone(), None);
                             projected_live = projected_live.saturating_sub(1);
                         }
                     }
                 }
-                WalRecord::SetPayload { payload, .. } => {
+                WalRecord::SetPayload { point_id, payload } => {
                     validate_payload(payload.as_deref(), self.storage.max_payload_bytes)?;
+                    let parsed = payload
+                        .as_deref()
+                        .map(serde_json::from_str::<Payload>)
+                        .transpose()?;
+                    simulated_payloads.insert(point_id.clone(), parsed);
                 }
-                WalRecord::SetPayloadField { value, .. } => {
-                    serde_json::from_str::<serde_json::Value>(value)?;
+                WalRecord::SetPayloadField {
+                    point_id,
+                    key,
+                    value,
+                } => {
+                    let parsed_value: serde_json::Value = serde_json::from_str(value)?;
+                    let mut payload = current_payload(point_id, &simulated_payloads)
+                        .unwrap_or_default();
+                    payload.insert(key.clone(), parsed_value);
+                    validate_merged_payload(&payload, self.storage.max_payload_bytes)?;
+                    simulated_payloads.insert(point_id.clone(), Some(payload));
                 }
-                WalRecord::DeletePayloadKeys { .. } => {}
+                WalRecord::DeletePayloadKeys { point_id, keys } => {
+                    if let Some(mut payload) = current_payload(point_id, &simulated_payloads) {
+                        for key in keys {
+                            payload.remove(&key);
+                        }
+                        simulated_payloads.insert(point_id.clone(), Some(payload));
+                    } else {
+                        simulated_payloads.insert(point_id.clone(), None);
+                    }
+                }
                 WalRecord::Upsert { .. }
                 | WalRecord::PatchNamedVectors { .. }
                 | WalRecord::Compact
@@ -485,7 +549,9 @@ impl KindStore {
                 .and_then(|p| p.payload.clone());
             inner.payload_indexes.register_slot(slot, payload.as_ref());
         }
-        inner.payload_indexes.save_defs(&self.dir)?;
+        let saved = inner.payload_indexes.save_defs(&self.dir);
+        self.refresh_memory_caches(&inner);
+        saved?;
         Ok(())
     }
 
@@ -495,7 +561,9 @@ impl KindStore {
         if !inner.payload_indexes.delete(field) {
             return Ok(false);
         }
-        inner.payload_indexes.save_defs(&self.dir)?;
+        let saved = inner.payload_indexes.save_defs(&self.dir);
+        self.refresh_memory_caches(&inner);
+        saved?;
         Ok(true)
     }
 

@@ -132,14 +132,19 @@ impl NamedStore {
             inner.tombstone_slot(old_slot);
             self.unregister_slot_index(inner, old_slot);
         }
+        let payload_bytes = NamedPoint::payload_len(payload.as_ref());
         inner.reverse.insert_str(&id, slot);
         inner.points.push(Some(NamedPoint {
             id: PointId::from(id),
             blobs: stored,
             arena_slots,
             payload,
+            payload_bytes,
             payload_blob: None,
         }));
+        inner.resident_payload_bytes = inner
+            .resident_payload_bytes
+            .saturating_add(payload_bytes);
         inner.live_count += 1;
         self.sync_slot_index(inner, slot);
         Ok(())
