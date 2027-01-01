@@ -177,6 +177,27 @@ pub(crate) fn segment_path(generation: &Path, start: u32) -> PathBuf {
     generation.join("segments").join(format!("{start:010}"))
 }
 
+/// Starts of the physical segments that exist in a generation, ascending.
+///
+/// The directory listing *is* the existence table of a generation: a dense
+/// generation has every `start = index * segment_slots`, a sparse one (after
+/// C-B incremental compaction) is an arbitrary subset of those starts. Every
+/// per-segment store (vectors, keys, payloads, tombstones, trackers) opens
+/// exactly the segments named here and treats the rest as absent.
+pub(crate) fn segment_starts(generation: &Path) -> Vec<u32> {
+    let mut starts: Vec<u32> = segment_dirs(generation)
+        .into_iter()
+        .filter_map(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.parse::<u32>().ok())
+        })
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    starts
+}
+
 /// Every published physical segment directory of a generation.
 pub(crate) fn segment_dirs(generation: &Path) -> Vec<PathBuf> {
     let root = generation.join("segments");
@@ -200,40 +221,37 @@ pub(crate) fn segment_index(slot: u64, segment_slots: u32) -> usize {
     (slot / segment_slots as u64) as usize
 }
 
-/// Slot range covered by one segment index, clipped to `next_slot`.
-pub(crate) fn segment_range(index: usize, segment_slots: u32, next_slot: u64) -> (u32, u32) {
-    if segment_slots == 0 {
-        return (0, next_slot.min(u32::MAX as u64) as u32);
-    }
-    let start = index as u64 * segment_slots as u64;
-    let end = ((index as u64 + 1) * segment_slots as u64).min(next_slot);
-    (
-        start.min(u32::MAX as u64) as u32,
-        end.min(u32::MAX as u64) as u32,
-    )
-}
-
 /// Derive per-segment live/tombstone counts by scanning the tombstone table.
 ///
-/// The caller passes a slot predicate so this module stays decoupled from the
-/// tombstone representation; production passes the live tombstone bits.
-/// `watermarks(index)` returns `(applied_lsn, persisted_lsn)` for the segment,
-/// because a flush advances each segment independently — stamping every entry
-/// with one global number would claim durability a lagging segment does not
-/// have.
+/// The caller passes the generation's existing segment starts (`starts`, from
+/// [`segment_starts`]) and a slot predicate so this module stays decoupled
+/// from the tombstone representation; production passes the live tombstone
+/// bits. `watermarks(index)` returns `(applied_lsn, persisted_lsn)` for the
+/// segment (`index = start / segment_slots`), because a flush advances each
+/// segment independently — stamping every entry with one global number would
+/// claim durability a lagging segment does not have.
+///
+/// Entries are emitted for existing segments only. An absent segment start
+/// (sparse-layout hole) has no directory, no live row and no files: listing it
+/// would make a garbage-ratio planner chase a segment that does not exist.
+/// Garbage held by an existing segment is measured inside `[start, end)`, so
+/// the hole ranges never dilute a real segment's ratio.
 pub(crate) fn derive_entries(
     next_slot: u64,
     segment_slots: u32,
+    starts: &[u32],
     mut is_tombstoned: impl FnMut(usize) -> bool,
     watermarks: impl Fn(usize) -> (u64, u64),
 ) -> Vec<SegmentEntry> {
     if segment_slots == 0 || next_slot == 0 {
         return Vec::new();
     }
-    let count = next_slot.div_ceil(segment_slots as u64) as usize;
-    let mut entries = Vec::with_capacity(count);
-    for index in 0..count {
-        let (start, end) = segment_range(index, segment_slots, next_slot);
+    let mut entries = Vec::with_capacity(starts.len());
+    for &start in starts {
+        if u64::from(start) >= next_slot {
+            continue;
+        }
+        let end = (u64::from(start) + segment_slots as u64).min(next_slot) as u32;
         let mut live = 0u64;
         let mut tomb = 0u64;
         for slot in start..end {
@@ -243,7 +261,7 @@ pub(crate) fn derive_entries(
                 live += 1;
             }
         }
-        let (applied_lsn, persisted_lsn) = watermarks(index);
+        let (applied_lsn, persisted_lsn) = watermarks(start as usize / segment_slots as usize);
         entries.push(SegmentEntry {
             start,
             end,

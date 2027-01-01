@@ -66,14 +66,25 @@ struct CompactionPlan {
     meta_dtype: crate::storage::vectors::VectorDtypeMeta,
     dim: usize,
     segment_slots: u32,
-    /// Slot high-water mark the plan covers.
+    /// Old slot high-water mark the plan covers.
     next_slot: u64,
-    /// Tombstone count at planning time (commit validates it is unchanged).
+    /// Old tombstone count at planning time (commit validates it is unchanged).
     tombstone_count: u64,
+    /// Address-space bound of the new generation (`highest start + c`).
     new_capacity: u64,
+    /// Allocated frontier of the new generation.
+    new_next_slot: u64,
+    /// Existing segment starts of the new generation, ascending (sparse set).
+    new_starts: Vec<u32>,
+    /// New starts with slot-numbering identity: hard-linked, never rewritten.
+    reused_starts: Vec<u32>,
     /// `map[old_slot] = new_slot` for live slots; `u32::MAX` = dropped.
     map: Vec<u32>,
     live_count: u64,
+    /// `(old_slot, new_slot)` of every live row, sorted by new slot.
+    live_slots: Vec<(u32, u32)>,
+    /// Tombstone table of the new generation (hole ranges are dead).
+    new_tombstones: TombstoneBits,
     /// Id directory and per-id water marks captured under the store lock.
     /// `(id, old_slot, point_lsn, delete_lsn, deleted)`.
     points: Vec<segments::TrackerPoint>,
@@ -122,12 +133,14 @@ impl CollectionStore {
                 if inner.meta.tombstone_count == 0 || inner.meta.next_slot == 0 {
                     return Ok(inner.meta.live_count);
                 }
-                let tombstones = self.data_arc().tombstones.load();
+                let data = self.data_arc();
+                let tombstones = data.tombstones.load();
                 build_plan(
                     &inner.meta,
-                    self.data_arc().vectors.dtype_meta(),
+                    data.vectors.dtype_meta(),
                     &tombstones,
                     &inner,
+                    &data.vectors.starts(),
                 )
             };
             let version = self.mutations.load(AtomicOrdering::Relaxed);
@@ -174,12 +187,14 @@ impl CollectionStore {
             if inner.meta.tombstone_count == 0 || inner.meta.next_slot == 0 {
                 return Ok(inner.meta.live_count);
             }
-            let tombstones = self.data_arc().tombstones.load();
+            let data = self.data_arc();
+            let tombstones = data.tombstones.load();
             build_plan(
                 &inner.meta,
-                self.data_arc().vectors.dtype_meta(),
+                data.vectors.dtype_meta(),
                 &tombstones,
                 &inner,
+                &data.vectors.starts(),
             )
         };
         let staged = self.generation.read().stage()?;
@@ -238,6 +253,12 @@ impl CollectionStore {
     /// captured in `plan`. Callers validate via the mutation counter that no
     /// write raced the reads before publishing this generation. The returned
     /// ANN artifacts are already persisted into the staging dir.
+    ///
+    /// C-B sparse staging: only victim segments are rewritten. Clean frozen
+    /// segments (`plan.reused_starts`) hard-link their `vectors.bin` /
+    /// `keys.bin` / `payloads_store/` from the old generation byte-for-byte;
+    /// victim rows are written at their relocated slots; every start in
+    /// `plan.new_starts` gets a directory, holes get none.
     fn stage_generation(
         &self,
         plan: &CompactionPlan,
@@ -247,46 +268,34 @@ impl CollectionStore {
         let files = self.data_arc();
         let mut meta = plan.meta.clone();
         meta.slot_capacity = plan.new_capacity;
-        meta.next_slot = plan.live_count;
+        meta.next_slot = plan.new_next_slot;
         meta.live_count = plan.live_count;
-        meta.tombstone_count = 0;
+        meta.tombstone_count = plan.new_tombstones.count_ones();
 
         let old_vectors = files.vectors.snapshot();
-        let step = plan.segment_slots.max(1);
-        // C-A clean-prefix reuse: complete leading segments with no
-        // tombstones keep their slot numbering identity (dead_before == 0),
-        // so their vectors/keys/payload files are byte-identical and are
-        // hard-linked instead of rewritten.
-        let old_next = plan.map.len() as u64;
-        let mut reuse_prefix_end = 0u64;
-        {
-            let mut start = 0u64;
-            while start + step as u64 <= old_next {
-                let begin = start as usize;
-                let end = (start + step as u64) as usize;
-                let identity = plan.map.get(begin..end).is_some_and(|rows| {
-                    rows.iter()
-                        .enumerate()
-                        .all(|(offset, &new)| new != u32::MAX && new as usize == begin + offset)
-                });
-                if !identity {
-                    break;
-                }
-                reuse_prefix_end = start + step as u64;
-                start = reuse_prefix_end;
-            }
+        let step = plan.segment_slots.max(1) as u64;
+        let reused = |start: u32| plan.reused_starts.binary_search(&start).is_ok();
+        // Bucket the live rows by the new segment they land in: (local, old).
+        let mut rows_by_seg: Vec<Vec<(u32, u32)>> = (0..plan.new_starts.len()).map(|_| Vec::new()).collect();
+        for &(old_slot, new_slot) in &plan.live_slots {
+            let start = u64::from(new_slot) - u64::from(new_slot) % step;
+            let index = plan
+                .new_starts
+                .binary_search(&(start as u32))
+                .expect("live row lands on an existing new segment");
+            rows_by_seg[index].push((new_slot - start as u32, old_slot));
         }
-        for start in (0..plan.new_capacity).step_by(step as usize) {
-            let end = (start + step as u64).min(plan.new_capacity);
-            let seg_dir = segments::segment_dir(dir, start as u32);
-            if u64::from(start) < reuse_prefix_end {
-                let old_seg_dir = segments::segment_path(files.dir(), start as u32);
-                let linked_vectors = std::fs::hard_link(
+
+        for (index, &start) in plan.new_starts.iter().enumerate() {
+            let seg_dir = segments::segment_dir(dir, start);
+            if reused(start) {
+                let old_seg_dir = segments::segment_path(files.dir(), start);
+                if std::fs::hard_link(
                     old_seg_dir.join("vectors.bin"),
                     seg_dir.join("vectors.bin"),
                 )
-                .is_ok();
-                if linked_vectors {
+                .is_ok()
+                {
                     let old_dtype = old_seg_dir.join(super::vectors::VECTOR_DTYPE_FILE);
                     if std::fs::hard_link(
                         &old_dtype,
@@ -302,24 +311,12 @@ impl CollectionStore {
                     continue;
                 }
             }
-            let map: Vec<u32> = plan
-                .map
-                .iter()
-                .map(|&new| {
-                    if new == u32::MAX || new < start as u32 || new >= end as u32 {
-                        u32::MAX
-                    } else {
-                        new - start as u32
-                    }
-                })
-                .collect();
             write_vectors_file(
                 &seg_dir.join("vectors.bin"),
                 plan.dim,
                 plan.segment_slots,
-                end - start,
+                &rows_by_seg[index],
                 &old_vectors,
-                &map,
                 plan.meta_dtype,
             )?;
             // Carry the element dtype header into the staged generation:
@@ -345,52 +342,41 @@ impl CollectionStore {
 
         {
             let keys_view = files.keys.snapshot();
-            let mut live_keys = Vec::with_capacity(plan.live_count as usize);
-            for (old_slot, new_slot) in plan.map.iter().enumerate() {
-                if *new_slot == u32::MAX {
-                    continue;
-                }
-                let key = Keys::read_key(&keys_view, old_slot)?.ok_or_else(|| {
+            let mut keys_by_seg: Vec<Vec<DirEntry>> = (0..plan.new_starts.len()).map(|_| Vec::new()).collect();
+            for &(old_slot, new_slot) in &plan.live_slots {
+                let key = Keys::read_key(&keys_view, old_slot as usize)?.ok_or_else(|| {
                     VectorSearchError::CorruptData(format!("live slot {old_slot} has no key"))
                 })?;
-                live_keys.push((*new_slot, key));
+                let start = u64::from(new_slot) - u64::from(new_slot) % step;
+                let index = plan
+                    .new_starts
+                    .binary_search(&(start as u32))
+                    .expect("live row lands on an existing new segment");
+                keys_by_seg[index].push(DirEntry {
+                    slot: new_slot - start as u32,
+                    blob: key.into_bytes(),
+                    flags: 0,
+                });
             }
-            for start in (0..plan.new_capacity).step_by(step as usize) {
-                let end = (start + step as u64).min(plan.new_capacity);
-                let seg_dir = segments::segment_dir(dir, start as u32);
-                if u64::from(start) < reuse_prefix_end {
+            for (index, &start) in plan.new_starts.iter().enumerate() {
+                let seg_dir = segments::segment_path(dir, start);
+                if reused(start) {
                     let old_keys =
-                        segments::segment_path(files.dir(), start as u32).join("keys.bin");
+                        segments::segment_path(files.dir(), start).join("keys.bin");
                     if std::fs::hard_link(&old_keys, seg_dir.join("keys.bin")).is_ok() {
                         continue;
                     }
                 }
-                let entries: Vec<DirEntry> = live_keys
-                    .iter()
-                    .filter(|(slot, _)| *slot >= start as u32 && *slot < end as u32)
-                    .map(|(slot, key)| DirEntry {
-                        slot: slot - start as u32,
-                        blob: key.clone().into_bytes(),
-                        flags: 0,
-                    })
-                    .collect();
                 write_dir_file(
                     &seg_dir.join("keys.bin"),
                     *b"VKEY",
                     KEY_REC_SIZE,
-                    end - start,
-                    &entries,
+                    plan.segment_slots as u64,
+                    &keys_by_seg[index],
                 )?;
             }
         }
 
-        let live_slots: Vec<(u32, u32)> = plan
-            .map
-            .iter()
-            .enumerate()
-            .filter(|(_, new_slot)| **new_slot != u32::MAX)
-            .map(|(old, &new)| (old as u32, new))
-            .collect();
         let ps_guard = files.payload_store.load();
         let old_store = ps_guard
             .as_ref()
@@ -400,10 +386,11 @@ impl CollectionStore {
             dir,
             plan.segment_slots,
             plan.new_capacity,
-            &live_slots,
-            reuse_prefix_end,
+            &plan.new_starts,
+            &plan.reused_starts,
+            &plan.live_slots,
         )?;
-        // Rebuild the field postings against compacted slot numbers before
+        // Rebuild the field postings against the new slot addresses before
         // the generation is published. The staged file carries the staged
         // generation and lsn so open can use it without rebuilding.
         let mut staged_indexes = self.inner.read().payload_indexes.clone();
@@ -411,18 +398,15 @@ impl CollectionStore {
             staged_indexes.rebuild(
                 plan.new_capacity as usize,
                 |slot| new_store.get(slot).ok().flatten(),
-                0..plan.live_count as u32,
+                0..plan.new_next_slot as u32,
             );
             staged_indexes.save(dir, staged.id(), meta.last_applied_txn)?;
         }
         drop(new_store);
         drop(ps_guard);
 
-        TombstoneBits::new(plan.new_capacity as usize).save_segments(
-            dir,
-            plan.segment_slots,
-            plan.new_capacity,
-        )?;
+        plan.new_tombstones
+            .save_segments(dir, plan.segment_slots, plan.new_capacity)?;
         let defs = files.dir().join("payload_indexes.json");
         if defs.exists() {
             std::fs::copy(defs, dir.join("payload_indexes.json"))?;
@@ -455,15 +439,18 @@ impl CollectionStore {
             meta.last_applied_txn,
             meta.segment_slots,
             &tracker_points,
+            plan.new_starts[0],
         )?;
-        // Freshly compacted generations carry no tombstones: every segment
-        // is fully live, so the manifest can record zero garbage directly.
+        // Publish the per-segment accounting of the staged generation: one
+        // entry per existing segment, with the new dead counts (hole ranges
+        // belong to no segment and therefore dilute no segment's ratio).
         {
             let watermark = meta.last_applied_txn;
             let entries = segments::derive_entries(
                 meta.next_slot,
                 meta.segment_slots,
-                |_| false,
+                &plan.new_starts,
+                |slot| plan.new_tombstones.bit(slot),
                 |_| (watermark, watermark),
             );
             segments::write_with_entries(
@@ -480,14 +467,13 @@ impl CollectionStore {
         // staging the authoritative data without rebuilding the heap graphs
         // keeps the peak bounded by the live data rewrite. Skipped graphs
         // surface through the existing rebuild marker with no extra status.
-        let live = self.count() as u64;
+        let live = plan.live_count;
         let sample_bytes = crate::storage::build_budget::sample_budget_bytes(
             &self.storage,
             self.quota_used_bytes(),
             self.memory_account().as_ref(),
         );
-        let step = meta.segment_slots.max(1) as u64;
-        let boundary_segments = ((u64::from(meta.next_slot) + step - 1) / step) as usize;
+        let boundary_segments = plan.new_starts.len();
         let build_plan = match &meta.index {
             IndexConfig::Hnsw(config) => crate::storage::build_budget::hnsw_plan(config, live),
             IndexConfig::Ivf(Some(config)) => {
@@ -549,9 +535,9 @@ impl CollectionStore {
     ) -> Result<u64> {
         let mut meta = plan.meta.clone();
         meta.slot_capacity = plan.new_capacity;
-        meta.next_slot = plan.live_count;
+        meta.next_slot = plan.new_next_slot;
         meta.live_count = plan.live_count;
-        meta.tombstone_count = 0;
+        meta.tombstone_count = plan.new_tombstones.count_ones();
         let watermark = meta.last_applied_txn;
 
         // Validate the staged files before publication: a failure here leaves
@@ -599,27 +585,43 @@ impl CollectionStore {
         *self.generation.write() = next_generation;
 
         // Rebuild the in-memory directory against the new slot numbering.
-        // Tombstones are already all-clear in the staged table. Frozen
-        // segments serve from fresh cold views built from the staged
-        // trackers below; only the appendable tail stays in the hot map.
+        // Tombstones are already published by the staged generation. Frozen
+        // segments serve from fresh cold views built from the staged trackers
+        // below; only the appendable tail stays in the hot map.
         inner.meta = meta;
         // Compaction rewrote the slot layout, so the reclaim scan restarts
         // from the tail base exactly as it does for a replayed store.
         inner.free_cursor = 0;
         inner.reverse.clear();
         inner.cold.clear();
+        // Segment water marks are keyed by `slot / segment_slots`; the new
+        // layout starts fully durable at the generation watermark. Slots that
+        // no segment owns (sparse holes) are marked `u64::MAX` durable so the
+        // ACK frontier (`min over segments`) ignores them forever.
+        let segment_slots = plan.segment_slots.max(1);
+        let address_segments = (plan.new_capacity / u64::from(segment_slots)) as usize;
+        debug_assert_eq!(address_segments, (plan.new_capacity / u64::from(segment_slots)) as usize);
+        inner.segment_applied = vec![watermark; address_segments];
+        inner.segment_persisted = vec![watermark; address_segments];
+        for index in 0..address_segments {
+            let start = index as u32 * segment_slots;
+            if plan.new_starts.binary_search(&start).is_err() {
+                inner.segment_applied[index] = 0;
+                inner.segment_persisted[index] = u64::MAX;
+            }
+        }
         {
-            let frozen_end = super::segments::immutable_end(plan.live_count, plan.segment_slots);
+            let frozen_end = super::segments::immutable_end(plan.new_next_slot, plan.segment_slots);
             let files = self.data_arc();
             let keys_view = files.keys.snapshot();
-            for slot in 0..plan.live_count as usize {
-                let key = Keys::read_key(&keys_view, slot)?.ok_or_else(|| {
-                    VectorSearchError::CorruptData(format!("live slot {slot} has no key"))
-                })?;
+            for &(_, slot) in &plan.live_slots {
                 if (slot as u64) < frozen_end as u64 {
                     continue;
                 }
-                inner.reverse.insert(&PointId::from(key), slot as u32);
+                let key = Keys::read_key(&keys_view, slot as usize)?.ok_or_else(|| {
+                    VectorSearchError::CorruptData(format!("live slot {slot} has no key"))
+                })?;
+                inner.reverse.insert(&PointId::from(key), slot);
             }
         }
         // Fresh cold views from the staged trackers the plan just wrote;
@@ -633,20 +635,20 @@ impl CollectionStore {
             // Pre-read all live payloads once for the filter bitmap and
             // payload index rebuilds (slot numbering changed wholesale).
             let mut live_payloads: Vec<Option<super::Payload>> =
-                Vec::with_capacity(plan.live_count as usize);
-            for slot in 0..plan.live_count {
-                live_payloads.push(self.read_payload_at(slot as u32).ok().flatten());
+                vec![None; plan.new_next_slot as usize];
+            for &(_, slot) in &plan.live_slots {
+                live_payloads[slot as usize] = self.read_payload_at(slot).ok().flatten();
             }
             inner.filter_bitmap.rebuild(
                 plan.new_capacity as usize,
                 |slot| live_payloads.get(slot as usize).cloned().flatten(),
-                0..plan.live_count as u32,
+                0..plan.new_next_slot as u32,
             );
             if !inner.payload_indexes.is_empty() {
                 inner.payload_indexes.rebuild(
                     plan.new_capacity as usize,
                     |slot| live_payloads.get(slot as usize).cloned().flatten(),
-                    0..plan.live_count as u32,
+                    0..plan.new_next_slot as u32,
                 );
             }
         }
@@ -715,7 +717,24 @@ impl CollectionStore {
         let mut indexes = Vec::new();
         for start in (0..boundary).step_by(step as usize) {
             let end = (start + step).min(boundary);
-            let local: Vec<u32> = (0..end - start).collect();
+            // Sparse layout: only rows of existing segments become list
+            // members; absent (hole) slots are unassigned and stay invisible.
+            let local: Vec<u32> = (start..end)
+                .filter(|slot| {
+                    Vectors::read_slot_bytes(
+                        &snapshot,
+                        u64::from(*slot),
+                        meta.segment_slots,
+                        meta.vector_size,
+                        dtype,
+                    )
+                    .is_some()
+                })
+                .map(|slot| slot - start)
+                .collect();
+            if local.is_empty() {
+                continue;
+            }
             let index = IvfIndex::build(
                 &IndexBuildParams::new(
                     meta.collection.as_str(),

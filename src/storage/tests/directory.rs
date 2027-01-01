@@ -430,6 +430,10 @@ fn test_compaction_reuses_clean_prefix_files() {
     let old8 = inode(&old_gen, "0000000008", "vectors.bin");
     let old0_keys = inode(&old_gen, "0000000000", "keys.bin");
     let old0_payload = inode(&old_gen, "0000000000", "payloads_store/config.json");
+    // Captured before compaction: the superseded generation directory is
+    // removed by a background thread once its last reader releases it, so
+    // reading its metadata after `compact()` returns would race that cleanup.
+    let old0_tracker = inode(&old_gen, "0000000000", "id_tracker.bin");
 
     assert_eq!(store.compact().unwrap(), 8);
     let new_gen = store.generation.read().path();
@@ -455,7 +459,7 @@ fn test_compaction_reuses_clean_prefix_files() {
     );
     assert_ne!(
         inode(&new_gen, "0000000000", "id_tracker.bin"),
-        old_gen.join("segments/0000000000/id_tracker.bin").metadata().unwrap().ino(),
+        old0_tracker,
         "id trackers are rewritten even for reused segments"
     );
     // Segment 8 held the garbage and must be rewritten (or dropped when all
@@ -476,4 +480,217 @@ fn test_compaction_reuses_clean_prefix_files() {
         reopened.get(&PointId::from(5u64)).unwrap().unwrap().payload.unwrap().get("tag"),
         Some(&serde_json::json!("p5"))
     );
+}
+
+/// C-B: clean frozen segments keep their files even when they sit *behind* a
+/// garbage segment. Only victims (garbage holders + the appendable tail) are
+/// rewritten; the victim with no dead rows left collapses into a hole (an
+/// absent segment start), which is the sparse layout.
+#[test]
+fn test_sparse_compaction_keeps_clean_middle_segments() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("col_sparse_tail");
+    let store =
+        CollectionStore::create_with_segment_slots(&store_dir, "col_sparse_tail", &config(4), 4)
+            .unwrap();
+    for id in 1..=12u64 {
+        let mut payload = HashMap::new();
+        payload.insert("tag".to_string(), serde_json::json!(format!("p{id}")));
+        upsert_logged(&store, &point_with_payload(id, 4, payload));
+    }
+    store.checkpoint().unwrap();
+    // Garbage only in segment 0; segments 4 and 8 are clean, 8 is the tail.
+    for id in 1..=4u64 {
+        delete_logged(&store, &PointId::from(id));
+    }
+    store.checkpoint().unwrap();
+    let old_gen = store.generation.read().path();
+    let inode = |gen: &std::path::Path, seg: &str, file: &str| {
+        std::fs::metadata(gen.join("segments").join(seg).join(file))
+            .unwrap()
+            .ino()
+    };
+    let old4_vec = inode(&old_gen, "0000000004", "vectors.bin");
+    let old4_keys = inode(&old_gen, "0000000004", "keys.bin");
+    let old4_payload = inode(&old_gen, "0000000004", "payloads_store/config.json");
+
+    assert_eq!(store.compact().unwrap(), 8);
+    let new_gen = store.generation.read().path();
+
+    // Segment 0 held only dead rows after relocation: absent, no directory.
+    assert!(
+        !new_gen.join("segments/0000000000").exists(),
+        "a victim segment with no surviving row must not exist in the new generation"
+    );
+    // The clean frozen segment in the middle is hard-linked, not rewritten.
+    assert_eq!(inode(&new_gen, "0000000004", "vectors.bin"), old4_vec);
+    assert_eq!(inode(&new_gen, "0000000004", "keys.bin"), old4_keys);
+    assert_eq!(
+        inode(&new_gen, "0000000004", "payloads_store/config.json"),
+        old4_payload
+    );
+    // The tail was rewritten at its own start (its rows stay in place).
+    assert!(new_gen.join("segments/0000000008/vectors.bin").exists());
+
+    let meta = store.meta();
+    assert_eq!(meta.format_version, 2, "compaction publishes the sparse format");
+    assert_eq!(meta.live_count, 8);
+    assert_eq!(meta.next_slot, 12);
+    assert_eq!(meta.slot_capacity, 12);
+    // The hole [0, 4) is dead address space: live + tombstone == next_slot.
+    assert_eq!(meta.tombstone_count, 4);
+    assert_eq!(meta.live_count + meta.tombstone_count, meta.next_slot);
+
+    assert_eq!(store.count(), 8);
+    for id in 1..=4u64 {
+        assert!(store.get(&PointId::from(id)).unwrap().is_none());
+    }
+    for id in 5..=12u64 {
+        let got = store.get(&PointId::from(id)).unwrap().expect("live row readable");
+        assert_eq!(
+            got.payload.unwrap().get("tag"),
+            Some(&serde_json::json!(format!("p{id}")))
+        );
+    }
+    use crate::SearchQuery;
+    let hits = store
+        .search(&SearchQuery::new(point(9, 4).vector().to_vec(), 3))
+        .unwrap();
+    assert!(!hits.is_empty(), "search must still see the relocated rows");
+
+    drop(store);
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(reopened.count(), 8);
+    let got = reopened.get(&PointId::from(11u64)).unwrap().unwrap();
+    assert_eq!(
+        got.payload.unwrap().get("tag"),
+        Some(&serde_json::json!("p11"))
+    );
+}
+
+/// C-B: two adjacent victim segments collapse into one hole-filled layout;
+/// writing on top of a sparse generation grows a fresh segment above the
+/// highest existing start, and a second compaction is a no-op for garbage.
+#[test]
+fn test_sparse_layout_accepts_writes_and_recompaction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("col_sparse_mid");
+    let store =
+        CollectionStore::create_with_segment_slots(&store_dir, "col_sparse_mid", &config(4), 4)
+            .unwrap();
+    for id in 1..=16u64 {
+        let mut payload = HashMap::new();
+        payload.insert("tag".to_string(), serde_json::json!(format!("p{id}")));
+        upsert_logged(&store, &point_with_payload(id, 4, payload));
+    }
+    store.checkpoint().unwrap();
+    // Segments 4 and 8 become fully dead; 0 stays clean, 12 is the tail.
+    for id in 5..=12u64 {
+        delete_logged(&store, &PointId::from(id));
+    }
+    store.checkpoint().unwrap();
+    assert_eq!(store.compact().unwrap(), 8);
+    let gen = store.generation.read().path();
+    assert!(!gen.join("segments/0000000004").exists());
+    assert!(!gen.join("segments/0000000008").exists());
+    assert!(gen.join("segments/0000000000").exists());
+    assert!(gen.join("segments/0000000012").exists());
+    let meta = store.meta();
+    assert_eq!(meta.live_count, 8);
+    assert_eq!(meta.next_slot, 16);
+    assert_eq!(meta.slot_capacity, 16);
+    assert_eq!(meta.live_count + meta.tombstone_count, meta.next_slot);
+
+    // No existing segment carries garbage: the planner sees nothing to do and
+    // a second explicit compaction rewrites no row set (same live count, same
+    // hole-only dead count).
+    assert!(store.segments_needing_compaction(0.2).is_empty());
+    assert_eq!(store.compact().unwrap(), 8);
+    assert_eq!(store.meta().tombstone_count, 8);
+    let gen = store.generation.read().path();
+
+    // New writes land above the highest existing start (16), growing segment
+    // 16; the hole stays untouched.
+    upsert_logged(&store, &point_with_payload(17, 4, {
+        let mut payload = HashMap::new();
+        payload.insert("tag".to_string(), serde_json::json!("p17"));
+        payload
+    }));
+    upsert_logged(&store, &point(1, 4));
+    assert_eq!(store.count(), 9, "re-upserting a live id must not add a row");
+    assert!(gen.join("segments/0000000016").exists(), "append grows past the tail");
+    assert_eq!(store.meta().next_slot, 18);
+    // Unbounded growth doubles the address space from 16 to 32 slots.
+    assert_eq!(store.meta().slot_capacity, 32);
+    assert_eq!(
+        store.meta().live_count + store.meta().tombstone_count,
+        store.meta().next_slot
+    );
+    for id in [13u64, 14, 15, 16, 17] {
+        assert!(store.get(&PointId::from(id)).unwrap().is_some(), "row {id} readable");
+    }
+    for id in 5..=12u64 {
+        assert!(store.get(&PointId::from(id)).unwrap().is_none(), "row {id} gone");
+    }
+
+    // Compaction of a sparse generation with a hole *below* the tail and a
+    // grown tail segment keeps the hole and reclaims the new garbage.
+    delete_logged(&store, &PointId::from(13u64));
+    store.checkpoint().unwrap();
+    assert_eq!(store.compact().unwrap(), 8);
+    assert!(store.get(&PointId::from(13u64)).unwrap().is_none());
+    assert_eq!(store.count(), 8);
+
+    drop(store);
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(reopened.count(), 8);
+    let got = reopened.get(&PointId::from(17u64)).unwrap().unwrap();
+    assert_eq!(
+        got.payload.unwrap().get("tag"),
+        Some(&serde_json::json!("p17"))
+    );
+    for id in [1u64, 2, 3, 4, 14, 15, 16] {
+        assert!(reopened.get(&PointId::from(id)).unwrap().is_some(), "row {id} survived reopen");
+    }
+}
+
+/// Format step B5: a v1 (dense) generation still opens on this binary; a
+/// future version is refused through the stable corruption path.
+#[test]
+fn test_meta_format_version_window_and_reopen_v1() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("col_fmt");
+    let store = CollectionStore::create_with_segment_slots(&store_dir, "col_fmt", &config(4), 4)
+        .unwrap();
+    for id in 1..=6u64 {
+        upsert_logged(&store, &point(id, 4));
+    }
+    store.checkpoint().unwrap();
+    assert_eq!(store.meta().format_version, 2);
+    let gen = store.generation.read().path();
+    drop(store);
+
+    // A dense v1 generation: the new reader's sparse path is a superset.
+    let mut meta = Meta::load(&gen).unwrap();
+    meta.format_version = 1;
+    meta.save(&gen).unwrap();
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(reopened.count(), 6, "v1 dense generation must open");
+    drop(reopened);
+
+    let mut meta = Meta::load(&gen).unwrap();
+    meta.format_version = 3;
+    meta.save(&gen).unwrap();
+    let err = CollectionStore::open(&store_dir).unwrap_err();
+    match err {
+        VectorSearchError::CorruptData(message) => {
+            assert!(
+                message.contains("unsupported format version 3"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected CorruptData, got {other:?}"),
+    }
 }

@@ -544,7 +544,9 @@ impl CollectionStore {
             }
             // Prefer per-segment marks published by the last checkpoint;
             // fall back to the generation floor when the manifest carries
-            // no current accounting.
+            // no current accounting. Entries are keyed by segment start: a
+            // sparse generation has no entry for its holes, which stay
+            // `u64::MAX` durable so the ACK frontier ignores them.
             let persisted = super::segments::read_entries(
                 &self.data_dir(),
                 self.generation.read().id(),
@@ -558,6 +560,20 @@ impl CollectionStore {
             } else {
                 for cell in inner.segment_persisted.iter_mut() {
                     *cell = (*cell).max(floor);
+                }
+                for entry in &persisted {
+                    let index = entry.start as usize / segment_slots as usize;
+                    if let Some(cell) = inner.segment_persisted.get_mut(index) {
+                        *cell = entry.persisted_lsn;
+                    }
+                }
+            }
+            let starts = self.data_arc().vectors.starts();
+            for index in 0..count {
+                let start = index as u32 * segment_slots;
+                if starts.binary_search(&start).is_err() {
+                    inner.segment_applied[index] = 0;
+                    inner.segment_persisted[index] = u64::MAX;
                 }
             }
         }
@@ -581,10 +597,17 @@ impl CollectionStore {
             let segment_slots = inner.meta.segment_slots;
             let slot_capacity = inner.meta.slot_capacity;
             let dir = self.data_dir();
-            let mut start = 0u64;
-            while segment_slots > 0 && start < inner.meta.next_slot && start < slot_capacity {
-                tombstone_table.save_segment(&dir, start as u32, segment_slots, slot_capacity)?;
-                start += segment_slots as u64;
+            // Existing segments only: a sparse generation has no directory for
+            // its holes and replay must not create one.
+            if segment_slots > 0 {
+                for start in self.data_arc().vectors.starts() {
+                    if u64::from(start) >= inner.meta.next_slot
+                        || u64::from(start) >= slot_capacity
+                    {
+                        continue;
+                    }
+                    tombstone_table.save_segment(&dir, start, segment_slots, slot_capacity)?;
+                }
             }
         }
         inner.meta.live_count = live;

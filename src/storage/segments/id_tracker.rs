@@ -173,22 +173,31 @@ pub(crate) type TrackerPoint = (String, u32, u64, u64, bool);
 ///
 /// The whole staging directory is unpublished, so these trackers are written
 /// directly rather than staged.
+/// `retired_start` is the segment that carries free (deleted) entry records.
+/// They have no slot of their own; in a sparse generation start 0 may be a
+/// hole, so they are parked on the lowest existing segment (`new_starts[0]`)
+/// rather than materialising a directory for absent slot address space.
 pub(crate) fn write_trackers_from_points(
     dir: &Path,
     generation: u64,
     lsn: u64,
     segment_slots: u32,
     points: &[TrackerPoint],
+    retired_start: u32,
 ) -> Result<()> {
     if segment_slots == 0 {
         return Ok(());
     }
     let mut grouped: BTreeMap<u32, Vec<IdTrackerEntry>> = BTreeMap::new();
     for (id, slot, point_lsn, delete_lsn, free) in points {
-        let start = (*slot / segment_slots) * segment_slots;
+        let start = if *free && *slot == 0 {
+            retired_start
+        } else {
+            (*slot / segment_slots) * segment_slots
+        };
         grouped.entry(start).or_default().push(IdTrackerEntry {
             id: id.clone(),
-            offset: *slot - start,
+            offset: slot.saturating_sub(start),
             point_lsn: *point_lsn,
             delete_lsn: *delete_lsn,
             free: *free,

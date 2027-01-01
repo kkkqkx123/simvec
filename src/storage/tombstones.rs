@@ -134,6 +134,30 @@ impl TombstoneBits {
         Self::from_bits(bits)
     }
 
+    /// Build a table marking every slot in `[0, dead_end)` that `is_live`
+    /// rejects as dead; slots at or past `dead_end` stay clear (unallocated
+    /// address space of the appendable tail).
+    ///
+    /// Sparse-layout compaction uses this to publish the new generation's
+    /// table: dead rows keep their bits, and the address space of segments
+    /// that no longer exist (holes) plus the padding of a partially filled
+    /// victim segment are dead by construction — "every slot below next_slot
+    /// is live or dead" therefore holds for sparse generations too.
+    pub(super) fn from_dead(
+        capacity: usize,
+        dead_end: usize,
+        mut is_live: impl FnMut(usize) -> bool,
+    ) -> Self {
+        let mut bits = BitVec::new();
+        bits.resize(capacity, false);
+        for (slot, mut bit) in bits.iter_mut().enumerate().take(dead_end) {
+            if !is_live(slot) {
+                *bit = true;
+            }
+        }
+        Self::from_bits(bits)
+    }
+
     /// Flatten the chunked table into one bitmap.
     fn to_bits(&self) -> BitVec {
         let mut bits = BitVec::new();
@@ -181,7 +205,12 @@ impl TombstoneBits {
         Ok(())
     }
 
-    /// Persist one tombstone bitmap per physical segment.
+    /// Persist one tombstone bitmap per physical segment that exists.
+    ///
+    /// The existence table is the generation's `segments/` listing: a sparse
+    /// generation has no directory for its holes, so no file is written for
+    /// them (their slots are dead in memory and reconstructed as dead by
+    /// [`Self::load_segments`]).
     pub(super) fn save_segments(
         &self,
         dir: &Path,
@@ -193,10 +222,11 @@ impl TombstoneBits {
                 "segment_slots must be positive".to_string(),
             ));
         }
-        let mut start = 0u64;
-        while start < slot_capacity {
-            self.save_segment(dir, start as u32, segment_slots, slot_capacity)?;
-            start += segment_slots as u64;
+        for start in super::segments::segment_starts(dir) {
+            if u64::from(start) >= slot_capacity {
+                continue;
+            }
+            self.save_segment(dir, start, segment_slots, slot_capacity)?;
         }
         Ok(())
     }
@@ -223,6 +253,12 @@ impl TombstoneBits {
     }
 
     /// Load and concatenate the per-segment tombstone bitmaps.
+    ///
+    /// A segment that exists on disk is read through [`Self::load`]; an absent
+    /// segment (sparse-layout hole) contributes `segment_slots` dead bits —
+    /// its slot addresses are unallocated and every scan loop must skip them
+    /// exactly like a tombstone. Legacy dense generations have no holes, so
+    /// this is identical to the historical "one file per segment" read.
     pub(super) fn load_segments(
         dir: &Path,
         segment_slots: u32,
@@ -234,18 +270,31 @@ impl TombstoneBits {
                 "segment_slots must be positive".to_string(),
             ));
         }
+        let starts = super::segments::segment_starts(dir);
         let mut bits = BitVec::new();
         let mut found = false;
         let mut start = 0usize;
         while start < slot_capacity {
             let end = (start + segment_slots as usize).min(slot_capacity);
-            if let Some(table) = Self::load(&segment_dir(dir, start as u32), end - start, 0)? {
+            let exists = starts.binary_search(&(start as u32)).is_ok();
+            if let Some(table) = exists
+                .then(|| Self::load(&super::segments::segment_path(dir, start as u32), end - start, 0))
+                .transpose()?
+                .flatten()
+            {
                 found = true;
                 for index in 0..(end - start) {
                     bits.push(table.bit(index));
                 }
-            } else {
+            } else if exists {
+                // Existing segment without a readable table: keep the legacy
+                // "missing file means nothing deleted" tolerance; the count
+                // check below still rejects a store that claims tombstones.
                 bits.resize(bits.len() + (end - start), false);
+            } else {
+                // Absent segment: its whole slot range is dead address space.
+                found = true;
+                bits.resize(bits.len() + (end - start), true);
             }
             start = end;
         }

@@ -8,7 +8,7 @@ use parking_lot::RwLock;
 use crate::error::{Result, VectorSearchError};
 use crate::storage::directory::{BlobDirectory, DirView, KEY_REC_SIZE};
 
-use super::segments::segment_dir;
+use super::segments::{segment_dir, segment_path};
 
 const MAGIC: [u8; 4] = *b"VKEY";
 
@@ -31,9 +31,13 @@ impl KeySegment {
 }
 
 /// Immutable id directory of one generation, in slot order.
+///
+/// Indexed by `slot / segment_slots`; `None` marks a segment absent from this
+/// (sparse) generation — its slot addresses only cover dead space, so a key
+/// read there reports `None` like an empty slot.
 pub struct KeysView {
     segment_slots: u32,
-    segments: Vec<Arc<DirView>>,
+    segments: Vec<Option<Arc<DirView>>>,
 }
 
 impl KeysView {
@@ -43,15 +47,16 @@ impl KeysView {
         }
         let index = slot / self.segment_slots as usize;
         let local = slot % self.segment_slots as usize;
-        self.segments.get(index)?.blob(local)
+        self.segments.get(index)?.as_ref()?.blob(local)
     }
+
 }
 
 /// All per-segment key directories of one generation.
 pub struct Keys {
     base: PathBuf,
     segment_slots: u32,
-    segments: RwLock<Vec<KeySegment>>,
+    segments: RwLock<Vec<Option<KeySegment>>>,
 }
 
 impl Keys {
@@ -60,7 +65,7 @@ impl Keys {
         Ok(Self {
             base: dir.to_path_buf(),
             segment_slots,
-            segments: RwLock::new(vec![KeySegment::create(&path, initial_capacity)?]),
+            segments: RwLock::new(vec![Some(KeySegment::create(&path, initial_capacity)?)]),
         })
     }
 
@@ -71,10 +76,16 @@ impl Keys {
             ));
         }
         let count = slot_capacity.div_ceil(segment_slots as u64).max(1) as usize;
-        let mut segments = Vec::with_capacity(count);
+        let mut segments: Vec<Option<KeySegment>> = Vec::with_capacity(count);
         for index in 0..count {
-            let path = segment_dir(dir, index as u32 * segment_slots).join("keys.bin");
-            segments.push(KeySegment::open(&path)?);
+            // Existing-segment scan: a directory without `keys.bin` is a
+            // sparse-layout hole. `segment_path` never creates directories.
+            let path = segment_path(dir, index as u32 * segment_slots).join("keys.bin");
+            if !path.exists() {
+                segments.push(None);
+                continue;
+            }
+            segments.push(Some(KeySegment::open(&path)?));
         }
         Ok(Self {
             base: dir.to_path_buf(),
@@ -90,7 +101,11 @@ impl Keys {
                 .segments
                 .read()
                 .iter()
-                .map(|segment| Arc::clone(&*segment.dir.snapshot()))
+                .map(|segment| {
+                    segment
+                        .as_ref()
+                        .map(|segment| Arc::clone(&*segment.dir.snapshot()))
+                })
                 .collect(),
         }
     }
@@ -101,7 +116,10 @@ impl Keys {
         while segments.len() < needed {
             let start = segments.len() as u32 * self.segment_slots;
             let path = segment_dir(self.dir_for(start), start).join("keys.bin");
-            segments.push(KeySegment::create(&path, self.segment_slots as u64)?);
+            segments.push(Some(KeySegment::create(
+                &path,
+                self.segment_slots as u64,
+            )?));
         }
         Ok(())
     }
@@ -118,7 +136,7 @@ impl Keys {
 
     pub fn sync_segment(&self, index: usize) -> Result<bool> {
         let segments = self.segments.read();
-        let Some(segment) = segments.get(index) else {
+        let Some(segment) = segments.get(index).and_then(|segment| segment.as_ref()) else {
             return Ok(false);
         };
         segment.dir.sync()
@@ -128,10 +146,9 @@ impl Keys {
         let index = slot / self.segment_slots as usize;
         let local = slot % self.segment_slots as usize;
         let segments = self.segments.read();
-        let Some(segment) = segments.get(index) else {
+        let Some(segment) = segments.get(index).and_then(|segment| segment.as_ref()) else {
             return Err(VectorSearchError::Internal(format!(
-                "key slot {slot} outside {} segments",
-                segments.len()
+                "key slot {slot} addresses an absent key segment"
             )));
         };
         segment.dir.append_blob(local, key.as_bytes(), 0)

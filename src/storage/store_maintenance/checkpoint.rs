@@ -105,6 +105,7 @@ impl CollectionStore {
             let entries = segments::derive_entries(
                 inner.meta.next_slot,
                 inner.meta.segment_slots,
+                &self.data_arc().vectors.starts(),
                 |s| tombstones.bit(s),
                 |index| {
                     (
@@ -202,15 +203,21 @@ impl CollectionStore {
         if segment_slots == 0 {
             return Ok(());
         }
-        let count = slot_capacity.div_ceil(segment_slots as u64) as usize;
         // Flush independent physical segments in parallel. Each segment owns
         // disjoint files and only takes short inner read/write locks, so no
         // segment's fsync blocks another's. A failure in any segment is
         // recorded once and aborts the pass; already-durable segments keep
         // their advanced persisted marks.
-        let result: Result<()> = (0..count)
+        //
+        // Sparse generations only materialise some of the address space: the
+        // work list is the existing segment set, never `0..count` (a hole has
+        // no files and no bytes to make durable).
+        let starts = self.data_arc().vectors.starts();
+        let result: Result<()> = starts
             .into_par_iter()
-            .try_for_each(|index| self.flush_segment(index, segment_slots, slot_capacity));
+            .try_for_each(|start| {
+                self.flush_segment((start / segment_slots) as usize, segment_slots, slot_capacity)
+            });
         if let Err(err) = result {
             self.record_maintenance_error(&err.to_string());
             return Err(err);

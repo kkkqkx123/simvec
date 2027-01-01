@@ -3,15 +3,161 @@
 use super::*;
 use crate::storage::StoreInner;
 
+/// Build the sparse relocation plan for one compaction attempt.
+///
+/// Layout model (see `docs/plan/compaction-sparse-layout.md`):
+///
+/// * The old generation is the set of existing segment starts `starts`
+///   (ascending); each covers `[start, min(start + c, next_slot))`.
+/// * **Victims** `V` are every segment holding at least one dead slot plus the
+///   appendable tail (the highest start — it receives writes, so it can never
+///   be shared). A segment with no dead slot that is not the tail is a *clean
+///   frozen* segment: it keeps its slot numbering identity and is hard-linked
+///   into the new generation (zero bytes written).
+/// * Victim live rows are flattened in `(segment, local)` order and repacked
+///   into the **highest** `m = ceil(L / c)` victim starts: row `j` lands on
+///   `V[k - m + j / c] + (j % c)`. Packing into the topmost victim starts
+///   keeps the partially filled segment at the highest start — the new
+///   appendable tail — so the new generation never carries a half-empty
+///   *frozen* segment (that would be permanent, unreclaimable-looking garbage).
+///   The unused victim starts below become holes (absent segments).
+/// * New segment set = clean frozen starts ∪ used victim starts: clean
+///   segments in the middle of the address space stay exactly where they are,
+///   which is what makes the segment set **sparse**.
+/// * A hole's slot range is dead in the new tombstone table; there is no dead
+///   padding anywhere because the only partial segment is the tail.
 pub(super) fn build_plan(
     meta: &Meta,
     dtype: crate::storage::vectors::VectorDtypeMeta,
     tombstones: &TombstoneBits,
     inner: &StoreInner,
+    starts: &[u32],
 ) -> CompactionPlan {
-    let (new_capacity, map) =
-        plan_slots(|s| !tombstones.bit(s), meta.next_slot, meta.segment_slots);
-    let live_count = map.iter().filter(|s| **s != u32::MAX).count() as u64;
+    let c = meta.segment_slots.max(1);
+    let next_slot = meta.next_slot;
+    let starts: Vec<u32> = starts
+        .iter()
+        .copied()
+        .filter(|&start| u64::from(start) < next_slot)
+        .collect();
+
+    struct SegInfo {
+        start: u32,
+        end: u32,
+        live: u64,
+        dead: u64,
+    }
+    let infos: Vec<SegInfo> = starts
+        .iter()
+        .map(|&start| {
+            let end = (u64::from(start) + c as u64).min(next_slot) as u32;
+            let mut live = 0u64;
+            let mut dead = 0u64;
+            for slot in start..end {
+                if tombstones.bit(slot as usize) {
+                    dead += 1;
+                } else {
+                    live += 1;
+                }
+            }
+            SegInfo {
+                start,
+                end,
+                live,
+                dead,
+            }
+        })
+        .collect();
+    let tail = infos.last().map(|info| info.start);
+    let is_victim = |info: &SegInfo| info.dead > 0 || Some(info.start) == tail;
+
+    let mut victims: Vec<u32> = Vec::new();
+    let mut non_victims: Vec<u32> = Vec::new();
+    let mut victim_live: u64 = 0;
+    for info in &infos {
+        if is_victim(info) {
+            victims.push(info.start);
+            victim_live += info.live;
+        } else {
+            non_victims.push(info.start);
+        }
+    }
+    let used_count = (victim_live.div_ceil(c as u64) as usize).min(victims.len());
+    let used_victims: &[u32] = &victims[victims.len() - used_count..];
+
+    // New segment set: clean frozen starts plus the victim starts that receive
+    // rows. A generation with nothing left to hold stays as one empty segment
+    // at start 0 so the write path always has a materialised tail segment.
+    let mut new_starts: Vec<u32> = non_victims.clone();
+    new_starts.extend_from_slice(used_victims);
+    new_starts.sort_unstable();
+    new_starts.dedup();
+    let synthetic_empty = new_starts.is_empty();
+    if synthetic_empty {
+        new_starts.push(0);
+    }
+    let highest = *new_starts.last().expect("new segment set is never empty");
+    let (new_capacity, new_next_slot) = if synthetic_empty {
+        (c as u64, 0u64)
+    } else if used_victims.contains(&highest) {
+        // The highest new start is a repacked victim segment: it is the new
+        // appendable tail. Its rows end the allocated frontier; the rest of
+        // its slot range is unallocated address space, like every legacy tail.
+        let rows_last = victim_live - (used_count as u64 - 1) * c as u64;
+        (highest as u64 + c as u64, highest as u64 + rows_last)
+    } else {
+        // Only reachable with zero victim rows: the highest existing start is
+        // a clean frozen segment and the frontier is its end.
+        (highest as u64 + c as u64, highest as u64 + c as u64)
+    };
+
+    let mut map = vec![u32::MAX; next_slot as usize];
+    let mut live_slots: Vec<(u32, u32)> = Vec::with_capacity(victim_live as usize);
+    // Identity rows of clean frozen segments.
+    for info in &infos {
+        if is_victim(info) {
+            continue;
+        }
+        for slot in info.start..info.end {
+            map[slot as usize] = slot;
+            live_slots.push((slot, slot));
+        }
+    }
+    // Packed victim rows: ascending old order -> ascending new address.
+    let mut j: u64 = 0;
+    for info in &infos {
+        if !is_victim(info) {
+            continue;
+        }
+        for slot in info.start..info.end {
+            if tombstones.bit(slot as usize) {
+                continue;
+            }
+            let seg = used_victims[(j / c as u64) as usize];
+            let new_slot = seg + (j % c as u64) as u32;
+            map[slot as usize] = new_slot;
+            live_slots.push((slot, new_slot));
+            j += 1;
+        }
+    }
+    debug_assert_eq!(j, victim_live);
+    live_slots.sort_unstable_by_key(|&(_, new)| new);
+    let live_count = live_slots.len() as u64;
+
+    // New tombstone table: every slot below the allocated frontier that no
+    // live row landed on is dead. With rows packed into the topmost victim
+    // starts that is exactly the hole ranges (absent segments); a generation
+    // with no victims and no holes leaves the table empty.
+    let mut new_live = vec![false; new_next_slot as usize];
+    for &(_, new_slot) in &live_slots {
+        new_live[new_slot as usize] = true;
+    }
+    let new_tombstones = TombstoneBits::from_dead(
+        new_capacity as usize,
+        new_next_slot as usize,
+        |slot| new_live[slot],
+    );
+
     CompactionPlan {
         meta: meta.clone(),
         meta_dtype: dtype,
@@ -20,8 +166,13 @@ pub(super) fn build_plan(
         next_slot: meta.next_slot,
         tombstone_count: meta.tombstone_count,
         new_capacity,
+        new_next_slot,
+        new_starts,
+        reused_starts: non_victims,
         map,
         live_count,
+        live_slots,
+        new_tombstones,
         // Hot entries plus cold views, with hot shadowing stale cold
         // entries; retired frozen ids keep their delete water marks.
         points: inner.directory_snapshot(),
@@ -39,28 +190,6 @@ pub(crate) struct DirEntry {
     pub slot: u32,
     pub blob: Vec<u8>,
     pub flags: u8,
-}
-
-/// Compute the old-slot -> new-slot mapping for all live slots.
-///
-/// `is_live(slot)` reports whether the slot survives compaction. Returns the
-/// new capacity (segment-aligned, at least one segment) and the mapping array:
-/// `map[old_slot] = new_slot` for live slots.
-pub(super) fn plan_slots(
-    mut is_live: impl FnMut(usize) -> bool,
-    next_slot: u64,
-    segment_slots: u32,
-) -> (u64, Vec<u32>) {
-    let mut map = vec![u32::MAX; next_slot as usize];
-    let mut live = 0u32;
-    for (slot, entry) in map.iter_mut().enumerate() {
-        if is_live(slot) {
-            *entry = live;
-            live += 1;
-        }
-    }
-    let new_capacity = (live as u64).max(1).div_ceil(segment_slots as u64) * segment_slots as u64;
-    (new_capacity, map)
 }
 
 /// Write a complete directory file (header + record array + blob area) to
@@ -111,41 +240,41 @@ pub(super) fn write_dir_file(
     Ok(())
 }
 
-/// Build a fresh dense `vectors.bin` at `path` (temp file) containing the
-/// vectors of the live slots in new-slot order.
+/// Write one staged segment's `vectors.bin`: full segment width, with the
+/// relocated rows placed at their local slot.
+///
+/// `rows` holds `(local_slot, old_slot)` pairs for the rows that landed in
+/// this segment (ascending local slot); everything else in the segment stays
+/// zero — dead slots and hole padding are unreadable by construction (their
+/// tombstones are set and no live slot addresses them).
 pub(super) fn write_vectors_file(
     path: &Path,
     dim: usize,
     segment_slots: u32,
-    new_capacity: u64,
+    rows: &[(u32, u32)],
     old_vectors: &[Arc<Mmap>],
-    map: &[u32],
     dtype: crate::storage::vectors::VectorDtypeMeta,
 ) -> Result<()> {
     let stride = dtype.bytes_per_vector(dim);
-    let total = new_capacity as usize * stride;
+    let total = segment_slots as usize * stride;
     let mut file = File::create(path)?;
     file.set_len(total as u64)?;
     file.sync_all()?;
 
-    for (old_slot, new_slot) in map.iter().enumerate() {
-        if *new_slot == u32::MAX {
-            continue;
-        }
-        let seg_idx = old_slot / segment_slots as usize;
-        let in_seg = old_slot % segment_slots as usize;
-        let seg = old_vectors.get(seg_idx).ok_or_else(|| {
-            VectorSearchError::CorruptData(format!("slot {old_slot} out of vectors.bin range"))
-        })?;
-        let offset = in_seg * stride;
-        let end = offset + stride;
-        if end > seg.len() {
-            return Err(VectorSearchError::CorruptData(format!(
+    for &(local, old_slot) in rows {
+        let bytes = crate::storage::vectors::Vectors::read_slot_bytes(
+            old_vectors,
+            u64::from(old_slot),
+            segment_slots,
+            dim,
+            dtype,
+        )
+        .ok_or_else(|| {
+            VectorSearchError::CorruptData(format!(
                 "slot {old_slot} out of vectors.bin range"
-            )));
-        }
-        let bytes = &seg[offset..end];
-        let dst = *new_slot as usize * stride;
+            ))
+        })?;
+        let dst = local as usize * stride;
         if dst + bytes.len() > total {
             return Err(VectorSearchError::Internal(
                 "compaction vector write out of bounds".to_string(),
@@ -182,7 +311,26 @@ pub(super) fn stage_hnsw_segments(
     let name = meta.collection.as_str();
     let mut graphs = Vec::new();
     for (start, end) in segments::hnsw_group_ranges(boundary, meta.segment_slots) {
-        let local: Vec<u32> = (0..end - start).collect();
+        // Sparse layout: only slots whose segment exists hold a vector. A
+        // group frame that straddles holes keeps its frame coordinates (node
+        // ids stay `slot - start`) but inserts existing rows only; a frame
+        // with no rows at all publishes no graph (exact scan covers nothing).
+        let local: Vec<u32> = (start..end)
+            .filter(|slot| {
+                Vectors::read_slot_bytes(
+                    &snapshot,
+                    u64::from(*slot),
+                    meta.segment_slots,
+                    meta.vector_size,
+                    dtype,
+                )
+                .is_some()
+            })
+            .map(|slot| slot - start)
+            .collect();
+        if local.is_empty() {
+            continue;
+        }
         let index = HnswIndex::build(
             &IndexBuildParams::new(
                 name,

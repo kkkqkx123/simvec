@@ -875,6 +875,7 @@ impl CollectionStore {
         segments::derive_entries(
             next_slot,
             segment_slots,
+            &self.data_arc().vectors.starts(),
             |s| tombstones.bit(s),
             |index| {
                 (

@@ -13,14 +13,17 @@ use crate::error::{Result, VectorSearchError};
 use crate::types::Payload;
 
 use super::payload_store::{PayloadStore, StoreConfig};
-use super::segments::segment_dir;
+use super::segments::{self, segment_dir, segment_path};
 
 /// Payload stores of one generation.
 pub struct SegmentPayloadStore {
     base: PathBuf,
     segment_slots: u32,
     config: StoreConfig,
-    stores: RwLock<Vec<Arc<PayloadStore>>>,
+    /// Per-segment payload stores indexed by `slot / segment_slots`. `None`
+    /// marks a segment absent from this (sparse) generation: it has no
+    /// directory and its slot range is dead address space.
+    stores: RwLock<Vec<Option<Arc<PayloadStore>>>>,
 }
 
 impl SegmentPayloadStore {
@@ -32,7 +35,7 @@ impl SegmentPayloadStore {
             base: dir.to_path_buf(),
             segment_slots,
             config,
-            stores: RwLock::new(vec![Arc::new(store)]),
+            stores: RwLock::new(vec![Some(Arc::new(store))]),
         })
     }
 
@@ -52,15 +55,21 @@ impl SegmentPayloadStore {
             ));
         }
         let count = slot_capacity.div_ceil(segment_slots as u64).max(1) as usize;
-        let mut stores = Vec::with_capacity(count);
+        let mut stores: Vec<Option<Arc<PayloadStore>>> = Vec::with_capacity(count);
         for index in 0..count {
             let start = index as u32 * segment_slots;
-            let path = segment_dir(dir, start).join("payloads_store");
-            stores.push(Arc::new(PayloadStore::open_with_repair(
+            // `segment_path`: tolerate an absent (sparse hole) segment without
+            // creating its directory.
+            let path = segment_path(dir, start).join("payloads_store");
+            if !path.is_dir() {
+                stores.push(None);
+                continue;
+            }
+            stores.push(Some(Arc::new(PayloadStore::open_with_repair(
                 &path,
                 replay_floor,
                 config.clone(),
-            )?));
+            )?)));
         }
         Ok(Self {
             base: dir.to_path_buf(),
@@ -87,7 +96,7 @@ impl SegmentPayloadStore {
     ) -> Result<T> {
         let index = self.index(slot)?;
         let stores = self.stores.read();
-        let Some(store) = stores.get(index) else {
+        let Some(store) = stores.get(index).and_then(|store| store.as_ref()) else {
             return Err(VectorSearchError::CorruptData(format!(
                 "payload segment for slot {slot} is not open"
             )));
@@ -95,14 +104,19 @@ impl SegmentPayloadStore {
         action(store)
     }
 
-    /// Ensure every segment up to `capacity` has a payload store.
+    /// Ensure every segment up to `capacity` has a payload store. Only the
+    /// address space above the current table is materialised: holes below it
+    /// stay absent (their slot range is dead).
     pub fn ensure_segments(&self, capacity: u64) -> Result<()> {
         let needed = capacity.div_ceil(self.segment_slots as u64).max(1) as usize;
         let mut stores = self.stores.write();
         while stores.len() < needed {
             let start = stores.len() as u32 * self.segment_slots;
             let path = segment_dir(&self.base, start).join("payloads_store");
-            stores.push(Arc::new(PayloadStore::create(&path, self.config.clone())?));
+            stores.push(Some(Arc::new(PayloadStore::create(
+                &path,
+                self.config.clone(),
+            )?)));
         }
         Ok(())
     }
@@ -110,7 +124,7 @@ impl SegmentPayloadStore {
     #[cfg(test)]
     pub fn persist_tracker_for_test(&self) -> Result<()> {
         let stores = self.stores.read();
-        let Some(store) = stores.first() else {
+        let Some(store) = stores.iter().flatten().next() else {
             return Ok(());
         };
         store.persist_tracker_for_test()
@@ -121,10 +135,10 @@ impl SegmentPayloadStore {
     }
 
     pub fn validate_json_bytes(&self, json: &[u8]) -> Result<()> {
-        // Every segment uses the same page geometry, so the first store is
-        // enough for admission checks.
+        // Every segment uses the same page geometry, so the first present
+        // store is enough for admission checks.
         let stores = self.stores.read();
-        let Some(store) = stores.first() else {
+        let Some(store) = stores.iter().flatten().next() else {
             return Ok(());
         };
         store.validate_json_bytes(json)
@@ -147,7 +161,7 @@ impl SegmentPayloadStore {
 
     pub fn checkpoint_segment(&self, index: usize) -> Result<()> {
         let stores = self.stores.read();
-        let Some(store) = stores.get(index) else {
+        let Some(store) = stores.get(index).and_then(|store| store.as_ref()) else {
             return Ok(());
         };
         store.checkpoint()
@@ -155,31 +169,38 @@ impl SegmentPayloadStore {
 
     /// Rebuild a compacted generation's per-segment payload stores.
     ///
-    /// Segments whose start is below `reuse_prefix_end` are clean-prefix
-    /// segments: compaction kept their slot numbering identity, so the whole
-    /// `payloads_store/` directory is hard-linked from the old generation
-    /// (zero bytes written) and only opened for validation. Everything else
-    /// is compacted into fresh stores as before.
+    /// `new_starts` is the new generation's existing segment starts (sparse
+    /// layout). Starts in `reused` kept their slot numbering identity, so the
+    /// whole `payloads_store/` directory is hard-linked from the old
+    /// generation (zero bytes written) and only opened for validation. Every
+    /// other segment receives a fresh store holding the payloads of the rows
+    /// that landed in it (`live_slots` maps old slot -> new slot, sorted by
+    /// new slot). Segments that do not exist in the new generation get no
+    /// directory at all.
     pub fn compact_to(
         &self,
         dest: &Path,
         segment_slots: u32,
         new_capacity: u64,
+        new_starts: &[u32],
+        reused: &[u32],
         live_slots: &[(u32, u32)],
-        reuse_prefix_end: u64,
     ) -> Result<Self> {
         let count = new_capacity.div_ceil(segment_slots as u64).max(1) as usize;
         let sources = self.stores.read();
-        let mut stores = Vec::with_capacity(count);
-        for index in 0..count {
-            let start = index as u32 * segment_slots;
+        let mut stores: Vec<Option<Arc<PayloadStore>>> = (0..count).map(|_| None).collect();
+        for &start in new_starts {
+            let index = (start / segment_slots) as usize;
+            if index >= count {
+                continue;
+            }
             let end = start + segment_slots;
             let path = segment_dir(dest, start).join("payloads_store");
-            if u64::from(start) < reuse_prefix_end {
-                let src_path = segment_dir(&self.base, start).join("payloads_store");
+            if reused.binary_search(&start).is_ok() {
+                let src_path = segments::segment_path(&self.base, start).join("payloads_store");
                 if src_path.is_dir() && hard_link_tree(&src_path, &path).is_ok() {
                     let store = PayloadStore::open(&path)?;
-                    stores.push(Arc::new(store));
+                    stores[index] = Some(Arc::new(store));
                     continue;
                 }
             }
@@ -190,6 +211,7 @@ impl SegmentPayloadStore {
                 }
                 let source = sources
                     .get(old_slot as usize / self.segment_slots as usize)
+                    .and_then(|store| store.as_ref())
                     .ok_or_else(|| {
                         VectorSearchError::CorruptData(format!(
                             "source payload segment for slot {old_slot} is missing"
@@ -199,7 +221,7 @@ impl SegmentPayloadStore {
                 store.put(new_slot, payload.as_ref())?;
             }
             store.checkpoint()?;
-            stores.push(Arc::new(store));
+            stores[index] = Some(Arc::new(store));
         }
         Ok(Self {
             base: dest.to_path_buf(),

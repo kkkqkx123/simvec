@@ -25,8 +25,22 @@ use crate::types::{DistanceMetric, IndexConfig, Memory, QuantizationConfig};
 
 /// On-disk format version written into `meta.bin`.
 ///
-/// `Meta::validate` rejects any file whose version differs.
-pub(crate) const FORMAT_VERSION: u32 = 1;
+/// Version 2 (C-B sparse segment layout) allows a generation's physical
+/// segment set to be an arbitrary subset of the `segment_slots`-aligned starts
+/// instead of a dense `0..ceil(slot_capacity / segment_slots)` prefix. That is
+/// a reader-visible format step: a v1 binary assumes every start below the
+/// capacity has a directory and would read absent segments as corruption, so
+/// it must refuse the file. `Meta::validate` accepts every version in
+/// [`MIN_READ_FORMAT_VERSION..=FORMAT_VERSION`]: new binaries still open v1
+/// (dense) collections, old binaries reject v2 with the stable
+/// `unsupported format version 2` corruption path.
+pub(crate) const FORMAT_VERSION: u32 = 2;
+
+/// Oldest on-disk format version this binary can open: v1 generations are
+/// dense (every segment start present), which is the sparse reader's special
+/// case with no holes. Opening never rewrites `format_version`; the next
+/// compaction or checkpoint of a v1 store publishes v2.
+pub(crate) const MIN_READ_FORMAT_VERSION: u32 = 1;
 
 /// Envelope format for `meta.bin` itself (independent of `FORMAT_VERSION`,
 /// which versions the `Meta` payload).
@@ -150,7 +164,8 @@ impl Meta {
 
     /// Validate invariants on open (aligned with pgvector `CheckDim`).
     pub fn validate(&self) -> Result<()> {
-        if self.format_version != FORMAT_VERSION {
+        if self.format_version < MIN_READ_FORMAT_VERSION || self.format_version > FORMAT_VERSION
+        {
             return Err(VectorSearchError::CorruptData(format!(
                 "unsupported format version {}",
                 self.format_version

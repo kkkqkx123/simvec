@@ -412,31 +412,51 @@ enum CloneState {
 }
 
 #[cfg(test)]
-static CLONE_ATTEMPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Test-only: how many `FICLONE` calls the copy engine issued so far.
-#[cfg(test)]
-pub(crate) fn clone_attempts() -> usize {
-    CLONE_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
+thread_local! {
+    /// Test-only: `FICLONE` probes issued by the snapshot passes of *this*
+    /// thread. A process-global counter would be polluted by other tests
+    /// taking snapshots in parallel (the lib test harness runs every test on
+    /// its own thread against the same statics), so the per-pass count is
+    /// accumulated into the caller thread's slot when a `CopySession` drops.
+    static CLONE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Test-only: reset the `FICLONE` attempt counter.
+/// Test-only: how many `FICLONE` probe calls the copy engine issued for the
+/// snapshot passes of the current thread so far.
+#[cfg(test)]
+pub(crate) fn clone_attempts() -> usize {
+    CLONE_ATTEMPTS.with(|attempts| attempts.get())
+}
+
+/// Test-only: reset the `FICLONE` attempt counter of the current thread.
 #[cfg(test)]
 pub(crate) fn reset_clone_attempts() {
-    CLONE_ATTEMPTS.store(0, std::sync::atomic::Ordering::Relaxed);
+    CLONE_ATTEMPTS.with(|attempts| attempts.set(0));
 }
 
 /// Clone-probe state shared by every `execute_copy` call of one snapshot
 /// pass, so `FICLONE` is probed only once per pass (not once per sub-plan).
 pub(crate) struct CopySession {
     clone_state: std::sync::Mutex<CloneState>,
+    #[cfg(test)]
+    probes: std::sync::atomic::AtomicUsize,
 }
 
 impl CopySession {
     pub(crate) fn new() -> Self {
         CopySession {
             clone_state: std::sync::Mutex::new(CloneState::Untried),
+            #[cfg(test)]
+            probes: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+}
+
+#[cfg(test)]
+impl Drop for CopySession {
+    fn drop(&mut self) {
+        let probes = *self.probes.get_mut();
+        CLONE_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + probes));
     }
 }
 
@@ -478,7 +498,9 @@ fn try_clone(src: &Path, target: &Path, ctx: &CopyCtx<'_>) -> Result<CloneOutcom
         }
         if *state == CloneState::Untried {
             #[cfg(test)]
-            CLONE_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ctx.session
+                .probes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         match clone_file_io(src, target) {
             Ok(()) => {

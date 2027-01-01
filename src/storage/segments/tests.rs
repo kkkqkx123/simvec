@@ -28,6 +28,7 @@ fn entries_split_slots_and_report_garbage() {
     let entries = derive_entries(
         8,
         4,
+        &[0, 4],
         |s| tomb[s],
         |index| (9 + index as u64, 8 + index as u64),
     );
@@ -51,6 +52,7 @@ fn vacuum_minimum_filters_small_segments() {
     let entries = derive_entries(
         8,
         4,
+        &[0, 4],
         |s| tomb[s],
         |index| (9 + index as u64, 8 + index as u64),
     );
@@ -66,19 +68,19 @@ fn the_appendable_tail_is_selected_only_as_the_sole_segment() {
     // A single-segment collection is all tail: it must stay eligible, or
     // a small collection could never reclaim garbage.
     let tomb = [true, true, false, false];
-    let single = derive_entries(4, 4, |s| tomb[s], |_| (5, 5));
+    let single = derive_entries(4, 4, &[0], |s| tomb[s], |_| (5, 5));
     assert_eq!(select_for_compaction(&single, 0.10, None), vec![0]);
     // With a frozen segment in front, only that one is eligible; the tail
     // keeps receiving writes.
     let tomb = [true, true, false, false, true, true, false, false];
-    let two = derive_entries(8, 4, |s| tomb[s], |_| (9, 9));
+    let two = derive_entries(8, 4, &[0, 4], |s| tomb[s], |_| (9, 9));
     assert_eq!(select_for_compaction(&two, 0.10, None), vec![0]);
 }
 
 #[test]
 fn entries_round_trip_through_the_manifest() {
     let dir = tempfile::tempdir().unwrap();
-    let entries = derive_entries(4, 4, |_| false, |_| (7, 6));
+    let entries = derive_entries(4, 4, &[0], |_| false, |_| (7, 6));
     write_with_entries(dir.path(), 3, 4, 4, &entries).unwrap();
     let loaded = read_entries(dir.path(), 3, 4, 4);
     assert_eq!(loaded, entries);
