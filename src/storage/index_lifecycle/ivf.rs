@@ -166,6 +166,7 @@ impl CollectionStore {
             self.memory_account().as_ref(),
         );
         if sample_bytes == 0 {
+            self.metrics.record_build_budget_skip();
             tracing::info!(collection = %name, "no sample budget left; skipping IVF build");
             return Ok(false);
         }
@@ -460,7 +461,8 @@ impl CollectionStore {
             self.memory_account().as_ref(),
         );
         if sample_budget == 0 {
-            self.metrics.record_build_budget_skip();
+            // Drift measurement skipped for lack of sample budget: this is
+            // not a build skip and must not inflate `build_budget_skips`.
             return 0.0;
         }
         let spherical_factor = crate::storage::build_budget::ivf_spherical_factor(metric);

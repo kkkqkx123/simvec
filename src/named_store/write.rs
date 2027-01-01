@@ -293,7 +293,7 @@ impl NamedStore {
                     let delta = if let Some(Some(point)) = inner.points.get_mut(slot as usize) {
                         if let Some(payload) = &mut point.payload {
                             for key in keys {
-                                payload.remove(key);
+                                payload.remove(key.as_str());
                             }
                         }
                         point.touch_payload()
@@ -363,7 +363,7 @@ impl NamedStore {
             let dtype = self
                 .dtype_map
                 .get(space)
-                .map_or(meta.dtype, |(dtype, _)| *dtype);
+                .map_or(crate::types::VectorDataType::F32, |(dtype, _)| *dtype);
             let count = if meta.kind == crate::types::VectorKind::Multi {
                 meta.multi_config
                     .map_or(1, |cfg| cfg.max_vectors_per_point.max(1) as u64)
@@ -493,7 +493,7 @@ impl NamedStore {
                 WalRecord::DeletePayloadKeys { point_id, keys } => {
                     if let Some(mut payload) = current_payload(point_id, &simulated_payloads) {
                         for key in keys {
-                            payload.remove(&key);
+                            payload.remove(key.as_str());
                         }
                         simulated_payloads.insert(point_id.clone(), Some(payload));
                     } else {

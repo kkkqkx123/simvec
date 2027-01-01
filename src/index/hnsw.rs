@@ -566,6 +566,14 @@ impl HnswIndex {
         self.overwrites_since_build.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Carry observed overwrite staleness across a serving repair rebuild.
+    /// A fresh full build starts from zero; an incremental repair that
+    /// absorbed pending slots keeps the metric observable so the optional
+    /// stale-ratio policy can still schedule a clean rebuild.
+    pub(crate) fn add_overwrites(&self, count: u64) {
+        self.overwrites_since_build.fetch_add(count, Ordering::Relaxed);
+    }
+
     /// Reflect inbound edges after a forward adjacency replacement. The
     /// caller has already published `new` into the forward list; this keeps
     /// the reverse sets in sync and bumps the version only once both sides

@@ -402,7 +402,7 @@ impl KindStore {
                 WalRecord::DeletePayloadKeys { point_id, keys } => {
                     if let Some(mut payload) = current_payload(point_id, &simulated_payloads) {
                         for key in keys {
-                            payload.remove(&key);
+                            payload.remove(key.as_str());
                         }
                         simulated_payloads.insert(point_id.clone(), Some(payload));
                     } else {

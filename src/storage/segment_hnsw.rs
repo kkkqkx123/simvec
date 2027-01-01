@@ -41,6 +41,12 @@ impl SegmentGraph {
     /// same serialization the heap path already relied on); the swapped-in
     /// graph is published by replacing the whole segment list, exactly like
     /// the drain path does today.
+    ///
+    /// Callers on the write/delete path must not use this: materializing a
+    /// frozen group allocates one heap node per covered slot without any
+    /// build reservation. Those paths keep the frozen serving view and leave
+    /// the slot to exact scan / a budgeted group rebuild instead.
+    #[allow(dead_code)]
     fn ensure_materialized(
         &mut self,
         metrics: &Arc<crate::metrics::Metrics>,
@@ -70,7 +76,6 @@ impl SegmentGraph {
     }
 
     /// Whether this segment still serves from the resident view.
-    #[cfg(test)]
     pub(super) fn is_resident(&self) -> bool {
         matches!(self, SegmentGraph::Resident { .. })
     }
@@ -158,42 +163,57 @@ impl SegmentGraph {
         }
     }
 
-    /// Insert a brand-new slot (growing first segment only). A resident
-    /// segment materializes first; the caller publishes the swapped list.
+    /// Bulk-add overwrite staleness when a serving repair rebuild replaces a
+    /// graph that already observed overwrites.
+    pub(super) fn add_overwrites(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        match self {
+            SegmentGraph::Resident { frozen, .. } => frozen.add_overwrites(count),
+            SegmentGraph::Materialized { index } => index.add_overwrites(count),
+        }
+    }
+
+    /// Insert a brand-new slot (growing first segment only) into an already
+    /// materialized heap graph. Returns `false` when the segment serves from
+    /// the frozen resident view: the caller must keep the slot pending /
+    /// scheduled for a budgeted group rebuild instead of materializing the
+    /// whole group on a write path.
     pub(super) fn insert_new(
         &mut self,
         slot: u32,
         vector: &[f32],
         source: &SegmentVectors<'_>,
-        metrics: &Arc<crate::metrics::Metrics>,
-    ) {
-        // A resident segment that already covers `slot` cannot take a truly
-        // new slot; count it as an overwrite instead of materializing.
-        if let Some(frozen) = self.as_resident() {
-            if (slot as usize) < frozen.node_count() {
-                frozen.note_overwrite();
-                return;
+    ) -> bool {
+        match self {
+            SegmentGraph::Resident { frozen, .. } => {
+                if (slot as usize) < frozen.node_count() {
+                    frozen.note_overwrite();
+                }
+                false
+            }
+            SegmentGraph::Materialized { index } => {
+                index.insert_with_dtype(slot, vector, source);
+                true
             }
         }
-        let Ok(index) = self.ensure_materialized(metrics) else {
-            return;
-        };
-        index.insert_with_dtype(slot, vector, source);
     }
 
-    /// Delete healing for one slot. Materializes a resident segment first;
-    /// the caller publishes the swapped list.
+    /// Delete healing for one slot on an already materialized heap graph.
+    /// A frozen resident segment is left untouched (no heap materialization
+    /// on the delete path): the tombstone filter already hides the slot and
+    /// the periodic / compaction repair rebuilds the graph under the build
+    /// budget.
     pub(super) fn heal_deleted_with_dtype(
         &mut self,
         slot: u32,
         source: &SegmentVectors<'_>,
         deleted: impl Fn(u32) -> bool,
-        metrics: &Arc<crate::metrics::Metrics>,
     ) {
-        let Ok(index) = self.ensure_materialized(metrics) else {
-            return;
-        };
-        index.heal_deleted_with_dtype(slot, source, deleted);
+        if let SegmentGraph::Materialized { index } = self {
+            index.heal_deleted_with_dtype(slot, source, deleted);
+        }
     }
 
     /// Same fan-out as the segment-graph probe, plus the summed layer-0

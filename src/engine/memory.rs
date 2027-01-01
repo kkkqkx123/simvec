@@ -89,13 +89,14 @@ impl MemoryReservation {
     pub(crate) fn commit(mut self, collection: &str, bytes: u64) {
         let mut state = self.account.state.lock();
         state.reserved = state.reserved.saturating_sub(self.delta);
-        let merged = state
-            .charges
-            .get(collection)
-            .copied()
-            .unwrap_or(0)
-            .max(bytes);
-        state.set_charge(collection, merged);
+        let old = state.charges.get(collection).copied().unwrap_or(0);
+        let merged = old.max(bytes);
+        // Only a real charge change advances the collection version: a
+        // commit that keeps the high-water mark must not invalidate a
+        // concurrent reconcile snapshot.
+        if merged != old {
+            state.set_charge(collection, merged);
+        }
         self.delta = 0;
     }
 

@@ -76,13 +76,20 @@ pub struct CollectionInfo {
     pub status: CollectionStatus,
     /// Published ANN index state, `None` while no index is published.
     pub index: Option<IndexInfo>,
-    /// Lower-bound estimate of heap-resident structures in bytes (point
-    /// directory, filter/payload indexes, posting dictionaries, named ANN
-    /// nodes and payload data), excluding mapped vector/payload files and the
-    /// WAL. Quota admission uses `maintenance_status.quota_used_bytes`
-    /// (`maintenance_status.quota_used_bytes` is the authoritative admission
-    /// estimate); `memory_bytes` is display-only and the two must not be added.
+    /// Lower-bound estimate of heap-resident structures in bytes, excluding
+    /// mapped vector/payload files, the WAL and frozen mmap HNSW views. Dense
+    /// collections report frozen id views, hot id maps, filter/payload index
+    /// structures, quantization codebook, IVF heap state and materialized
+    /// HNSW heap graphs; named/kind collections report point directory, norms,
+    /// resident payloads, payload indexes, ANN accounted bytes and posting
+    /// heap dictionaries. Display-only; never added to the quota estimate.
     pub memory_bytes: u64,
+    /// Authoritative admission estimate in bytes (the same value as
+    /// `maintenance_status.quota_used_bytes`): the conservative charge the
+    /// byte quota and the engine memory ledger compare against. Not an RSS
+    /// measurement, and not additive with `memory_bytes`.
+    #[serde(default)]
+    pub quota_used_bytes: u64,
     /// Soft byte quota mirrored from config. `None` = no soft limit.
     #[serde(default)]
     pub quota_soft_bytes: Option<u64>,

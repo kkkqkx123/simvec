@@ -143,7 +143,7 @@ impl CollectionStore {
         // could never let that pass finish.
         let permit = self.queue.begin_write();
         let enqueued = std::time::Instant::now();
-        let (completion, reservation, reserved_ids, collection) = {
+        let (completion, reservation, reserved_ids, collection, fresh, payload_bytes) = {
             let mut inner = self.inner.write();
             validate_admission_locked(&inner, ops)?;
             let fresh = ops
@@ -171,7 +171,17 @@ impl CollectionStore {
             // when the collection or engine is already over budget.
             let growth = fresh > 0 || payload_bytes > 0;
             let reservation = if growth {
-                self.check_byte_quota_locked(&inner, fresh, payload_bytes)?;
+                // Per-collection quota includes batches admitted earlier that
+                // are still in flight: their slots are not in `estimate_locked`
+                // yet, so projecting only this batch would let concurrent
+                // writers each pass the same `max_bytes` check.
+                self.check_byte_quota_locked(
+                    &inner,
+                    inner.inflight_fresh.saturating_add(fresh),
+                    inner.inflight_payload_bytes.saturating_add(payload_bytes),
+                )?;
+                // The engine ledger already accumulates every in-flight delta
+                // in `reserved`, so its reservation uses this batch alone.
                 self.reserve_engine_budget_locked(&inner, fresh, payload_bytes)?
             } else {
                 None
@@ -181,7 +191,20 @@ impl CollectionStore {
             // one critical section: together they are the log order. The
             // worker assigns LSNs and slot numbers later, in that same order.
             let completion = CommitQueue::enqueue(&self.queue, &self.self_weak, ops.to_vec())?;
-            (completion, reservation, reserved_ids, inner.meta.collection.clone())
+            // Only after the ticket is queued: every `?` above returns before
+            // the counters move, and the completion path always settles them.
+            inner.inflight_fresh = inner.inflight_fresh.saturating_add(fresh);
+            inner.inflight_payload_bytes = inner
+                .inflight_payload_bytes
+                .saturating_add(payload_bytes);
+            (
+                completion,
+                reservation,
+                reserved_ids,
+                inner.meta.collection.clone(),
+                fresh,
+                payload_bytes,
+            )
         };
         drop(permit);
         // Stall deadline: test builds may shorten it to make the cancel path
@@ -199,6 +222,12 @@ impl CollectionStore {
             Ok(()) => {
                 if let Some(reservation) = reservation {
                     reservation.commit(&collection, self.quota_used_bytes());
+                } else {
+                    // No growth reservation (delete / payload clear) still
+                    // appended WAL bytes to the admission estimate; bring the
+                    // ledger up to date now instead of waiting for the next
+                    // checkpoint/compaction.
+                    self.reconcile_engine_budget();
                 }
             }
             Err(_) => {
@@ -220,6 +249,16 @@ impl CollectionStore {
                 // whatever became durable instead of the pre-write charge.
                 self.reconcile_engine_budget();
             }
+        }
+        // The ticket settled (applied, cancelled, or failed after logging):
+        // its in-flight slot/payload reservation no longer exists. When it
+        // applied, the estimate already includes the new slots.
+        {
+            let mut inner = self.inner.write();
+            inner.inflight_fresh = inner.inflight_fresh.saturating_sub(fresh);
+            inner.inflight_payload_bytes = inner
+                .inflight_payload_bytes
+                .saturating_sub(payload_bytes);
         }
         outcome
     }
@@ -755,9 +794,14 @@ impl CollectionStore {
         let tombstones = data.tombstones.load();
         let vectors = data.vectors.snapshot();
         let dtype = data.vectors.dtype_meta();
-        let metrics = self.metrics_arc();
         let mut swapped = (**graphs).clone();
         let seg_start = swapped[position].start;
+        if swapped[position].graph.is_resident() {
+            // Frozen serving view: do not materialize a whole heap graph on
+            // the delete path. The tombstone filter hides the slot; a later
+            // budgeted repair/rebuild handles the adjacency cleanup.
+            return;
+        }
         swapped[position].graph.heal_deleted_with_dtype(
             slot - seg_start,
             &crate::index::hnsw::SegmentVectors {
@@ -767,7 +811,6 @@ impl CollectionStore {
                 dtype,
             },
             |global| tombstones.bit(global as usize),
-            &metrics,
         );
         data.hnsw_segments.store(Arc::new(swapped));
     }

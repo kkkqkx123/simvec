@@ -72,9 +72,17 @@ pub(crate) fn hnsw_node_bytes(m: usize) -> u64 {
     64u64.saturating_add((2u64.saturating_mul(m as u64)).saturating_add(1).saturating_mul(4))
 }
 
-/// Number of rayon workers a local build may run on.
-pub(crate) fn build_parallelism() -> u64 {
-    rayon::current_num_threads().max(1) as u64
+/// Workers a local HNSW build actually runs on, mirroring
+/// `HnswIndex::build_from_access`: unset/0 and 1 build sequentially (the
+/// global rayon pool or a dedicated single-thread pool); `n >= 2` spawns a
+/// dedicated pool of `min(n, live)` workers. The global rayon thread count
+/// is misleading here — a build configured with more workers than the global
+/// pool gets its own larger pool and more per-worker beam-search scratch.
+pub(crate) fn hnsw_build_workers(config: &HnswConfig, live: u64) -> u64 {
+    match config.max_indexing_threads {
+        Some(threads) if threads >= 2 => (threads as u64).min(live.max(1)).max(1),
+        _ => 1,
+    }
 }
 
 /// HNSW build: one transient heap graph for the live set plus per-worker
@@ -82,7 +90,7 @@ pub(crate) fn build_parallelism() -> u64 {
 pub(crate) fn hnsw_plan(config: &HnswConfig, live: u64) -> BuildPlan {
     let per_node = hnsw_node_bytes(config.m);
     let ef = config.ef_construct.max(config.m.saturating_mul(2)).max(1) as u64;
-    let parallel = build_parallelism()
+    let parallel = hnsw_build_workers(config, live)
         .saturating_mul(ef)
         .saturating_mul(16);
     BuildPlan {

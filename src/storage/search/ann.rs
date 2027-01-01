@@ -405,7 +405,8 @@ impl CollectionStore {
             return Ok(results);
         }
         ef = self.storage.cap_ef_search_counted(
-            (ef * 2).min(snap.hnsw_segments[0].graph.node_count().max(1)),
+            ef.saturating_mul(2)
+                .min(snap.hnsw_segments[0].graph.node_count().max(1)),
             &self.metrics,
         );
         let probe_started = profile.then(Instant::now);

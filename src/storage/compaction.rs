@@ -486,6 +486,7 @@ impl CollectionStore {
             IndexConfig::Hnsw(config) => crate::storage::build_budget::hnsw_plan(config, live),
             IndexConfig::Ivf(Some(config)) => {
                 if sample_bytes == 0 {
+                    self.metrics.record_build_budget_skip();
                     return Ok(StagedIndex {
                         ivf: Vec::new(),
                         hnsw: Vec::new(),

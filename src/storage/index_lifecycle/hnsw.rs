@@ -491,6 +491,7 @@ impl CollectionStore {
         let mut graphs = (**files.hnsw_segments.load()).clone();
         let vsnap = files.vectors.snapshot();
         let mut rebuild_starts: Vec<u32> = Vec::new();
+        let mut carried_overwrites: Vec<(u32, u64)> = Vec::new();
         let mut retained_on_failure: Vec<u32> = Vec::new();
 
         for &slot in &pending {
@@ -500,9 +501,24 @@ impl CollectionStore {
             let group = segments::hnsw_group_start(slot as u64, segment_slots);
             if group == 0 && (slot as u64) < group_slots {
                 // The first group is still growing: incremental adjacency
-                // edits keep the graph live under concurrent reads. A
-                // resident first group materializes here for the insert.
+                // edits keep a materialized heap graph live under concurrent
+                // reads. A frozen resident group is NOT materialized here: it
+                // is rebuilt through the budgeted rebuild_starts path below
+                // instead of allocating a whole heap graph outside any build
+                // reservation. Observed overwrite staleness is carried onto
+                // the repaired graph so the stale-ratio policy can still
+                // schedule a clean fresh rebuild.
                 if let Some(target) = graphs.iter_mut().find(|s| s.start == 0) {
+                    if target.graph.is_resident() {
+                        let stale = target.graph.overwrites_since_build();
+                        if stale > 0 && !carried_overwrites.iter().any(|(g, _)| *g == group) {
+                            carried_overwrites.push((group, stale));
+                        }
+                        if !rebuild_starts.contains(&group) {
+                            rebuild_starts.push(group);
+                        }
+                        continue;
+                    }
                     if let Some(vector) = Vectors::read_slot_cow(
                         &vsnap,
                         slot as u64,
@@ -513,8 +529,7 @@ impl CollectionStore {
                     .ok()
                     .flatten()
                     {
-                        let metrics = self.metrics_arc();
-                        target.graph.insert_new(
+                        if !target.graph.insert_new(
                             slot - target.start,
                             &vector,
                             &crate::index::hnsw::SegmentVectors {
@@ -523,8 +538,12 @@ impl CollectionStore {
                                 slot_base: target.start,
                                 dtype: files.vectors.dtype_meta(),
                             },
-                            &metrics,
-                        );
+                        ) {
+                            if !rebuild_starts.contains(&group) {
+                                rebuild_starts.push(group);
+                            }
+                            continue;
+                        }
                     }
                     target.end = target.end.max(slot + 1);
                     continue;
@@ -591,6 +610,9 @@ impl CollectionStore {
                     // covers, including stale partial ranges left over from
                     // an earlier tail era; the loader only ever opens one
                     // graph per group frame.
+                    if let Some((_, stale)) = carried_overwrites.iter().find(|(g, _)| *g == start) {
+                        segment.graph.add_overwrites(*stale);
+                    }
                     graphs.retain(|s| s.end <= start || s.start >= end);
                     graphs.push(segment);
                 }

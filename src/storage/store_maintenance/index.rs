@@ -112,7 +112,6 @@ impl CollectionStore {
                     .filter(|slot| tombstones.bit(*slot as usize))
                     .count();
                 if dead > 0 {
-                    let metrics = self.metrics_arc();
                     let dtype = data.vectors.dtype_meta();
                     for slot in member.start..member.end {
                         if tombstones.bit(slot as usize) {
@@ -125,7 +124,6 @@ impl CollectionStore {
                                     dtype,
                                 },
                                 |global| tombstones.bit(global as usize),
-                                &metrics,
                             );
                         }
                     }
@@ -166,7 +164,6 @@ impl CollectionStore {
                 }
             } else if dead > 0 {
                 let mut segment = segment;
-                let metrics = self.metrics_arc();
                 let dtype = data.vectors.dtype_meta();
                 for slot in segment.start..segment.end {
                     if tombstones.bit(slot as usize) {
@@ -179,7 +176,6 @@ impl CollectionStore {
                                 dtype,
                             },
                             |global| tombstones.bit(global as usize),
-                            &metrics,
                         );
                     }
                 }
@@ -237,6 +233,7 @@ impl CollectionStore {
         );
         let needs_sample = !matches!(qc.quant_type, crate::types::QuantizationType::Binary { .. });
         if needs_sample && sample_bytes == 0 {
+            self.metrics.record_build_budget_skip();
             tracing::info!(
                 collection = %self.inner.read().meta.collection.clone(),
                 "no sample budget left; skipping quantization build"

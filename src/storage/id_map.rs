@@ -50,6 +50,16 @@ impl<V: Copy> IdMap<V> {
         self.uuid.clear();
     }
 
+    /// Approximate heap bytes of the map's backing tables (keys/values and
+    /// hashbrown control bytes; owned uuid string bytes are not included).
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        let numeric = (self.numeric.capacity() as u64)
+            .saturating_mul(std::mem::size_of::<(u64, V)>() as u64 + 1);
+        let uuid = (self.uuid.capacity() as u64)
+            .saturating_mul(std::mem::size_of::<(String, V)>() as u64 + 1);
+        numeric.saturating_add(uuid)
+    }
+
     /// Bulk-reserve `additional` entries once per batch so a growing map
     /// does not rehash once per point while ingesting sequentially.
     pub(crate) fn reserve(&mut self, additional: usize) {

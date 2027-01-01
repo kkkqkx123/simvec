@@ -224,10 +224,12 @@ impl CollectionStore {
                 if slot == covered && (slot as u64) < segment_slots as u64 {
                     let vsnap = files.vectors.snapshot();
                     let dtype = files.vectors.dtype_meta();
-                    let metrics = self.metrics_arc();
                     let mut graphs = (**segmented).clone();
                     if let Some(target) = graphs.iter_mut().find(|s| s.start == 0) {
-                        target.graph.insert_new(
+                        // A frozen resident group is never materialized on
+                        // the write path: the slot stays pending (exact scan)
+                        // until a budgeted drain/build rebuilds the group.
+                        if target.graph.insert_new(
                             slot - target.start,
                             vector,
                             &crate::index::hnsw::SegmentVectors {
@@ -236,10 +238,10 @@ impl CollectionStore {
                                 slot_base: target.start,
                                 dtype,
                             },
-                            &metrics,
-                        );
-                        target.end = slot + 1;
-                        files.hnsw_segments.store(Arc::new(graphs));
+                        ) {
+                            target.end = slot + 1;
+                            files.hnsw_segments.store(Arc::new(graphs));
+                        }
                     }
                 }
             }

@@ -111,6 +111,7 @@ impl MemoryEngine {
                 },
                 index: None,
                 memory_bytes: used,
+                quota_used_bytes: used,
                 quota_soft_bytes: c.config.soft_bytes,
                 quota_hard_bytes: c.config.max_bytes,
                 quota_soft_exceeded: soft_hit,

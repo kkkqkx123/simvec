@@ -62,21 +62,34 @@ impl CollectionStore {
         // (1 bit/slot, rounded up to whole bytes), both full-width per
         // present segment.
         total += physical_slots * 8 + physical_slots.div_ceil(8);
-        // HNSW graph: Arc node per allocated slot of a present segment plus
-        // per-layer adjacency up to 2*m.
+        // HNSW graph: Arc node per allocated slot actually covered by a
+        // published graph plus per-layer adjacency up to 2*m. A collection
+        // configured for HNSW but still exact-scanning (never built, skipped
+        // under a tight build budget, or after drop_index) owns no graph
+        // bytes and must not be charged for them: otherwise a tight
+        // build budget keeps rejecting the very build that would create it.
         if let IndexConfig::Hnsw(hnsw) = &meta.index {
+            let covered: u64 = data
+                .hnsw_segments
+                .load()
+                .iter()
+                .map(|segment| segment.end as u64)
+                .max()
+                .unwrap_or(0);
             let per_node = 64 + (2 * hnsw.m as u64 + 1) * 4;
-            total += allocated_existing * per_node;
+            total += allocated_existing.min(covered) * per_node;
         }
         // Quantized codes: derived file plus in-memory codebook for Product.
+        // Charged only once the quant store exists (a configured but not yet
+        // built quantization owns no code file yet).
         if let Some(qc) = meta.quantization_config.as_ref() {
-            total += meta.slot_capacity * qc.quant_bytes_per_vector(meta.vector_size) as u64;
             if let Some(q) = data.quant.read().as_ref() {
+                total += meta.slot_capacity * qc.quant_bytes_per_vector(meta.vector_size) as u64;
                 let snap = q.meta_snapshot();
                 if let Some(cb) = snap.codebook.as_ref() {
                     total += cb.len() as u64 * 4;
                 }
-            };
+            }
         }
         // IVF lists/centroids are resident heap state owned by the segment
         // index, not covered by the vector-file terms above.
@@ -107,16 +120,24 @@ impl CollectionStore {
     }
 
     /// Lower-bound estimate of heap structures held resident for this
-    /// collection: frozen id views, filter bitmaps, payload index
-    /// structures and any in-memory quantization codebook. Mmap pages and
-    /// the OS page cache are deliberately excluded, so this complements
-    /// rather than replaces the admission estimate.
+    /// collection: frozen id views, hot-tail id maps, filter bitmaps,
+    /// payload index structures, in-memory quantization codebook, IVF heap
+    /// state and only *materialized* HNSW heap graphs. Mmap-backed serving
+    /// views (frozen HNSW segments) and the OS page cache are deliberately
+    /// excluded, so this complements rather than replaces the admission
+    /// estimate.
     pub fn resident_bytes(&self) -> u64 {
         let inner = self.inner.read();
         let cold: usize = inner.cold.iter().map(|view| view.memory_bytes()).sum();
         let mut total = cold as u64;
         total = total.saturating_add(inner.filter_bitmap.allocated_bytes() as u64);
         total = total.saturating_add(inner.payload_indexes.estimated_bytes());
+        // Hot tail directory (reverse id->slot, versions, reserved ids).
+        total = total
+            .saturating_add(inner.reverse.heap_bytes())
+            .saturating_add(inner.versions.heap_bytes())
+            .saturating_add(inner.reserved.heap_bytes());
+        drop(inner);
         let data = self.data_arc();
         if let Some(q) = data.quant.read().as_ref() {
             if let Some(codebook) = q.meta_snapshot().codebook.as_ref() {
@@ -130,16 +151,22 @@ impl CollectionStore {
             .map(|segment| segment.index.memory_bytes())
             .sum();
         total = total.saturating_add(ivf_bytes);
+        // Only materialized (heap) graphs count; frozen segments serve from
+        // an mmap-backed resident view with no heap nodes.
         let hnsw_bytes: u64 = data
             .hnsw_segments
             .load()
             .iter()
+            .filter(|segment| !segment.graph.is_resident())
             .map(|segment| {
                 let per_node = 64 + (2 * segment.graph.m() as u64 + 1) * 4;
                 segment.graph.node_count() as u64 * per_node
             })
             .sum();
         total = total.saturating_add(hnsw_bytes);
+        // Pending HNSW slots queued for exact scan.
+        let pending_capacity = self.pending.lock().capacity() as u64;
+        total = total.saturating_add(pending_capacity.saturating_mul(4));
         total
     }
 
@@ -271,15 +298,31 @@ impl CollectionStore {
                 .saturating_sub(meta.slot_capacity.div_ceil(8)),
         );
         if let Some(qc) = meta.quantization_config.as_ref() {
+            if data.quant.read().is_some() {
+                extra = extra.saturating_add(
+                    capacity_growth.saturating_mul(qc.quant_bytes_per_vector(dim) as u64),
+                );
+            }
+        }
+        // Payload field indexes only resize when the slot address space
+        // actually grows (`ensure_capacity` calls `resize(new_capacity)`).
+        // A write that fits the existing capacity must not be charged the
+        // latent gap between the live-sized structure and `slot_capacity`.
+        if capacity_growth > 0 {
             extra = extra.saturating_add(
-                capacity_growth.saturating_mul(qc.quant_bytes_per_vector(dim) as u64),
+                inner
+                    .payload_indexes
+                    .estimated_bytes_at_capacity(projected_capacity)
+                    .saturating_sub(inner.payload_indexes.estimated_bytes()),
             );
         }
         // Per allocated slot terms: payload pointer table plus HNSW nodes.
         extra = extra.saturating_add(fresh.saturating_mul(12));
         if let IndexConfig::Hnsw(hnsw) = &meta.index {
-            let per_node = 64 + (2 * hnsw.m as u64 + 1) * 4;
-            extra = extra.saturating_add(fresh.saturating_mul(per_node));
+            if !data.hnsw_segments.load().is_empty() {
+                let per_node = 64 + (2 * hnsw.m as u64 + 1) * 4;
+                extra = extra.saturating_add(fresh.saturating_mul(per_node));
+            }
         }
         // Payload data pages grow stepwise; charge the page boundary delta in
         // addition to the raw payload bytes supplied by the caller.
@@ -350,25 +393,14 @@ impl CollectionStore {
         if needed_slots <= inner.meta.slot_capacity {
             return Ok(());
         }
-        if inner.meta.max_bytes.is_some() || inner.meta.soft_bytes.is_some() {
-            let growth = needed_slots.saturating_sub(inner.meta.slot_capacity);
-            let projected = self.quota_projection_locked(inner, growth, 0);
-            if let Some(soft) = inner.meta.soft_bytes {
-                if projected > soft {
-                    self.metrics.record_quota_soft_hit();
-                }
-            }
-            if let Some(hard) = inner.meta.max_bytes {
-                if projected > hard {
-                    self.metrics.record_quota_hard_reject();
-                    return Err(VectorSearchError::InsufficientSpace {
-                        operation: format!("grow {}", inner.meta.collection),
-                        needed: projected,
-                        available: hard,
-                    });
-                }
-            }
-        }
+        // Quota admission happened before the WAL append (`apply_txn`), which
+        // is the only place a byte quota rejection may return a definite
+        // error. This function runs on the apply path (and on replay) after
+        // the record is durable: rejecting here would turn a clean quota
+        // decision into a poisoned commit queue / U-class uncertain outcome.
+        // `needed_slots` is also an address-space high-water, not a fresh
+        // slot count, so it must never be fed to the admission projection.
+        //
         // Bulk inserts arrive in segment-sized batches, so growing exactly to
         // `needed_slots` would grow and checkpoint on every batch: each growth
         // checkpoints every payload segment, which is O(segments) fsyncs per

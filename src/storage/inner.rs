@@ -74,6 +74,17 @@ pub(crate) struct StoreInner {
     /// state the log already produced, so an upsert of a known id writes back
     /// into its own slot instead of appending a new one.
     pub(super) replaying: bool,
+    /// Fresh slots admitted but not yet applied (or definitively settled).
+    /// Dense `apply_txn` adds the batch's upsert count here and clears it
+    /// after the queued ticket settles. Per-collection byte quota admission
+    /// projects over `next_slot + inflight_fresh + fresh` so concurrent
+    /// writers cannot each pass against the same applied state and jointly
+    /// overshoot `max_bytes` (the engine ledger already reserves per-batch
+    /// deltas on its own).
+    pub(super) inflight_fresh: u64,
+    /// Upsert/set-payload bytes admitted but not yet applied; same purpose as
+    /// [`Self::inflight_fresh`] for the payload projection term.
+    pub(super) inflight_payload_bytes: u64,
 }
 
 impl StoreInner {

@@ -709,16 +709,12 @@ fn test_sparse_quota_estimate_charges_present_segments_only() {
     let sparse_wal = store.wal.appended_bytes();
 
     // dim 4 f32 -> stride 16; one payload page before and after; default HNSW
-    // (m = 16 -> 64 + (2m+1)*4 = 196 B/node); no quantization. Compaction
-    // drops segment 0 (hole) and the empty trailing segment 12: physical slots
-    // 16 -> 8 (vectors 8*16, keys 8*8, tombstone bytes 2 -> 1), allocated
-    // existing slots 12 -> 8 (pointer table 4*12, HNSW nodes 4*196).
-    let per_node = match &meta.index {
-        crate::types::IndexConfig::Hnsw(hnsw) => 64 + (2 * hnsw.m as u64 + 1) * 4,
-        _ => 0,
-    };
-    assert!(per_node > 0, "the default config must carry an HNSW graph");
-    let reclaimed: i64 = 8 * 16 + 4 * 12 + 8 * 8 + 1 + 4 * per_node as i64;
+    // is configured but has no published graph yet, so it owns no node bytes
+    // (a configured-but-unbuilt index must not be charged); no quantization.
+    // Compaction drops segment 0 (hole) and the empty trailing segment 12:
+    // physical slots 16 -> 8 (vectors 8*16, keys 8*8, tombstone bytes 2 -> 1),
+    // allocated existing slots 12 -> 8 (pointer table 4*12).
+    let reclaimed: i64 = 8 * 16 + 4 * 12 + 8 * 8 + 1;
     assert_eq!(
         (dense_est as i64 - sparse_est as i64) - (dense_wal as i64 - sparse_wal as i64),
         reclaimed,
@@ -755,7 +751,6 @@ fn test_sparse_quota_estimate_charges_present_segments_only() {
             + pages
             + physical * 8
             + physical.div_ceil(8)
-            + covered * per_node
             + aux
             + store.wal.appended_bytes()
     };

@@ -149,6 +149,10 @@ impl FrozenHnsw {
         self.overwrites_since_build.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn add_overwrites(&self, count: u64) {
+        self.overwrites_since_build.fetch_add(count, Ordering::Relaxed);
+    }
+
     pub(crate) fn stale_ratio(&self) -> f64 {
         let base = self.built_at_live_count.load(Ordering::Relaxed).max(1) as f64;
         self.overwrites_since_build.load(Ordering::Relaxed) as f64 / base

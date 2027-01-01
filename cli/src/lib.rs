@@ -469,10 +469,26 @@ fn require_value(
 }
 
 fn parse_storage(raw: &str) -> std::result::Result<StorageConfig, CliError> {
-    serde_json::from_str(raw).map_err(|err| {
-        CliError::usage(format!(
-            "--storage: invalid StorageConfig JSON: {err}; every field is required unless it \
-             has a default"
-        ))
-    })
+    let invalid = |err: String| CliError::usage(format!("--storage: invalid StorageConfig JSON: {err}"));
+    let patch: serde_json::Value = serde_json::from_str(raw).map_err(|err| invalid(err.to_string()))?;
+    let patch = patch
+        .as_object()
+        .ok_or_else(|| invalid("storage JSON must be an object".to_string()))?;
+    // Partial JSON is merged over defaults, matching the C ABI
+    // `simvec_open_with_storage_json` contract; unknown keys are rejected so
+    // a typo cannot silently drop an intended limit.
+    let mut merged =
+        serde_json::to_value(StorageConfig::default()).map_err(|err| invalid(err.to_string()))?;
+    {
+        let object = merged
+            .as_object_mut()
+            .expect("StorageConfig serializes to an object");
+        for (key, value) in patch {
+            if !object.contains_key(key) {
+                return Err(invalid(format!("unknown StorageConfig field '{key}'")));
+            }
+            object.insert(key.clone(), value.clone());
+        }
+    }
+    serde_json::from_value(merged).map_err(|err| invalid(err.to_string()))
 }

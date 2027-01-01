@@ -417,6 +417,25 @@ impl PayloadIndexManager {
         total
     }
 
+    /// Estimated bytes if the slot capacity grew to `capacity` (the live mask
+    /// and per-field structures are sized from capacity). Used by the dense
+    /// admission projection for growth it cannot observe yet.
+    pub(crate) fn estimated_bytes_at_capacity(&self, capacity: u64) -> u64 {
+        let cap = self.capacity.max(capacity.min(usize::MAX as u64) as usize) as u64;
+        let mut total = (self.live_mask.len() as u64).max(cap).div_ceil(8);
+        for m in self.indexes.values() {
+            let per_slot = match m.schema {
+                PayloadSchemaType::Bool => 4,
+                PayloadSchemaType::Integer | PayloadSchemaType::Float => 24,
+                PayloadSchemaType::Datetime | PayloadSchemaType::Geo => 24,
+                PayloadSchemaType::Uuid | PayloadSchemaType::Text => 48,
+                PayloadSchemaType::Keyword => 48,
+            };
+            total = total.saturating_add(cap.saturating_mul(per_slot));
+        }
+        total
+    }
+
     /// All persisted definitions, ordered by field name.
     pub(crate) fn defs(&self) -> Vec<PayloadIndexDef> {
         self.indexes
