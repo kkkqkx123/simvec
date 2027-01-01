@@ -367,3 +367,246 @@ fn standalone_store_enforces_its_configured_engine_budget() {
         Err(VectorSearchError::InsufficientSpace { .. })
     ));
 }
+
+#[test]
+fn promote_and_restore_rebind_the_engine_ledger_without_stale_charges() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LocalVectorEngine::open(dir.path()).unwrap();
+    let cfg = CollectionConfig::new(DIM, DistanceMetric::Cosine);
+    engine.create_collection("live", &cfg).unwrap();
+    engine.upsert_batch("live", &pts(0..20)).unwrap();
+    engine.create_collection("live.rebuild-2", &cfg).unwrap();
+    engine
+        .upsert_batch("live.rebuild-2", &pts(100..130))
+        .unwrap();
+    engine.create_collection("other", &cfg).unwrap();
+    engine.upsert_batch("other", &pts(200..204)).unwrap();
+    let live_est = engine.maintenance_status("live").unwrap().quota_used_bytes;
+    let temp_est = engine
+        .maintenance_status("live.rebuild-2")
+        .unwrap()
+        .quota_used_bytes;
+    let other_est = engine.maintenance_status("other").unwrap().quota_used_bytes;
+    assert!(temp_est > live_est);
+    drop(engine);
+
+    // Budget fits the promoted (temp) data plus `other`, with little slack:
+    // stale live/temp charges or a second hidden backup charge would trip it.
+    let storage = StorageConfig {
+        memory_budget_bytes: Some(temp_est + other_est + 256),
+        ..StorageConfig::default()
+    };
+    let engine = LocalVectorEngine::open_with_storage(dir.path(), storage.clone()).unwrap();
+    assert!(!engine.process_metrics().memory_over_budget);
+    engine
+        .promote_temp_collection("live", "live.rebuild-2", ".old-2")
+        .unwrap();
+
+    let live_q = engine.maintenance_status("live").unwrap().quota_used_bytes;
+    let other_q = engine.maintenance_status("other").unwrap().quota_used_bytes;
+    let metrics = engine.process_metrics();
+    assert_eq!(metrics.memory_used_bytes, live_q + other_q);
+    assert!(!metrics.memory_over_budget);
+    // The promoted live handle must be bound to the engine account: a growth
+    // that fits only its own data but not engine-wide headroom is rejected.
+    assert!(matches!(
+        engine.upsert_batch("live", &pts(500..1500)),
+        Err(VectorSearchError::InsufficientSpace { .. })
+    ));
+
+    // The serving identity rebinding persists across a reopen.
+    drop(engine);
+    let engine = LocalVectorEngine::open_with_storage(dir.path(), storage).unwrap();
+    let live_q = engine.maintenance_status("live").unwrap().quota_used_bytes;
+    let other_q = engine.maintenance_status("other").unwrap().quota_used_bytes;
+    assert_eq!(engine.process_metrics().memory_used_bytes, live_q + other_q);
+    assert!(!engine.process_metrics().memory_over_budget);
+    assert!(matches!(
+        engine.upsert_batch("live", &pts(500..1500)),
+        Err(VectorSearchError::InsufficientSpace { .. })
+    ));
+
+    let restored = engine.restore_promote_backup("live").unwrap();
+    assert_eq!(restored, "live.old-2");
+    let restored_q = engine.maintenance_status("live").unwrap().quota_used_bytes;
+    let other_q = engine.maintenance_status("other").unwrap().quota_used_bytes;
+    assert_eq!(
+        engine.process_metrics().memory_used_bytes,
+        restored_q + other_q
+    );
+    assert!(!engine.process_metrics().memory_over_budget);
+
+    engine.delete_collection("live").unwrap();
+    let other_q = engine.maintenance_status("other").unwrap().quota_used_bytes;
+    assert_eq!(engine.process_metrics().memory_used_bytes, other_q);
+}
+
+#[test]
+fn payload_replacement_shrinking_or_equal_is_admitted_over_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LocalVectorEngine::open(dir.path()).unwrap();
+    let big = "x".repeat(4096);
+    let dense_point = VectorPoint::new(0, unit(0)).with_payload_kv("k", serde_json::json!(big));
+    engine
+        .create_collection("d", &CollectionConfig::new(DIM, DistanceMetric::Cosine))
+        .unwrap();
+    engine.upsert("d", dense_point).unwrap();
+
+    let named_point = VectorPoint::with_named(0, "v", VectorData::dense(unit(0)))
+        .with_payload_kv("k", serde_json::json!(big));
+    engine.create_collection("n", &named_config()).unwrap();
+    engine.upsert("n", named_point).unwrap();
+
+    let kind_point = VectorPoint::with_data(0, VectorData::sparse(vec![1], vec![1.0]))
+        .with_payload_kv("k", serde_json::json!(big));
+    engine
+        .create_collection("k", &CollectionConfig::with_sparse(DistanceMetric::Dot))
+        .unwrap();
+    engine.upsert("k", kind_point).unwrap();
+    drop(engine);
+
+    let storage = StorageConfig {
+        memory_budget_bytes: Some(1),
+        ..StorageConfig::default()
+    };
+    let engine = LocalVectorEngine::open_with_storage(dir.path(), storage).unwrap();
+    assert!(engine.process_metrics().memory_over_budget);
+    for collection in ["d", "n", "k"] {
+        let equal: Payload = [("k".to_string(), serde_json::json!("y".repeat(4096)))]
+            .into_iter()
+            .collect();
+        engine
+            .set_payload(collection, &PointId::Num(0), equal)
+            .unwrap_or_else(|e| panic!("equal replacement on {collection}: {e}"));
+        let smaller: Payload = [("k".to_string(), serde_json::json!("z"))]
+            .into_iter()
+            .collect();
+        engine
+            .set_payload(collection, &PointId::Num(0), smaller)
+            .unwrap_or_else(|e| panic!("smaller replacement on {collection}: {e}"));
+        let got = engine.get(collection, &PointId::Num(0)).unwrap().unwrap();
+        assert_eq!(
+            got.payload.as_ref().unwrap().get("k"),
+            Some(&serde_json::json!("z"))
+        );
+        // Equal-size field merge is not growth; growing a field is.
+        engine
+            .set_payload_field(
+                collection,
+                &PointId::Num(0),
+                "k".to_string(),
+                serde_json::json!("z"),
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.set_payload_field(
+                collection,
+                &PointId::Num(0),
+                "k".to_string(),
+                serde_json::json!("zz"),
+            ),
+            Err(VectorSearchError::InsufficientSpace { .. })
+        ));
+        // Genuine growth must still be rejected while over budget.
+        let grown: Payload = [("k".to_string(), serde_json::json!("w".repeat(4096)))]
+            .into_iter()
+            .collect();
+        assert!(matches!(
+            engine.set_payload(collection, &PointId::Num(0), grown),
+            Err(VectorSearchError::InsufficientSpace { .. })
+        ));
+    }
+}
+
+#[test]
+fn dense_batch_merged_payload_cap_is_reported_as_invalid_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = StorageConfig {
+        max_payload_bytes: Some(16),
+        ..StorageConfig::default()
+    };
+    let engine = LocalVectorEngine::open_with_storage(dir.path(), storage).unwrap();
+    engine
+        .create_collection("c", &CollectionConfig::new(DIM, DistanceMetric::Cosine))
+        .unwrap();
+    engine
+        .upsert(
+            "c",
+            VectorPoint::new(0, unit(0)).with_payload_kv("a", serde_json::json!("b")),
+        )
+        .unwrap();
+    let fields: Payload = [
+        ("x".to_string(), serde_json::json!("1234567")),
+        ("y".to_string(), serde_json::json!("1234567")),
+    ]
+    .into_iter()
+    .collect();
+    let err = engine
+        .set_payload_fields("c", &PointId::Num(0), fields)
+        .unwrap_err();
+    assert!(
+        matches!(err, VectorSearchError::InvalidConfig(_)),
+        "merged payload cap must stay InvalidConfig, got {err:?}"
+    );
+    assert!(err.to_string().contains("max_payload_bytes"));
+    let got = engine.get("c", &PointId::Num(0)).unwrap().unwrap();
+    assert_eq!(
+        got.payload.as_ref().unwrap().get("a"),
+        Some(&serde_json::json!("b"))
+    );
+    assert!(got.payload.as_ref().unwrap().get("x").is_none());
+}
+
+#[test]
+fn named_fused_search_checks_only_the_external_query_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = StorageConfig {
+        max_query_limit: Some(4),
+        ..StorageConfig::default()
+    };
+    let engine = LocalVectorEngine::open_with_storage(dir.path(), storage).unwrap();
+    let spaces = BTreeMap::from([
+        (
+            "v1".to_string(),
+            VectorSpaceConfig::dense(DIM, DistanceMetric::Cosine),
+        ),
+        (
+            "v2".to_string(),
+            VectorSpaceConfig::dense(DIM, DistanceMetric::Cosine),
+        ),
+    ]);
+    engine
+        .create_collection("c", &CollectionConfig::with_named(spaces))
+        .unwrap();
+    let points: Vec<VectorPoint> = (0..10)
+        .map(|i| {
+            VectorPoint::with_named(i, "v1", VectorData::dense(unit(i)))
+                .with_named_vector("v2", VectorData::dense(unit(i + 1)))
+        })
+        .collect();
+    engine.upsert_batch("c", &points).unwrap();
+
+    // Outer window 3 <= cap 4: the internal fusion budget (4 * 3 = 12) must
+    // not trip the caller-facing window validation.
+    let fused = SearchQuery::with_named("v1", VectorData::dense(unit(0)), 3)
+        .with_named_vector("v2", VectorData::dense(unit(1)));
+    assert_eq!(engine.search("c", &fused).unwrap().len(), 3);
+    // Outer window still obeys the cap.
+    assert!(matches!(
+        engine.search(
+            "c",
+            &SearchQuery::with_named("v1", VectorData::dense(unit(0)), 5)
+                .with_named_vector("v2", VectorData::dense(unit(1)))
+        ),
+        Err(VectorSearchError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        engine.search(
+            "c",
+            &SearchQuery::with_named("v1", VectorData::dense(unit(0)), 3)
+                .with_named_vector("v2", VectorData::dense(unit(1)))
+                .with_offset(2)
+        ),
+        Err(VectorSearchError::InvalidConfig(_))
+    ));
+}

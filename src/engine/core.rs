@@ -510,6 +510,7 @@ impl LocalVectorEngine {
     pub(super) fn wait_for_collection_jobs(&self, name: &str) {
         let keys = [
             name.to_string(),
+            format!("build:{name}"),
             format!("compact:{name}"),
             format!("checkpoint:{name}"),
             format!("drain:{name}"),

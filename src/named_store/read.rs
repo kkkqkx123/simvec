@@ -114,7 +114,7 @@ impl NamedStore {
             .ann
             .load()
             .values()
-            .map(|space| space.accounted_bytes())
+            .map(|space| space.resident_bytes())
             .sum();
         vectors
             .saturating_add(postings)
@@ -371,9 +371,10 @@ impl NamedStore {
 
     /// Lower-bound estimate of heap structures held resident: the point
     /// directory, norm caches, heap posting dictionaries/pending window,
-    /// live payload bytes, payload field indexes and named ANN/quant
-    /// structures. Mapped vector blobs/arenas and posting bucket files are
-    /// deliberately excluded (they are counted by `quota_used_bytes`).
+    /// live payload bytes, payload field indexes, named ANN graphs and the
+    /// quantization codebook. Mapped vector blobs/arenas, posting bucket
+    /// files and quant code files are deliberately excluded (they are counted
+    /// by `quota_used_bytes`).
     pub fn memory_bytes(&self) -> u64 {
         let inner = self.inner.lock();
         let directory = inner.points.capacity() as u64

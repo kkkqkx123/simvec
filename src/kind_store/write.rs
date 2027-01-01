@@ -50,6 +50,97 @@ fn sparse_projection_bytes(vectors: &BTreeMap<String, VectorData>) -> u64 {
     })
 }
 
+
+fn payload_serialized_len(payload: Option<&Payload>) -> u64 {
+    payload.map_or(0, |payload| {
+        serde_json::to_vec(payload)
+            .map(|bytes| bytes.len() as u64)
+            .unwrap_or(0)
+    })
+}
+
+/// Current payload for one id while simulating a batch's earlier records.
+fn simulated_current_payload(
+    inner: &Inner,
+    simulated: &HashMap<String, Option<Payload>>,
+    id: &str,
+) -> Option<Payload> {
+    if let Some(payload) = simulated.get(id) {
+        return payload.clone();
+    }
+    inner
+        .reverse
+        .get_str(id)
+        .and_then(|slot| inner.points.get(slot as usize))
+        .and_then(|point| point.as_ref())
+        .and_then(|point| point.payload.clone())
+}
+
+/// Net positive payload growth for a record batch. Upsert payloads are
+/// charged in full (a new slot is allocated); whole-payload and field
+/// replacements are charged only by their positive delta, so replacing a
+/// payload with a smaller or equal one is not growth and stays admissible
+/// even when the collection or engine is already over budget.
+fn payload_growth_projection(inner: &Inner, records: &[WalRecord]) -> u64 {
+    let mut simulated: HashMap<String, Option<Payload>> = HashMap::new();
+    let mut growth = 0u64;
+    for record in records {
+        match record {
+            WalRecord::UpsertVectors { id, payload, .. } => {
+                let parsed = payload
+                    .as_deref()
+                    .and_then(|json| serde_json::from_str::<Payload>(json).ok());
+                growth = growth.saturating_add(payload.as_ref().map_or(0, |s| s.len() as u64));
+                simulated.insert(id.clone(), parsed);
+            }
+            WalRecord::SetPayload { point_id, payload } => {
+                let parsed = payload
+                    .as_deref()
+                    .and_then(|json| serde_json::from_str::<Payload>(json).ok());
+                let old = simulated_current_payload(inner, &simulated, point_id);
+                let old_len = payload_serialized_len(old.as_ref());
+                let new_len = payload_serialized_len(parsed.as_ref());
+                growth = growth.saturating_add(new_len.saturating_sub(old_len));
+                simulated.insert(point_id.clone(), parsed);
+            }
+            WalRecord::SetPayloadField {
+                point_id,
+                key,
+                value,
+            } => {
+                let old = simulated_current_payload(inner, &simulated, point_id);
+                let old_len = payload_serialized_len(old.as_ref());
+                if let Some(parsed_value) = serde_json::from_str::<serde_json::Value>(value).ok() {
+                    let mut payload = old.unwrap_or_default();
+                    payload.insert(key.clone(), parsed_value);
+                    let new_len = payload_serialized_len(Some(&payload));
+                    growth = growth.saturating_add(new_len.saturating_sub(old_len));
+                    simulated.insert(point_id.clone(), Some(payload));
+                }
+            }
+            WalRecord::DeletePayloadKeys { point_id, keys } => {
+                let mut payload = simulated_current_payload(inner, &simulated, point_id);
+                if let Some(payload) = payload.as_mut() {
+                    for key in keys {
+                        payload.remove(key.as_str());
+                    }
+                }
+                simulated.insert(point_id.clone(), payload);
+            }
+            WalRecord::Delete { point_id } => {
+                simulated.insert(point_id.clone(), None);
+            }
+            WalRecord::DeleteBatch { point_ids } => {
+                for point_id in point_ids {
+                    simulated.insert(point_id.clone(), None);
+                }
+            }
+            _ => {}
+        }
+    }
+    growth
+}
+
 impl KindStore {
     /// WAL-backed upsert of a batch of points.
     pub fn upsert_batch(&self, points: &[VectorPoint]) -> Result<()> {
@@ -166,19 +257,13 @@ impl KindStore {
         let projected_add: u64 = records
             .iter()
             .map(|record| match record {
-                WalRecord::UpsertVectors {
-                    vectors, payload, ..
-                } => self
+                WalRecord::UpsertVectors { vectors, .. } => self
                     .quota_per_point_bytes()
-                    .saturating_add(sparse_projection_bytes(vectors))
-                    .saturating_add(payload.as_ref().map_or(0, |s| s.len() as u64)),
-                WalRecord::SetPayload { payload, .. } => {
-                    payload.as_ref().map_or(0, |s| s.len() as u64)
-                }
-                WalRecord::SetPayloadField { value, .. } => value.len() as u64,
+                    .saturating_add(sparse_projection_bytes(vectors)),
                 _ => 0,
             })
-            .sum();
+            .sum::<u64>()
+            .saturating_add(payload_growth_projection(inner, &records));
         let memory_reservation = if projected_add > 0 {
             let projected = self.quota_used_bytes().saturating_add(projected_add);
             self.reserve_engine_budget(projected)?
@@ -430,17 +515,11 @@ impl KindStore {
         let extra_bytes: u64 = records
             .iter()
             .map(|r| match r {
-                WalRecord::UpsertVectors {
-                    vectors, payload, ..
-                } => sparse_projection_bytes(vectors)
-                    .saturating_add(payload.as_ref().map_or(0, |s| s.len() as u64)),
-                WalRecord::SetPayload { payload, .. } => {
-                    payload.as_ref().map_or(0, |s| s.len() as u64)
-                }
-                WalRecord::SetPayloadField { value, .. } => value.len() as u64,
+                WalRecord::UpsertVectors { vectors, .. } => sparse_projection_bytes(vectors),
                 _ => 0,
             })
-            .sum();
+            .sum::<u64>()
+            .saturating_add(payload_growth_projection(inner, records));
         if fresh > 0 || extra_bytes > 0 {
             self.check_byte_quota(fresh, extra_bytes)?;
         }

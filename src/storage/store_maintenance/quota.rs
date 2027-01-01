@@ -194,6 +194,20 @@ impl CollectionStore {
         *self.memory_account.write() = Some(account);
     }
 
+    /// Rebind the persisted collection identity after a directory was renamed
+    /// into a serving name (promote/restore). Ledger charges and reservations
+    /// are keyed by this identity, so it must match the engine's collection
+    /// name; the update is persisted so a reopen uses the same key.
+    pub(crate) fn bind_serving_name(&self, name: &str) -> Result<()> {
+        let mut inner = self.inner.write();
+        if inner.meta.collection == name {
+            return Ok(());
+        }
+        inner.meta.collection = name.to_string();
+        inner.meta.save(&self.data_dir())?;
+        Ok(())
+    }
+
     pub(crate) fn memory_account(
         &self,
     ) -> Option<Arc<crate::engine::memory::MemoryAccount>> {

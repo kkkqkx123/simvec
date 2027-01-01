@@ -30,10 +30,17 @@ impl LocalVectorEngine {
         let backup_dir = self.root_dir.join(&backup_name);
         let live_store = self.stores.write().remove(live);
         let temp_store = self.stores.write().remove(temp);
-        let _ = temp_store;
+        // Both unloaded handles leave the engine ledger immediately. The
+        // replacement live handle is registered under `live` below (or in
+        // the error path); the temp name never survives a promote.
+        self.memory_account.unregister(live);
+        self.memory_account.unregister(temp);
+        drop(temp_store);
         let rename_result: Result<()> = (|| {
             if live_dir.exists() {
                 if backup_dir.exists() {
+                    self.stores.write().remove(&backup_name);
+                    self.memory_account.unregister(&backup_name);
                     std::fs::remove_dir_all(&backup_dir)?;
                 }
                 std::fs::rename(&live_dir, &backup_dir)?;
@@ -44,38 +51,40 @@ impl LocalVectorEngine {
         if let Err(error) = rename_result {
             if live_dir.exists() {
                 if let Ok(store) = CollectionStore::open_with_storage(&live_dir, &self.storage) {
-                    self.stores
-                        .write()
-                        .insert(live.to_string(), SpaceHandle::Dense(store));
+                    let _ = store.bind_serving_name(live);
+                    self.insert_collection_handle(live, SpaceHandle::Dense(store));
                 } else if let Some(store) = live_store {
-                    self.stores.write().insert(live.to_string(), store);
+                    self.insert_collection_handle(live, store);
                 }
             } else if backup_dir.exists() {
                 let _ = std::fs::rename(&backup_dir, &live_dir);
                 if let Ok(store) = CollectionStore::open_with_storage(&live_dir, &self.storage) {
-                    self.stores
-                        .write()
-                        .insert(live.to_string(), SpaceHandle::Dense(store));
+                    let _ = store.bind_serving_name(live);
+                    self.insert_collection_handle(live, SpaceHandle::Dense(store));
                 } else if let Some(store) = live_store {
-                    self.stores.write().insert(live.to_string(), store);
+                    self.insert_collection_handle(live, store);
                 }
             } else if let Some(store) = live_store {
-                self.stores.write().insert(live.to_string(), store);
+                self.insert_collection_handle(live, store);
             }
             return Err(error);
         }
         let store = CollectionStore::open_with_storage(&live_dir, &self.storage)?;
-        self.stores
-            .write()
-            .insert(live.to_string(), SpaceHandle::Dense(store));
+        if let Err(error) = store.bind_serving_name(live) {
+            tracing::warn!("failed to persist serving name for promoted collection {live}: {error}");
+        }
+        self.insert_collection_handle(live, SpaceHandle::Dense(store));
         // The old live directory is now the backup. Its lock must be
         // released before the backup handle is opened.
         drop(live_store);
         // Keep the backup handle loaded for inspection (`count`, reverse
         // recovery) without exposing it to search: nothing routes to
-        // `.old-*` names and `collection_names` hides them.
+        // `.old-*` names and `collection_names` hides them. Backup handles
+        // stay off the engine account so the hidden copy is not charged
+        // twice against the live collection's budget.
         if backup_dir.exists() {
             let backup_store = CollectionStore::open_with_storage(&backup_dir, &self.storage)?;
+            let _ = backup_store.bind_serving_name(&backup_name);
             self.stores
                 .write()
                 .insert(backup_name.clone(), SpaceHandle::Dense(backup_store));
@@ -98,6 +107,8 @@ impl LocalVectorEngine {
         let backup_dir = self.root_dir.join(&backup_name);
         self.stores.write().remove(live);
         self.stores.write().remove(&backup_name);
+        self.memory_account.unregister(live);
+        self.memory_account.unregister(&backup_name);
         if live_dir.exists() {
             let suspect = format!(
                 "{live}.suspect-{}",
@@ -110,9 +121,10 @@ impl LocalVectorEngine {
         }
         std::fs::rename(&backup_dir, &live_dir)?;
         let store = CollectionStore::open_with_storage(&live_dir, &self.storage)?;
-        self.stores
-            .write()
-            .insert(live.to_string(), SpaceHandle::Dense(store));
+        if let Err(error) = store.bind_serving_name(live) {
+            tracing::warn!("failed to persist serving name for restored collection {live}: {error}");
+        }
+        self.insert_collection_handle(live, SpaceHandle::Dense(store));
         Ok(backup_name)
     }
 
@@ -153,6 +165,7 @@ impl LocalVectorEngine {
                 continue;
             }
             self.stores.write().remove(&backup);
+            self.memory_account.unregister(&backup);
             if let Err(error) = std::fs::remove_dir_all(self.root_dir.join(&backup)) {
                 tracing::warn!("failed to prune vector promote backup {backup}: {error}");
             }

@@ -73,8 +73,11 @@ impl CollectionStore {
     ///
     /// # Errors
     ///
-    /// Failures come in two classes, both surfaced as
-    /// [`VectorSearchError::Internal`] with a stable message prefix:
+    /// Failures come in two classes. Definite failures keep a stable message
+    /// prefix (user-facing validation errors may surface their specific
+    /// variant such as [`VectorSearchError::InvalidConfig`] for a batch
+    /// payload cap/page-fit rejection), uncertain ones are always
+    /// [`VectorSearchError::Internal`]:
     ///
     /// - **Definite (never applied, safe to retry immediately):** validation
     ///   or quota rejections before enqueueing; a ticket cancelled while
@@ -150,25 +153,14 @@ impl CollectionStore {
                 .iter()
                 .filter(|op| matches!(op, WalRecord::Upsert { .. }))
                 .count() as u64;
-            let payload_bytes: u64 = ops
-                .iter()
-                .map(|op| match op {
-                    WalRecord::Upsert { point } => {
-                        point.payload.as_ref().map_or(0, |s| s.len() as u64)
-                    }
-                    WalRecord::SetPayload { payload, .. } => {
-                        payload.as_ref().map_or(0, |s| s.len() as u64)
-                    }
-                    WalRecord::SetPayloadField { value, .. } => value.len() as u64,
-                    _ => 0,
-                })
-                .sum();
-            // Payload-only batches are charged too: the projection term
-            // carries their payload bytes, so set-payload writes cannot
-            // bypass the hard byte quota when no upsert rides along. A batch
-            // with neither new slots nor payload bytes (deletes / payload
-            // clears) never grows the estimate and must stay admissible even
-            // when the collection or engine is already over budget.
+            // Payload-only batches are charged by their net positive payload
+            // growth: replacing a payload with a smaller or equal one is not
+            // growth, while a larger replacement cannot bypass the quota. A
+            // batch with neither new slots nor positive payload growth
+            // (deletes, payload clears) never grows the estimate and must
+            // stay admissible even when the collection or engine is already
+            // over budget.
+            let payload_bytes = self.payload_growth_projection_locked(&inner, ops)?;
             let growth = fresh > 0 || payload_bytes > 0;
             let reservation = if growth {
                 // Per-collection quota includes batches admitted earlier that

@@ -44,7 +44,8 @@ impl AccountState {
     }
 
     /// Replace one collection's committed charge, keeping the running total
-    /// and the mutation counter in step.
+    /// and the mutation counter in step. Used by registration (which may
+    /// insert a new collection) and by updates of an already registered one.
     fn set_charge(&mut self, collection: &str, bytes: u64) {
         let old = self.charges.insert(collection.to_string(), bytes).unwrap_or(0);
         self.committed_total = self
@@ -52,6 +53,20 @@ impl AccountState {
             .saturating_sub(old)
             .saturating_add(bytes);
         self.bump(collection);
+    }
+
+    /// Update an already-registered collection only. Returns false when the
+    /// collection is not registered, so a detached handle left over after
+    /// `delete_collection` or `promote_temp_collection` cannot re-create a
+    /// ledger entry for a removed collection.
+    fn update_registered_charge(&mut self, collection: &str, bytes: u64) -> bool {
+        let Some(old) = self.charges.get(collection).copied() else {
+            return false;
+        };
+        if old != bytes {
+            self.set_charge(collection, bytes);
+        }
+        true
     }
 }
 
@@ -89,13 +104,18 @@ impl MemoryReservation {
     pub(crate) fn commit(mut self, collection: &str, bytes: u64) {
         let mut state = self.account.state.lock();
         state.reserved = state.reserved.saturating_sub(self.delta);
-        let old = state.charges.get(collection).copied().unwrap_or(0);
-        let merged = old.max(bytes);
-        // Only a real charge change advances the collection version: a
-        // commit that keeps the high-water mark must not invalidate a
-        // concurrent reconcile snapshot.
-        if merged != old {
-            state.set_charge(collection, merged);
+        // A handle detached by delete/promote may finish a write after it was
+        // unregistered. Its commit must not re-insert a charge for a name the
+        // engine no longer serves.
+        if state.charges.contains_key(collection) {
+            let old = state.charges.get(collection).copied().unwrap_or(0);
+            let merged = old.max(bytes);
+            // Only a real charge change advances the collection version: a
+            // commit that keeps the high-water mark must not invalidate a
+            // concurrent reconcile snapshot.
+            if merged != old {
+                state.set_charge(collection, merged);
+            }
         }
         self.delta = 0;
     }
@@ -140,20 +160,25 @@ impl MemoryAccount {
     /// Update a collection's committed charge after space was reclaimed.
     /// Unconditional: callers that snapshot outside the store lock should use
     /// [`Self::reconcile_if_current`] instead. Production paths use the
-    /// versioned variant; this remains for tests and direct callers.
+    /// versioned variant; this remains for tests and direct callers. Only
+    /// already-registered collections are updated so a detached handle cannot
+    /// resurrect a deleted entry.
     #[allow(dead_code)]
     pub(crate) fn reconcile(&self, collection: &str, bytes: u64) {
-        self.state.lock().set_charge(collection, bytes);
+        let mut state = self.state.lock();
+        state.update_registered_charge(collection, bytes);
     }
 
     /// Reconcile only when no commit landed since `expected_version` was
-    /// observed. A concurrent write commit advances the version, so a stale
-    /// checkpoint-time snapshot is dropped instead of lowering the ledger
-    /// below work already admitted; the next checkpoint or compaction
-    /// reconciles again.
+    /// observed and the collection is still registered. A concurrent write
+    /// commit advances the version, so a stale checkpoint-time snapshot is
+    /// dropped instead of lowering the ledger below work already admitted;
+    /// the next checkpoint or compaction reconciles again. The registration
+    /// check stops a handle detached by delete/promote from re-inserting the
+    /// collection after `unregister` bumped its version.
     pub(crate) fn reconcile_if_current(&self, collection: &str, bytes: u64, expected_version: u64) {
         let mut state = self.state.lock();
-        if state.version(collection) == expected_version {
+        if state.charges.contains_key(collection) && state.version(collection) == expected_version {
             state.set_charge(collection, bytes);
         }
     }
@@ -197,7 +222,15 @@ impl MemoryAccount {
         projected: u64,
     ) -> Result<MemoryReservation> {
         let mut state = self.state.lock();
-        let committed = state.charges.get(collection).copied().unwrap_or(0);
+        let Some(committed) = state.charges.get(collection).copied() else {
+            // Unregistered handles (deleted/promoted away) are outside the
+            // engine ledger; keep their reservation local rather than
+            // inserting a charge for a name the engine no longer serves.
+            return Ok(MemoryReservation {
+                account: Arc::clone(self),
+                delta: 0,
+            });
+        };
         let base = current.max(committed);
         let delta = projected.saturating_sub(base);
         // A non-growing operation (delete, payload clear, or a write covered by
@@ -355,5 +388,30 @@ mod tests {
         account.unregister("a");
         assert_eq!(account.used(), 0);
         assert_eq!(account.total_locked(), 0);
+    }
+
+    #[test]
+    fn unregistered_commit_and_reconcile_do_not_resurrect_a_charge() {
+        let account = Arc::new(MemoryAccount::new(Some(500)));
+        account.register("a", 100);
+        let reservation = account.try_reserve_write("a", 100, 250).unwrap();
+        account.unregister("a");
+        assert_eq!(account.used(), 0);
+        // A write already in flight when the collection was removed must not
+        // write its charge back into the ledger.
+        reservation.commit("a", 250);
+        assert_eq!(account.used(), 0);
+        assert_eq!(account.reserved(), 0);
+        // A maintenance job holding a detached handle reconciles with the
+        // post-unregister version; the registration check still rejects it.
+        let version = account.version("a");
+        account.reconcile_if_current("a", 250, version);
+        account.reconcile("a", 250);
+        assert_eq!(account.used(), 0);
+        // A detached handle's reservation is a local no-op, not a new charge.
+        let detached = account.try_reserve_write("a", 0, 100).unwrap();
+        assert_eq!(account.reserved(), 0);
+        detached.commit("a", 100);
+        assert_eq!(account.used(), 0);
     }
 }

@@ -27,7 +27,7 @@ Options:
   --init <script>      execute a startup file before --file (default ~/.simvecrc)
   --no-init            skip the default startup file
   --history <path>     override the interactive history file
-  --storage <json>     engine-level StorageConfig (WAL, payload, maintenance pool)
+  --storage <json>     engine-level StorageConfig (WAL, payload, maintenance, memory budgets and query/payload limits)
   --storage-file <p>   read the StorageConfig from a JSON file
   --mode <name>        result rendering: json|pretty|jsonl|csv|table|raw|agent
   --max-rows <n>       truncate array results to n data rows (off/0/-1 = unlimited)

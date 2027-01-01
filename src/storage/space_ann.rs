@@ -408,9 +408,7 @@ impl SpaceAnn {
         self.quant.is_some()
     }
 
-    /// Conservative resident capacity of the published graph plus any
-    /// per-space quantized codes/codebook.
-    pub(crate) fn accounted_bytes(&self) -> u64 {
+    fn graph_node_bytes(&self) -> u64 {
         let per_node = 64 + (2 * self.config.m as u64 + 1) * 4;
         let nodes = self
             .index
@@ -418,9 +416,26 @@ impl SpaceAnn {
             .as_ref()
             .as_ref()
             .map_or(0, |index| index.node_count() as u64);
-        let mut total = nodes.saturating_mul(per_node);
+        nodes.saturating_mul(per_node)
+    }
+
+    /// Conservative admission size of the published graph plus any per-space
+    /// quantized codes/codebook.
+    pub(crate) fn accounted_bytes(&self) -> u64 {
+        let mut total = self.graph_node_bytes();
         if let Some(quant) = &self.quant {
             total = total.saturating_add(quant.allocated_bytes());
+        }
+        total
+    }
+
+    /// Heap-resident lower bound: the published graph plus the quantization
+    /// codebook. Mmap-backed quant code files are excluded (they remain in
+    /// `accounted_bytes` for the admission estimate).
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        let mut total = self.graph_node_bytes();
+        if let Some(quant) = &self.quant {
+            total = total.saturating_add(quant.resident_bytes());
         }
         total
     }

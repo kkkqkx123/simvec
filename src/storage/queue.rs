@@ -556,9 +556,12 @@ impl CommitQueue {
         // error: no LSN hole, no reservation residue, no unlogged record.
         if let Err(e) = store.validate_batch_payloads(&batch) {
             store.abort_unlogged_batch(base, &batch);
-            let message = format!("batch payload validation failed: {e}");
+            // The batch never reached the log, so every ticket gets a
+            // definite failure. Preserve the user-facing `InvalidConfig`
+            // classification for payload cap/page-fit rejections instead of
+            // wrapping them as an internal error.
             for ticket in &batch {
-                self.settle(&ticket.completion, Err(internal(&message)));
+                self.settle(&ticket.completion, Err(clone_validation_error(&e)));
             }
             return;
         }
@@ -835,6 +838,18 @@ impl CommitQueue {
 /// into several waiters.
 fn internal(message: &str) -> VectorSearchError {
     VectorSearchError::Internal(message.to_string())
+}
+
+/// Clone a pre-log validation failure for one waiter. Payload limit and page
+/// fit errors are `InvalidConfig`; any other variant has no cheap clone and
+/// is reported as the batch-internal form.
+fn clone_validation_error(error: &VectorSearchError) -> VectorSearchError {
+    match error {
+        VectorSearchError::InvalidConfig(message) => {
+            VectorSearchError::InvalidConfig(message.clone())
+        }
+        other => internal(&format!("batch payload validation failed: {other}")),
+    }
 }
 
 /// Worker loop: flush each backlog with one fsync, then apply it in order.

@@ -49,8 +49,8 @@ pub(crate) struct SpaceQuant {
 }
 
 impl SpaceQuant {
-    /// Conservative resident/file size of this space's quantized codes and
-    /// codebook, used by named-store quota and resident accounting.
+    /// Conservative file/address-space size of this space's quantized codes
+    /// and codebook, used by the named-store quota estimate.
     pub(crate) fn allocated_bytes(&self) -> u64 {
         let mut total: u64 = self
             .store
@@ -62,6 +62,17 @@ impl SpaceQuant {
             total = total.saturating_add(codebook.len() as u64 * 4);
         }
         total
+    }
+
+    /// Heap-resident part of this space's quantization state: only the
+    /// codebook. The code file itself is mmap-backed and deliberately excluded
+    /// from the resident lower bound (it stays in the admission estimate).
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        self.store
+            .meta_snapshot()
+            .codebook
+            .as_ref()
+            .map_or(0, |codebook| codebook.len() as u64 * 4)
     }
 
     /// Directory holding one space's codes, next to its `ann/` directory.

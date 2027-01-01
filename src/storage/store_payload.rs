@@ -6,6 +6,15 @@ use super::{CollectionStore, StoreInner};
 use crate::error::{Result, VectorSearchError};
 use crate::types::{Payload, PointId};
 
+
+fn serialized_payload_len(payload: Option<&Payload>) -> u64 {
+    payload.map_or(0, |payload| {
+        serde_json::to_vec(payload)
+            .map(|bytes| bytes.len() as u64)
+            .unwrap_or(0)
+    })
+}
+
 impl CollectionStore {
     /// Read the payload for a slot from PayloadStore.
     pub(super) fn read_payload_at(&self, slot: u32) -> Result<Option<Payload>> {
@@ -134,6 +143,91 @@ impl CollectionStore {
             }
         }
         Ok(())
+    }
+
+    /// Net positive payload growth of a batch relative to the payloads it will
+    /// replace. Upserts allocate a new slot, so their new payload is charged in
+    /// full; whole-payload and field replacements are charged only by the
+    /// positive delta, so replacing a payload with a smaller or equal one is
+    /// not treated as growth and remains admissible when over budget.
+    pub(super) fn payload_growth_projection_locked(
+        &self,
+        inner: &StoreInner,
+        ops: &[WalRecord],
+    ) -> Result<u64> {
+        let data = self.data_arc();
+        let ps_guard = data.payload_store.load();
+        let Some(ps) = ps_guard.as_ref().as_ref() else {
+            return Ok(0);
+        };
+        let mut working: HashMap<PointId, Option<Payload>> = HashMap::new();
+        let mut growth = 0u64;
+        for op in ops {
+            match op {
+                WalRecord::Upsert { point } => {
+                    let id = PointId::from(point.id.as_str());
+                    let parsed = point
+                        .payload
+                        .as_ref()
+                        .map(|json| serde_json::from_str::<Payload>(json))
+                        .transpose()?;
+                    let new_len = point.payload.as_ref().map_or(0, |s| s.len() as u64);
+                    growth = growth.saturating_add(new_len);
+                    working.insert(id, parsed);
+                }
+                WalRecord::SetPayload { point_id, payload } => {
+                    let id = PointId::from(point_id.as_str());
+                    let parsed = payload
+                        .as_ref()
+                        .map(|json| serde_json::from_str::<Payload>(json))
+                        .transpose()?;
+                    let old = self.current_payload_locked(inner, ps, &working, &id)?;
+                    let old_len = serialized_payload_len(old.as_ref());
+                    let new_len = serialized_payload_len(parsed.as_ref());
+                    growth = growth.saturating_add(new_len.saturating_sub(old_len));
+                    working.insert(id, parsed);
+                }
+                WalRecord::SetPayloadField {
+                    point_id,
+                    key,
+                    value,
+                } => {
+                    let id = PointId::from(point_id.as_str());
+                    let old = self.current_payload_locked(inner, ps, &working, &id)?;
+                    let old_len = serialized_payload_len(old.as_ref());
+                    let value: serde_json::Value = serde_json::from_str(value)?;
+                    let mut payload = old.unwrap_or_default();
+                    payload.insert(key.clone(), value);
+                    let new_len = serialized_payload_len(Some(&payload));
+                    growth = growth.saturating_add(new_len.saturating_sub(old_len));
+                    working.insert(id, Some(payload));
+                }
+                WalRecord::DeletePayloadKeys { point_id, keys } => {
+                    let id = PointId::from(point_id.as_str());
+                    let old = self.current_payload_locked(inner, ps, &working, &id)?;
+                    let old_len = serialized_payload_len(old.as_ref());
+                    let mut payload = old;
+                    if let Some(payload) = payload.as_mut() {
+                        for key in keys {
+                            payload.remove(key.as_str());
+                        }
+                    }
+                    let new_len = serialized_payload_len(payload.as_ref());
+                    growth = growth.saturating_add(new_len.saturating_sub(old_len));
+                    working.insert(id, payload);
+                }
+                WalRecord::Delete { point_id } => {
+                    working.insert(PointId::from(point_id.as_str()), None);
+                }
+                WalRecord::DeleteBatch { point_ids } => {
+                    for point_id in point_ids {
+                        working.insert(PointId::from(point_id.as_str()), None);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(growth)
     }
 
     fn current_payload_locked(

@@ -34,12 +34,28 @@ impl NamedStore {
         sink: &mut Option<crate::metrics::SearchExecStats>,
         record_metrics: bool,
     ) -> Result<Vec<SearchResult>> {
+        self.search_impl_inner(query, sink, record_metrics, true)
+    }
+
+    /// Shared search path. `enforce_window` is false only for the internal
+    /// per-target queries widened by fused search: the caller's window was
+    /// already validated against `max_query_limit`, and the internal
+    /// candidate budget is deliberately wider than the returned page.
+    fn search_impl_inner(
+        &self,
+        query: &SearchQuery,
+        sink: &mut Option<crate::metrics::SearchExecStats>,
+        record_metrics: bool,
+        enforce_window: bool,
+    ) -> Result<Vec<SearchResult>> {
         query.validate_nonempty()?;
         query.validate_thresholds()?;
-        self.storage.validate_query_window(
-            query.offset.unwrap_or(0),
-            query.effective_limit(),
-        )?;
+        if enforce_window {
+            self.storage.validate_query_window(
+                query.offset.unwrap_or(0),
+                query.effective_limit(),
+            )?;
+        }
         if query.vectors.len() > 1 {
             return self.search_fused(query, sink, record_metrics);
         }
@@ -479,7 +495,7 @@ impl NamedStore {
                 None => single.limit = budget,
             }
             let mut sub_stats = Some(crate::metrics::SearchExecStats::default());
-            rankings.push(self.search_impl(&single, &mut sub_stats, false)?);
+            rankings.push(self.search_impl_inner(&single, &mut sub_stats, false, false)?);
             let sub = sub_stats.unwrap_or_default();
             retries = retries.saturating_add(sub.retries);
             used_ann |= sub.path == crate::metrics::SearchPath::Hnsw.as_str();
