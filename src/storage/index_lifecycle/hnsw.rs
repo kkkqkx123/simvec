@@ -8,7 +8,7 @@ use super::super::segment_hnsw::{self, SegmentHnsw};
 use super::super::segments;
 use super::super::vectors::Vectors;
 use super::super::CollectionStore;
-use super::SegmentBuildSpec;
+use super::{BuildingGuard, SegmentBuildSpec};
 use crate::error::Result;
 use crate::index::{persist, HnswIndex, IndexBuildParams};
 use crate::metrics::IndexTier;
@@ -284,9 +284,17 @@ impl CollectionStore {
     pub(super) fn build_hnsw_index(&self, config: HnswConfig) -> Result<bool> {
         let _compact_guard = self.compact_mutex.lock();
         let _guard = self.build_mutex.lock();
+        let _building = BuildingGuard::new(&self.building);
 
+        // Claim the build window and snapshot `next_slot` in one store-write
+        // critical section, serialized with `register_slot`. Capturing the
+        // snapshot before setting `building` opens a window where a
+        // concurrent insert is neither inside `[0, next_slot)` nor queued in
+        // `pending`, and disappears from probe search once the index
+        // publishes.
         let (dim, metric, segment_slots, next_slot, name) = {
-            let inner = self.inner.read();
+            let inner = self.inner.write();
+            self.building.store(true, AtomicOrdering::Release);
             (
                 inner.meta.vector_size,
                 inner.meta.distance,
@@ -309,7 +317,6 @@ impl CollectionStore {
             Some(guard) => guard,
             None => return Ok(false),
         };
-        self.building.store(true, AtomicOrdering::Relaxed);
         let build_started = Instant::now();
         self.build_points_total
             .store(total as u64, AtomicOrdering::Relaxed);
@@ -374,22 +381,52 @@ impl CollectionStore {
             false
         };
         let published = !built.is_empty();
-        self.data_arc().hnsw_segments.store(Arc::new(built));
-        // Slots now served by the fresh graphs leave `pending`: traversal
-        // reads live vectors, so values stay fresh and only the topology is
-        // approximate — the same posture as the drain path. Slots that
-        // arrived concurrently (at or past the build snapshot) are retained,
-        // as is an unpublished tail.
-        {
+        let retained_len = {
+            // Publication and `pending` reconciliation share the store write
+            // lock with `register_slot`, so a concurrent writer cannot clone
+            // the old graph list over the fresh publication or slip a new
+            // slot between reconciliation and clearing `building`.
+            let _inner = self.inner.write();
+            let files = self.data_arc();
+            #[cfg(debug_assertions)]
+            let ranges: Vec<(u32, u32)> = built.iter().map(|s| (s.start, s.end)).collect();
+            files.hnsw_segments.store(Arc::new(built));
             let mut pending = self.pending.lock();
+            // Slots now served by the fresh graphs leave `pending`: traversal
+            // reads live vectors, so values stay fresh and only the topology
+            // is approximate — the same posture as the drain path. Slots that
+            // arrived concurrently (at or past the build snapshot) are
+            // retained, as is an unpublished tail.
             pending.retain(|slot| {
                 (*slot as u64) >= next_slot
                     || (!published_tail && (*slot as u64) >= boundary as u64)
             });
-        }
-        self.building.store(false, AtomicOrdering::Relaxed);
+            if published && !published_tail && next_slot > boundary as u64 {
+                // Defensive backfill for a tail that was not published: any
+                // live slot below the snapshot must stay exact-scanned.
+                let tombstones = files.tombstones.load();
+                let tail_end = next_slot.min(u32::MAX as u64) as u32;
+                let queued: std::collections::HashSet<u32> = pending.iter().copied().collect();
+                let mut missing = Vec::new();
+                for slot in boundary..tail_end {
+                    if !tombstones.bit(slot as usize) && !queued.contains(&slot) {
+                        missing.push(slot);
+                    }
+                }
+                pending.extend(missing);
+            }
+            let len = pending.len();
+            drop(pending);
+            #[cfg(debug_assertions)]
+            if published {
+                self.debug_assert_ann_coverage(next_slot, &ranges);
+            }
+            self.building.store(false, AtomicOrdering::Release);
+            len
+        };
+        _building.disarm();
         self.needs_rebuild.store(
-            self.pending_len() >= segment_slots.max(1) as usize,
+            retained_len >= segment_slots.max(1) as usize,
             AtomicOrdering::Relaxed,
         );
         if published {
@@ -570,14 +607,31 @@ impl CollectionStore {
             }
         }
         graphs.sort_by_key(|segment| segment.start);
-        files.hnsw_segments.store(Arc::new(graphs));
-
-        let retained: Vec<u32> = pending
-            .into_iter()
-            .filter(|slot| (*slot as u64) >= boundary as u64 || retained_on_failure.contains(slot))
-            .collect();
-        let retained_len = retained.len();
-        self.pending.lock().extend(retained);
+        let retained_len = {
+            // Same publication protocol as a full build: serialize the graph
+            // swap and pending reconciliation with `register_slot` under the
+            // store write lock, so a concurrent writer cannot restore a stale
+            // graph list after slots covered by this drain left `pending`.
+            let _inner = self.inner.write();
+            #[cfg(debug_assertions)]
+            let ranges: Vec<(u32, u32)> = graphs.iter().map(|s| (s.start, s.end)).collect();
+            files.hnsw_segments.store(Arc::new(graphs));
+            let retained: Vec<u32> = pending
+                .into_iter()
+                .filter(|slot| {
+                    (*slot as u64) >= boundary as u64 || retained_on_failure.contains(slot)
+                })
+                .collect();
+            let mut p = self.pending.lock();
+            p.extend(retained);
+            let len = p.len();
+            drop(p);
+            #[cfg(debug_assertions)]
+            if !ranges.is_empty() {
+                self.debug_assert_ann_coverage(next_slot, &ranges);
+            }
+            len
+        };
         self.needs_rebuild
             .store(retained_len >= step as usize, AtomicOrdering::Relaxed);
         tracing::debug!(

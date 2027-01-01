@@ -8,31 +8,58 @@ use super::super::{CollectionStore, StoreInner};
 impl CollectionStore {
     /// Byte estimate for the quota check without taking the store lock.
     /// The caller must hold `inner`; all other handles are lock-free.
+    ///
+    /// Per-slot terms are charged against the physical layout rather than the
+    /// slot address space: a sparse generation (C-B) leaves holes — absent
+    /// segments that own no files — inside `[0, slot_capacity)`, and its
+    /// `next_slot` high-water mark still spans them. Two bases follow from the
+    /// layout invariants:
+    ///
+    /// * `physical_slots = |S| × segment_slots` — full-width files of every
+    ///   present segment (`vectors.bin`, `keys.bin`, `tombstones.bin`).
+    /// * `allocated_existing = physical_slots − (slot_capacity − next_slot)` —
+    ///   allocated slots inside present segments only: holes lie below
+    ///   `next_slot` and every address `>= next_slot` belongs to a present
+    ///   segment (possibly a trailing empty one materialised by unbounded
+    ///   growth), so this counts payload pointer table / payload page /
+    ///   HNSW node coverage without any hole or unallocated tail.
+    ///
+    /// In a dense generation `physical_slots == slot_capacity` and
+    /// `allocated_existing == next_slot`, so its estimate is unchanged to the
+    /// byte. `quant.bin` stays on `slot_capacity`: it is still one dense file
+    /// mapped over the whole address space.
     pub(crate) fn estimate_locked(&self, inner: &StoreInner) -> u64 {
         let meta = &inner.meta;
         let dim = meta.vector_size;
-        let dtype = self.data_arc().vectors.dtype_meta();
-        let mut total = meta.slot_capacity * dtype.bytes_per_vector(dim) as u64;
-        // Payload pointer table: 12 bytes per slot.
-        total += meta.next_slot * 12;
+        let data = self.data_arc();
+        let vectors = &data.vectors;
+        let dtype = vectors.dtype_meta();
+        let segment_slots = meta.segment_slots as u64;
+        let physical_slots = vectors.existing_segment_count() as u64 * segment_slots;
+        let allocated_existing = physical_slots
+            .saturating_sub(meta.slot_capacity.saturating_sub(meta.next_slot));
+        let mut total = physical_slots * dtype.bytes_per_vector(dim) as u64;
+        // Payload pointer table: 12 bytes per allocated slot of a present segment.
+        total += allocated_existing * 12;
         // Payload data area: one page per `blocks_per_page` slots, sized by
         // the configured payload geometry rather than the historical default.
         let blocks_per_page =
             (self.storage.payload_page_size / self.storage.payload_block_size).max(1) as u64;
-        let pages = meta.next_slot.div_ceil(blocks_per_page).max(1);
+        let pages = allocated_existing.div_ceil(blocks_per_page).max(1);
         total += pages * self.storage.payload_page_size as u64;
-        // Directory file: keys (8 B/slot) plus the tombstone bitmap
-        // (1 bit/slot, rounded up to whole bytes).
-        total += meta.slot_capacity * 8 + meta.slot_capacity.div_ceil(8);
-        // HNSW graph: Arc node per slot plus per-layer adjacency up to 2*m.
+        // Directory files: keys (8 B/slot) plus the tombstone bitmap
+        // (1 bit/slot, rounded up to whole bytes), both full-width per
+        // present segment.
+        total += physical_slots * 8 + physical_slots.div_ceil(8);
+        // HNSW graph: Arc node per allocated slot of a present segment plus
+        // per-layer adjacency up to 2*m.
         if let IndexConfig::Hnsw(hnsw) = &meta.index {
             let per_node = 64 + (2 * hnsw.m as u64 + 1) * 4;
-            total += meta.next_slot * per_node;
+            total += allocated_existing * per_node;
         }
         // Quantized codes: derived file plus in-memory codebook for Product.
         if let Some(qc) = meta.quantization_config.as_ref() {
             total += meta.slot_capacity * qc.quant_bytes_per_vector(meta.vector_size) as u64;
-            let data = self.data_arc();
             if let Some(q) = data.quant.read().as_ref() {
                 let snap = q.meta_snapshot();
                 if let Some(cb) = snap.codebook.as_ref() {

@@ -451,6 +451,104 @@ fn stale_ratio_triggers_background_rebuild() {
     }
 }
 
+/// Deterministic well-spaced vector for concurrent-write regression tests.
+/// Exact-point HNSW recall with a large `ef` is reliable on these, unlike
+/// tightly collinear points where bounded-beam traversal can miss the exact
+/// zero-distance node even when it is present in the graph.
+fn spaced_test_vector(seed: u64) -> Vec<f32> {
+    let mut x = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let mut v = Vec::with_capacity(DIM);
+    for _ in 0..DIM {
+        x = x.wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        v.push(((x >> 33) % 10000) as f32 / 100.0);
+    }
+    v
+}
+
+/// Inserts that commit while builds and drops alternate must stay visible
+/// after the final publish. The build claims its window and slot snapshot in
+/// one store-write section, so a slot is either inside the built range or
+/// queued in `pending`; an insert caught between a bare snapshot and the
+/// `building` flag would vanish from both the graphs and exact-scan merge.
+#[test]
+fn build_window_no_missing_results() {
+    let dir = tempfile::tempdir().unwrap();
+    // Seed well-spaced points instead of the clustered blob fixture: a mix of
+    // tight clusters and far-away points has approximate recall holes even
+    // for zero-distance queries, which would obscure the visibility check.
+    let engine = {
+        let engine = LocalVectorEngine::open(dir.path().join("vec")).unwrap();
+        engine
+            .create_collection(
+                "col",
+                &CollectionConfig::new(DIM, DistanceMetric::Euclid).with_hnsw(hnsw_config()),
+            )
+            .unwrap();
+        let seeds: Vec<_> = (0..100u64)
+            .map(|i| VectorPoint::new(format!("seed_{i}"), spaced_test_vector(i)))
+            .collect();
+        engine.upsert_batch("col", &seeds).unwrap();
+        Arc::new(engine)
+    };
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let inserted: Arc<std::sync::Mutex<Vec<Vec<f32>>>> = Arc::default();
+    let mut writers = Vec::new();
+    for w in 0..2usize {
+        let engine = Arc::clone(&engine);
+        let stop = Arc::clone(&stop);
+        let inserted = Arc::clone(&inserted);
+        writers.push(std::thread::spawn(move || {
+            let mut i = 0usize;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let v = spaced_test_vector(100 + w as u64 * 1_000_003 + i as u64);
+                if engine
+                    .upsert("col", VectorPoint::new(format!("w{w}_{i}"), v.clone()))
+                    .is_err()
+                {
+                    break;
+                }
+                inserted.lock().unwrap().push(v);
+                i += 1;
+            }
+        }));
+    }
+
+    for _ in 0..2 {
+        engine.build_index("col").unwrap();
+        engine.drop_index("col").unwrap();
+    }
+    // End with a published index so verification exercises graph searches.
+    engine.build_index("col").unwrap();
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for w in writers {
+        w.join().expect("writer thread must not panic");
+    }
+
+    let all = inserted.lock().unwrap().clone();
+    assert!(!all.is_empty(), "writers must have inserted during builds");
+    for v in &all {
+        let hits = engine
+            .search(
+                "col",
+                &SearchQuery::new(v.clone(), 1)
+                    .with_knn(1, Some(100_000))
+                    .with_vector(true),
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1, "no result for query {v:?}");
+        assert_eq!(
+            hits[0].vector.as_deref(),
+            Some(v.as_slice()),
+            "HNSW point written during a build window went missing"
+        );
+    }
+}
+
 /// `HnswConfig::iterative_max_rounds` / `max_scan_tuples` are accepted at
 /// creation, validated (0 rejected), and honored on the filtered-search
 /// retry path: a search whose filter matches nothing still terminates via

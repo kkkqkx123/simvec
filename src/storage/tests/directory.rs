@@ -656,6 +656,205 @@ fn test_sparse_layout_accepts_writes_and_recompaction() {
     }
 }
 
+/// C-B quota estimate: per-slot charges follow the physical layout (present
+/// segments and their allocated slots), not the slot address space. A dense
+/// generation keeps the historical values because both bases coincide there,
+/// so dropping a whole low segment lowers the estimate by exactly the
+/// reclaimed address-space terms; growth on top of a sparse generation keeps
+/// the same basis for the materialised-but-empty trailing segments.
+#[test]
+fn test_sparse_quota_estimate_charges_present_segments_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("col_sparse_quota");
+    let store = CollectionStore::create_with_segment_slots(
+        &store_dir,
+        "col_sparse_quota",
+        &config(4),
+        4,
+    )
+    .unwrap();
+    for id in 1..=12u64 {
+        upsert_logged(&store, &point(id, 4));
+    }
+    store.checkpoint().unwrap();
+    {
+        // 12 rows grew the address space by doubling to 16: segments 0, 4, 8
+        // hold rows and segment 12 was materialised empty at the table top.
+        let data = store.data_arc();
+        assert_eq!(data.vectors.existing_segment_count(), 4);
+        assert_eq!(data.vectors.starts(), vec![0, 4, 8, 12]);
+        assert_eq!(data.vectors.slot_capacity(), 16);
+    }
+    let dense_est = store.quota_used_bytes();
+    let dense_wal = store.wal.appended_bytes();
+
+    // Delete every row of segment 0 and compact: segments {4, 8} remain while
+    // the address capacity and next_slot stay 12 -> |S| = 2, physical slots 8.
+    for id in 1..=4u64 {
+        delete_logged(&store, &PointId::from(id));
+    }
+    store.checkpoint().unwrap();
+    assert_eq!(store.compact().unwrap(), 8);
+    let meta = store.meta();
+    assert_eq!(
+        (meta.live_count, meta.next_slot, meta.slot_capacity),
+        (8, 12, 12)
+    );
+    {
+        let data = store.data_arc();
+        assert_eq!(data.vectors.existing_segment_count(), 2);
+        assert_eq!(data.vectors.starts(), vec![4, 8]);
+    }
+    let sparse_est = store.quota_used_bytes();
+    let sparse_wal = store.wal.appended_bytes();
+
+    // dim 4 f32 -> stride 16; one payload page before and after; default HNSW
+    // (m = 16 -> 64 + (2m+1)*4 = 196 B/node); no quantization. Compaction
+    // drops segment 0 (hole) and the empty trailing segment 12: physical slots
+    // 16 -> 8 (vectors 8*16, keys 8*8, tombstone bytes 2 -> 1), allocated
+    // existing slots 12 -> 8 (pointer table 4*12, HNSW nodes 4*196).
+    let per_node = match &meta.index {
+        crate::types::IndexConfig::Hnsw(hnsw) => 64 + (2 * hnsw.m as u64 + 1) * 4,
+        _ => 0,
+    };
+    assert!(per_node > 0, "the default config must carry an HNSW graph");
+    let reclaimed: i64 = 8 * 16 + 4 * 12 + 8 * 8 + 1 + 4 * per_node as i64;
+    assert_eq!(
+        (dense_est as i64 - sparse_est as i64) - (dense_wal as i64 - sparse_wal as i64),
+        reclaimed,
+        "sparse compaction must drop the hole's per-slot estimate"
+    );
+
+    // The soft-quota boundary sits on the present-segment estimate now.
+    {
+        let mut inner = store.inner.write();
+        inner.meta.soft_bytes = Some(sparse_est);
+    }
+    assert!(!store.quota_soft_exceeded());
+    store.inner.write().meta.soft_bytes = Some(sparse_est - 1);
+    assert!(store.quota_soft_exceeded());
+    store.inner.write().meta.soft_bytes = None;
+
+    // Expected estimate under the present-segment bases: the full-width
+    // present-segment terms use `physical`, the allocated-in-present terms use
+    // `covered`, quantization is absent, plus the store's live aux terms.
+    let expected_at = |store: &CollectionStore, physical: u64, covered: u64| -> u64 {
+        let data = store.data_arc();
+        let stride = data.vectors.dtype_meta().bytes_per_vector(4) as u64;
+        let blocks_per_page =
+            (store.storage.payload_page_size / store.storage.payload_block_size).max(1) as u64;
+        let pages =
+            covered.div_ceil(blocks_per_page).max(1) * store.storage.payload_page_size as u64;
+        let aux = {
+            let inner = store.inner.read();
+            inner.filter_bitmap.allocated_bytes() as u64
+                + inner.payload_indexes.estimated_bytes() as u64
+        };
+        physical * stride
+            + covered * 12
+            + pages
+            + physical * 8
+            + physical.div_ceil(8)
+            + covered * per_node
+            + aux
+            + store.wal.appended_bytes()
+    };
+    assert_eq!(sparse_est, expected_at(&store, 8, 8));
+
+    // Reopen the sparse generation: the present-segment count is recounted
+    // from disk and the estimate is derived from the same layout.
+    drop(store);
+    let store = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(store.data_arc().vectors.existing_segment_count(), 2);
+    assert_eq!(store.data_arc().vectors.starts(), vec![4, 8]);
+    assert_eq!(
+        store.quota_used_bytes(),
+        expected_at(&store, 8, 8),
+        "reopen estimates from the same present-segment layout"
+    );
+
+    // Append one row: unbounded growth doubles the address space 12 -> 24 and
+    // materialises empty trailing segments {12, 16, 20}. Present segments are
+    // {4, 8, 12, 16, 20} -> P = 20, cap - next_slot = 24 - 13 = 11, A = 9.
+    upsert_logged(&store, &point(13, 4));
+    let meta = store.meta();
+    assert_eq!(meta.slot_capacity, 24);
+    assert_eq!(meta.next_slot, 13);
+    let data = store.data_arc();
+    assert_eq!(data.vectors.existing_segment_count(), 5);
+    assert_eq!(data.vectors.starts(), vec![4, 8, 12, 16, 20]);
+    let physical = 5u64 * 4;
+    // Allocated slots inside present segments, derived from the actual starts
+    // (an independent check of `physical - (capacity - next_slot)`).
+    let covered: u64 = data
+        .vectors
+        .starts()
+        .iter()
+        .map(|&start| (meta.next_slot as u64).saturating_sub(start as u64).min(4))
+        .sum();
+    assert_eq!(covered, 9);
+    assert_eq!(covered, physical - (meta.slot_capacity - meta.next_slot));
+    assert_eq!(store.quota_used_bytes(), expected_at(&store, physical, covered));
+
+    // Checkpoint on top of the grown sparse layout, then reopen: the trailing
+    // empty segments must not pin the durable frontier (generation lsn) to 0.
+    store.checkpoint().unwrap();
+    assert!(store.generation.read().lsn() > 0);
+    drop(store);
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(reopened.count(), 9);
+    assert_eq!(reopened.data_arc().vectors.existing_segment_count(), 5);
+    assert_eq!(
+        reopened.quota_used_bytes(),
+        expected_at(&reopened, physical, covered)
+    );
+}
+
+/// Regression: unbounded growth materialises trailing empty segments past
+/// `next_slot`. A checkpoint used to leave their per-segment water marks at
+/// the zero default from `ensure_segment_len`, pinning `min_persisted` (and
+/// the generation lsn) to 0 while the WAL ack advanced; the next open then
+/// failed with `WAL ack N is newer than generation lsn 0`.
+#[test]
+fn test_checkpoint_after_growth_does_not_pin_generation_lsn_to_zero() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("col_growth_ckpt");
+    let store = CollectionStore::create_with_segment_slots(
+        &store_dir,
+        "col_growth_ckpt",
+        &config(4),
+        4,
+    )
+    .unwrap();
+    for id in 1..=12u64 {
+        upsert_logged(&store, &point(id, 4));
+    }
+    // Doubling grew the address space to 16 slots and materialised segment 12
+    // with no allocated row (next_slot is still 12).
+    assert_eq!(store.meta().slot_capacity, 16);
+    assert_eq!(store.meta().next_slot, 12);
+    assert_eq!(store.data_arc().vectors.starts(), vec![0, 4, 8, 12]);
+    store.checkpoint().unwrap();
+    let lsn = store.generation.read().lsn();
+    assert!(
+        lsn > 0,
+        "an empty trailing segment must be durable at the applied frontier, not 0 (got {lsn})"
+    );
+    drop(store);
+    let reopened = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(reopened.count(), 12);
+    for id in 1..=12u64 {
+        assert!(reopened.get(&PointId::from(id)).unwrap().is_some());
+    }
+    // Reopen rebuilds the arrays only up to the allocated frontier; a second
+    // checkpoint must normalise the trailing segment again.
+    reopened.checkpoint().unwrap();
+    assert!(reopened.generation.read().lsn() > 0);
+    drop(reopened);
+    let again = CollectionStore::open(&store_dir).unwrap();
+    assert_eq!(again.count(), 12);
+}
+
 /// Format step B5: a v1 (dense) generation still opens on this binary; a
 /// future version is refused through the stable corruption path.
 #[test]

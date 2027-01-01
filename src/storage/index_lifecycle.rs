@@ -2,23 +2,28 @@
 //! drop, drift measurement and introspection.
 //!
 //! Publication protocol (shared by both tiers):
-//! - Heavy build work runs off the store lock under the `build_mutex`,
-//!   so compaction cannot interleave and slot numbers stay stable.
-//! - While a build is in flight (`building` flag) and no index is published,
-//!   freshly written slots are recorded in `pending`.
-//! - Publication happens under the store write lock: slots appended during
-//!   the build are adopted and `pending` is drained *before* the index
-//!   becomes visible, so approximate search never misses a point.
+//! - Heavy build/drain work runs off the store lock under `build_mutex` /
+//!   `compact_mutex`, so compaction cannot interleave and slot numbers stay
+//!   stable.
+//! - A build claims its window and snapshots `next_slot` in one short
+//!   store-write section, setting `building` there. `register_slot` runs under
+//!   the same store write lock: an insert ordered before the snapshot is
+//!   inside the built range, and one ordered after it observes `building` and
+//!   is queued in `pending`.
+//! - Publication (build or drain) swaps the segment list, reconciles
+//!   `pending`, and clears `building` under the store write lock. The same
+//!   lock also covers `drop_index`'s state clear and incremental segment
+//!   registration, so no writer can store a stale clone over a publication.
+//!   Every live slot below the published ranges is therefore either covered
+//!   by a segment or exact-scanned through `pending`.
+//! - Incremental first-segment insertion requires contiguous growth
+//!   (`slot == covered`); slots separated from the covered prefix by pending
+//!   gaps stay in `pending` instead of materializing a holed graph.
 //!
 //! Only completed segments enter the graph; slots in the partial tail segment
 //! stay in `pending` and are exact-scanned until a rebuild promotes the
 //! completed segment. A full tail segment's worth of pending slots schedules
 //! that rebuild, bounding both graph churn and exact-scan work.
-//!
-//! - The published index is stored before clearing `building`: an upsert that
-//!   loaded `index == None` and then observed `building == false` would
-//!   record its slot nowhere; with this order it still lands in `pending`,
-//!   which every publication path drains.
 
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
@@ -51,6 +56,34 @@ pub(in crate::storage) struct SegmentBuildSpec<'a> {
     /// the build and the loader on the same file for every range shape,
     /// including a first group shorter than one storage segment.
     pub grouped: bool,
+}
+
+/// Resets the `building` flag on every exit unless the successful publication
+/// path already cleared it under the store write lock. Early returns (empty
+/// collection, budget refusal) and `?` errors must not leave the store stuck
+/// in "build in flight" mode.
+pub(super) struct BuildingGuard<'a> {
+    flag: &'a std::sync::atomic::AtomicBool,
+    armed: bool,
+}
+
+impl<'a> BuildingGuard<'a> {
+    pub(super) fn new(flag: &'a std::sync::atomic::AtomicBool) -> Self {
+        Self { flag, armed: true }
+    }
+
+    /// Disarm after a successful publication that cleared the flag itself.
+    pub(super) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BuildingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(false, AtomicOrdering::Release);
+        }
+    }
 }
 
 impl CollectionStore {
@@ -183,7 +216,12 @@ impl CollectionStore {
                 if self.is_bulk_loading() {
                     return;
                 }
-                if (slot as u64) < segment_slots as u64 {
+                // Incremental graph insertion requires contiguous growth:
+                // when slots appended during a build window are still queued
+                // in `pending`, a later slot must stay exact-scanned too
+                // instead of materializing a graph with holes between the
+                // published node table and the new node.
+                if slot == covered && (slot as u64) < segment_slots as u64 {
                     let vsnap = files.vectors.snapshot();
                     let dtype = files.vectors.dtype_meta();
                     let metrics = self.metrics_arc();
@@ -228,7 +266,10 @@ impl CollectionStore {
             if self.is_bulk_loading() {
                 return;
             }
-            if (slot as u64) < segment_slots as u64 {
+            // Same contiguity rule as HNSW: a gap of pending slots means the
+            // appendable segment is not ready for incremental assignment;
+            // exact-scan the new slot through `pending` instead.
+            if slot == covered && (slot as u64) < segment_slots as u64 {
                 let mut segments = (**ivf_segments).clone();
                 if let Some(target) = segments.iter_mut().find(|s| s.start == 0) {
                     target.index.assign_slot(slot, vector);
@@ -242,7 +283,7 @@ impl CollectionStore {
         // No global published index exists: segment graphs are immutable, so
         // a slot that missed every segment above lands in `pending` (exact
         // scan) when a build is in flight, exactly like the appendable tail.
-        if self.building.load(AtomicOrdering::Relaxed) {
+        if self.building.load(AtomicOrdering::Acquire) {
             self.pending.lock().push(slot);
         }
     }
@@ -292,6 +333,33 @@ impl CollectionStore {
         }
     }
 
+    /// Debug-only publication invariant, checked while the caller still holds
+    /// the store write lock: every live slot below the build's `next_slot`
+    /// snapshot must be either served by a published segment range or queued
+    /// in `pending` (exact-scanned by search).
+    #[cfg(debug_assertions)]
+    pub(super) fn debug_assert_ann_coverage(&self, next_slot: u64, ranges: &[(u32, u32)]) {
+        let pending = self.pending.lock();
+        let mut queued = pending.clone();
+        queued.sort_unstable();
+        let tombstones = self.data_arc().tombstones.load();
+        let limit = next_slot.min(u32::MAX as u64) as u32;
+        for slot in 0..limit {
+            if tombstones.bit(slot as usize) {
+                continue;
+            }
+            let covered = ranges.iter().any(|&(start, end)| slot >= start && slot < end);
+            if covered {
+                continue;
+            }
+            debug_assert!(
+                queued.binary_search(&slot).is_ok(),
+                "slot {slot} uncovered after ANN publish (ranges={ranges:?}, pending={} slots)",
+                pending.len()
+            );
+        }
+    }
+
     /// Drop the published index and return to exact scan.
     pub fn drop_index(&self) -> Result<()> {
         let _guard = self.compact_mutex.lock();
@@ -305,8 +373,19 @@ impl CollectionStore {
     /// while a new one is being published.
     fn discard_derived_locked(&self) -> Result<()> {
         let files = self.data_arc();
-        files.hnsw_segments.store(Arc::new(Vec::new()));
-        files.ivf_segments.store(Arc::new(Vec::new()));
+        // Clear the in-memory publication state under the store write lock.
+        // `register_slot` runs under the same lock: without it a concurrent
+        // upsert can clone an old segment vector before the clear below and
+        // store it afterwards, resurrecting a dropped index, or interleave
+        // with `pending.clear()` after the drop and lose its own slot.
+        {
+            let _inner = self.inner.write();
+            files.hnsw_segments.store(Arc::new(Vec::new()));
+            files.ivf_segments.store(Arc::new(Vec::new()));
+            self.pending.lock().clear();
+            self.building.store(false, AtomicOrdering::Release);
+            self.needs_rebuild.store(false, AtomicOrdering::Relaxed);
+        }
         for dir in segments::segment_dirs(files.dir()) {
             for entry in std::fs::read_dir(dir)?.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -329,9 +408,6 @@ impl CollectionStore {
                 std::fs::remove_file(entry.path())?;
             }
         }
-        self.pending.lock().clear();
-        self.building.store(false, AtomicOrdering::Relaxed);
-        self.needs_rebuild.store(false, AtomicOrdering::Relaxed);
         Ok(())
     }
 

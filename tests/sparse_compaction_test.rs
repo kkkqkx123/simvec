@@ -122,7 +122,14 @@ fn run_case(config: CollectionConfig, expect_holes: usize) {
         delete(&store, id);
     }
     store.checkpoint().unwrap();
+    let quota_before_compact = store.quota_used_bytes();
     assert_eq!(store.compact().unwrap(), 16);
+    assert!(
+        store.quota_used_bytes() < quota_before_compact,
+        "sparse compaction must lower the byte estimate ({} -> {})",
+        quota_before_compact,
+        store.quota_used_bytes()
+    );
 
     let meta = store.meta();
     assert_eq!(meta.live_count, 16);

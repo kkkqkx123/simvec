@@ -8,7 +8,7 @@ use super::super::segment_ivf::{self, SegmentIvf};
 use super::super::segments;
 use super::super::vectors::Vectors;
 use super::super::CollectionStore;
-use super::SegmentBuildSpec;
+use super::{BuildingGuard, SegmentBuildSpec};
 use crate::error::Result;
 use crate::index::{persist, IndexBuildParams, IvfIndex};
 use crate::metrics::IndexTier;
@@ -123,17 +123,22 @@ impl CollectionStore {
     ///
     /// Heavy work (sampling + k-means) runs off the store lock under the
     /// `build_mutex`, so compaction cannot interleave and slot numbers
-    /// stay stable. Publication happens atomically under the store write
-    /// lock: slots appended during the build are adopted, pending slots are
-    /// drained, and only afterwards does the index become visible, so probe
-    /// search never misses a point.
+    /// stay stable. The build window and its slot snapshot are claimed in
+    /// one short store-write section: `register_slot` runs under the same
+    /// lock, so an insert ordered before the snapshot is inside the built
+    /// range and an insert ordered after it observes `building == true` and
+    /// lands in `pending`. Publication swaps the segments and reconciles
+    /// `pending` under the same write lock, so probe search never misses a
+    /// point.
     pub(super) fn build_ivf_index(&self, config: IvfConfig) -> Result<bool> {
         let files = self.data_arc();
         let _compact_guard = self.compact_mutex.lock();
         let _guard = self.build_mutex.lock();
+        let _building = BuildingGuard::new(&self.building);
 
         let (dim, metric, segment_slots, next_slot, name) = {
-            let inner = self.inner.read();
+            let inner = self.inner.write();
+            self.building.store(true, AtomicOrdering::Release);
             (
                 inner.meta.vector_size,
                 inner.meta.distance,
@@ -179,7 +184,6 @@ impl CollectionStore {
         };
         let sample_budget = guard.sample_bytes;
 
-        self.building.store(true, AtomicOrdering::Relaxed);
         self.build_points_total
             .store(total as u64, AtomicOrdering::Relaxed);
         self.build_inserted.store(0, AtomicOrdering::Relaxed);
@@ -212,12 +216,50 @@ impl CollectionStore {
                 .fetch_add(live as u64, AtomicOrdering::Relaxed);
         }
         let published = !built.is_empty();
-        files.ivf_segments.store(Arc::new(built));
         self.build_inserted
             .store(total as u64, AtomicOrdering::Relaxed);
-        self.building.store(false, AtomicOrdering::Relaxed);
+        let retained_len = {
+            // Serialize publication with `register_slot`: no writer may clone
+            // the old segment list and store it over this publication, and no
+            // slot committed during the build may be dropped before it is
+            // either covered by `built` or retained in `pending`.
+            let _inner = self.inner.write();
+            #[cfg(debug_assertions)]
+            let ranges: Vec<(u32, u32)> = built.iter().map(|s| (s.start, s.end)).collect();
+            files.ivf_segments.store(Arc::new(built));
+            let mut pending = self.pending.lock();
+            if published {
+                // [0, boundary) is served by the fresh segments. Concurrent
+                // inserts and the unbuilt partial tail stay exact-scanned.
+                pending.retain(|slot| (*slot as u64) >= boundary as u64);
+                let tail_end = next_slot.min(u32::MAX as u64) as u32;
+                if boundary < tail_end {
+                    // Defensive backfill: every live slot in the partial tail
+                    // must be queued so the published index covers it.
+                    let tombstones = files.tombstones.load();
+                    let queued: std::collections::HashSet<u32> =
+                        pending.iter().copied().collect();
+                    let mut missing = Vec::new();
+                    for slot in boundary..tail_end {
+                        if !tombstones.bit(slot as usize) && !queued.contains(&slot) {
+                            missing.push(slot);
+                        }
+                    }
+                    pending.extend(missing);
+                }
+            }
+            let len = pending.len();
+            drop(pending);
+            #[cfg(debug_assertions)]
+            if published {
+                self.debug_assert_ann_coverage(next_slot, &ranges);
+            }
+            self.building.store(false, AtomicOrdering::Release);
+            len
+        };
+        _building.disarm();
         self.needs_rebuild
-            .store(self.pending_len() >= step as usize, AtomicOrdering::Relaxed);
+            .store(retained_len >= step as usize, AtomicOrdering::Relaxed);
         if published {
             self.metrics
                 .record_index_build(IndexTier::Ivf, build_started.elapsed());
@@ -374,13 +416,29 @@ impl CollectionStore {
             }
         }
         segments.sort_by_key(|segment| segment.start);
-        files.ivf_segments.store(Arc::new(segments));
-        let retained: Vec<u32> = pending
-            .into_iter()
-            .filter(|slot| (*slot as u64) >= boundary as u64 || failed.contains(slot))
-            .collect();
-        let retained_len = retained.len();
-        self.pending.lock().extend(retained);
+        let retained_len = {
+            // Publish and reconcile under the store write lock so a
+            // concurrent `register_slot` cannot clone the pre-drain segment
+            // list over this publication (losing slots that left `pending`
+            // in this pass).
+            let _inner = self.inner.write();
+            #[cfg(debug_assertions)]
+            let ranges: Vec<(u32, u32)> = segments.iter().map(|s| (s.start, s.end)).collect();
+            files.ivf_segments.store(Arc::new(segments));
+            let retained: Vec<u32> = pending
+                .into_iter()
+                .filter(|slot| (*slot as u64) >= boundary as u64 || failed.contains(slot))
+                .collect();
+            let mut p = self.pending.lock();
+            p.extend(retained);
+            let len = p.len();
+            drop(p);
+            #[cfg(debug_assertions)]
+            if !ranges.is_empty() {
+                self.debug_assert_ann_coverage(next_slot, &ranges);
+            }
+            len
+        };
         self.needs_rebuild
             .store(retained_len >= step as usize, AtomicOrdering::Relaxed);
     }

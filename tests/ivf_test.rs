@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread;
 
+use simvec::storage::{CollectionStore, WalPoint, WalRecord};
 use simvec::{
     CollectionConfig, DistanceMetric, FilterCondition, IndexKind, IvfConfig, LocalVectorEngine,
     PointId, SearchQuery, VectorFilter, VectorPoint,
@@ -624,4 +625,92 @@ fn drift_triggers_rebuild() {
         after, 70,
         "drift above threshold must trigger an automatic rebuild"
     );
+}
+
+/// Small storage segments force a build to stop at a segment boundary while
+/// concurrent inserts land in the partial tail (exact-scanned through
+/// `pending`) and later cross into complete segments. Every committed point
+/// must stay visible across repeated build/drop cycles.
+#[test]
+fn segmented_build_window_keeps_tail_and_cross_segment_slots_visible() {
+    const SEGMENT_SLOTS: u32 = 8;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config_ivf = ivf_config();
+    // Probe every list per segment so the assertion isolates slot coverage
+    // (segment assignment or pending) from nprobe recall.
+    config_ivf.default_nprobe = 4;
+    let config = CollectionConfig::new(DIM, DistanceMetric::Euclid).with_ivf(config_ivf);
+    let store = Arc::new(
+        CollectionStore::create_with_segment_slots(
+            &dir.path().join("vec"),
+            "col",
+            &config,
+            SEGMENT_SLOTS,
+        )
+        .unwrap(),
+    );
+    // Seed exactly four complete segments (32 slots) so concurrent writes
+    // begin in the partial tail `[32, ...)` that a build never indexes.
+    for id in 0..32usize {
+        let mut v = [50.0f32; DIM];
+        v[id % DIM] += (id as f32 + 1.0) * 0.01;
+        let point = VectorPoint::new(format!("seed_{id}"), v.to_vec());
+        store
+            .apply_ops(&[WalRecord::Upsert {
+                point: WalPoint::from_point(&point).unwrap(),
+            }])
+            .unwrap();
+    }
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let inserted: Arc<std::sync::Mutex<Vec<Vec<f32>>>> = Arc::default();
+    let mut writers = Vec::new();
+    for w in 0..2usize {
+        let store = Arc::clone(&store);
+        let stop = Arc::clone(&stop);
+        let inserted = Arc::clone(&inserted);
+        writers.push(thread::spawn(move || {
+            let mut i = 0usize;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut v = [50.0f32; DIM];
+                v[(i + w) % DIM] += 0.5 + (i as f32) * 0.001 + (w as f32) * 0.1;
+                let point = VectorPoint::new(format!("w{w}_{i}"), v.to_vec());
+                if store
+                    .apply_ops(&[WalRecord::Upsert {
+                        point: WalPoint::from_point(&point).unwrap(),
+                    }])
+                    .is_err()
+                {
+                    break;
+                }
+                inserted.lock().unwrap().push(v.to_vec());
+                i += 1;
+            }
+        }));
+    }
+
+    for _ in 0..2 {
+        store.build_index().unwrap();
+        store.drop_index().unwrap();
+    }
+    store.build_index().unwrap();
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for w in writers {
+        w.join().expect("writer thread must not panic");
+    }
+
+    let all = inserted.lock().unwrap().clone();
+    assert!(!all.is_empty(), "writers must have inserted during builds");
+    for v in &all {
+        let hits = store
+            .search(&SearchQuery::new(v.clone(), 1).with_vector(true))
+            .unwrap();
+        assert_eq!(hits.len(), 1, "no result for query {v:?}");
+        assert_eq!(
+            hits[0].vector.as_deref(),
+            Some(v.as_slice()),
+            "segmented IVF point written during a build window went missing"
+        );
+    }
 }

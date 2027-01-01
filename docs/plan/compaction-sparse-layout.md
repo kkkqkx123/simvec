@@ -72,7 +72,7 @@ C-A（干净**前缀**段硬链接）已在前三个提交落地。C-B 把「只
 **明确不改的路径**（审计结论）：`store_read.rs` 的 `filter_match_ids`/`scroll`/`scroll_by_filter`、`search/exact.rs`、`search/quantized.rs`、`index_lifecycle/hnsw.rs`/`ivf.rs`、`store_payload.rs` 的声明循环、`quota.rs` 的 `first_free_in` ——
 它们全部以 `tombstones.bit(slot)` 为第一道过滤，空洞已标死（D2），因此无需新增「段是否存在」分支；`first_free_in` 的扫描区间是 `[tail_base(next_slot), next_slot)`，只覆盖尾段已分配区，不可能把地址分配到空洞里。
 
-**已知边界**：`quota_used_bytes()` 仍按 `slot_capacity × stride` 估算（地址空间上界），稀疏代的实际磁盘占用小于该估算 —— 对准入是保守方向；如需精确值可后续改为按现存段累计。
+**已知边界**：`quota_used_bytes()` 仍按 `slot_capacity × stride` 估算（地址空间上界），稀疏代的实际磁盘占用小于该估算 —— 对准入是保守方向；如需精确值可后续改为按现存段累计。偏差范围不止 `slot_capacity × stride`（按 `next_slot` 的指针表/载荷页/HNSW 图节点同样被空洞抬高）以及改进设计见 `docs/plan/sparse-quota-estimate.md`。
 
 ## 6. 测试与验收
 

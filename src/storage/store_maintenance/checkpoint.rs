@@ -72,6 +72,42 @@ impl CollectionStore {
         let gate_started = std::time::Instant::now();
         let _gate = self.queue.quiesce();
         let mut inner = self.inner.write();
+        // Every address of the generation must carry a usable per-segment
+        // water mark before `min_persisted` reduces over them. Unbounded
+        // growth appends trailing empty segments (`vectors.grow` materialises
+        // their directories) and a reopen rebuilds the arrays only up to the
+        // allocated frontier, so those cells may be missing or default to 0.
+        // The bulk flush's early-return branch resizes them to 0 as well; a 0
+        // would pin `min_persisted` — and therefore the generation lsn — to 0
+        // while the WAL ack advances, and the next open would reject the
+        // collection as corrupt (`WAL ack N is newer than generation lsn 0`).
+        // A present segment with no allocated slot holds no bytes, so its
+        // mark is the current applied frontier; a sparse hole holds no files
+        // at all and stays `u64::MAX` durable so the ACK ignores it.
+        if inner.meta.segment_slots > 0 {
+            let segment_slots = inner.meta.segment_slots;
+            let starts = self.data_arc().vectors.starts();
+            let needed = starts
+                .iter()
+                .map(|&start| start as usize / segment_slots as usize + 1)
+                .max()
+                .unwrap_or(0);
+            inner.ensure_segment_len(needed);
+            let next_slot = inner.meta.next_slot;
+            let applied_watermark = inner.meta.last_applied_txn;
+            for index in 0..needed {
+                let start = index as u64 * u64::from(segment_slots);
+                if starts.binary_search(&(start as u32)).is_err() {
+                    inner.segment_applied[index] = 0;
+                    inner.segment_persisted[index] = u64::MAX;
+                } else if start >= next_slot {
+                    inner.segment_applied[index] =
+                        inner.segment_applied[index].max(applied_watermark);
+                    inner.segment_persisted[index] =
+                        inner.segment_persisted[index].max(applied_watermark);
+                }
+            }
+        }
         // Everything at or below this mark is durable in every segment. It is
         // the checkpoint's publishable frontier, and it is what the generation
         // and the truncate below may claim: a racing write above it stays in

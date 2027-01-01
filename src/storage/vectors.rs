@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use memmap2::{Mmap, MmapOptions};
@@ -188,6 +189,11 @@ pub struct Vectors {
     /// Snapshots expose the absent entries as a shared empty mapping, keeping
     /// `snapshot() -> Vec<Arc<Mmap>>` and every `slot / c` reader unchanged.
     segments: RwLock<Vec<Option<Arc<VectorSegment>>>>,
+    /// Number of `Some` entries in `segments` (the present-segment count
+    /// `|S|`). Cached so quota estimation can derive the physical slot
+    /// footprint without taking the lock or allocating. Only construction and
+    /// `grow` change the table; compaction publishes a fresh `Vectors`.
+    existing_segments: AtomicU32,
 }
 
 impl Vectors {
@@ -218,6 +224,7 @@ impl Vectors {
             segment_slots,
             dtype_meta,
             segments: RwLock::new(vec![Some(Arc::new(segment))]),
+            existing_segments: AtomicU32::new(1),
         })
     }
 
@@ -283,12 +290,14 @@ impl Vectors {
                 dtype_meta,
             )?)));
         }
+        let existing = segments.iter().filter(|segment| segment.is_some()).count() as u32;
         Ok(Self {
             dir: dir.to_path_buf(),
             dim,
             segment_slots,
             dtype_meta,
             segments: RwLock::new(segments),
+            existing_segments: AtomicU32::new(existing),
         })
     }
 
@@ -322,6 +331,17 @@ impl Vectors {
             .collect()
     }
 
+    /// Number of physical segments present in this generation (`|S|`).
+    ///
+    /// Sparse generations leave holes in the address space, so
+    /// `existing_segment_count() × segment_slots` is the physical slot
+    /// footprint of the per-segment files and can be far below
+    /// `slot_capacity()` (the address-space bound). Quota estimation uses it
+    /// as the basis for per-slot file charges.
+    pub fn existing_segment_count(&self) -> u32 {
+        self.existing_segments.load(Ordering::Relaxed)
+    }
+
     /// One read guard covering every slot address of the generation, in slot
     /// order. Absent segments appear as [`empty_mapping`]: their rows read as
     /// `None`, so a scan over the snapshot skips them without a special case.
@@ -349,6 +369,10 @@ impl Vectors {
         let segment = VectorSegment::create(&path, self.dim, self.segment_slots, self.dtype_meta)?;
         snapshot::write(&seg_dir.join(VECTOR_DTYPE_FILE), &self.dtype_meta)?;
         segments.push(Some(Arc::new(segment)));
+        // `grow` only appends `Some` entries; publish the new count while the
+        // write guard is still held so no reader can observe a table/count
+        // mismatch through this lock.
+        self.existing_segments.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
