@@ -45,7 +45,9 @@ impl CollectionStore {
         // the configured payload geometry rather than the historical default.
         let blocks_per_page =
             (self.storage.payload_page_size / self.storage.payload_block_size).max(1) as u64;
-        let pages = allocated_existing.div_ceil(blocks_per_page).max(1);
+        // An empty collection owns no payload page; only allocated slots (or
+        // an already materialised page) create one.
+        let pages = allocated_existing.div_ceil(blocks_per_page);
         // The slot-based page count is a lower-bound layout estimate; large
         // payloads can consume many blocks per slot. Use the actual
         // materialised page bytes across all present payload segments when
@@ -329,6 +331,10 @@ impl CollectionStore {
                     .estimated_bytes_at_capacity(projected_capacity)
                     .saturating_sub(inner.payload_indexes.estimated_bytes()),
             );
+            // Equality filter bitmaps grow with the slot range: charge one
+            // full-width bitmap's worth (1 bit per new slot) as a conservative
+            // lower bound for the fields that see new values.
+            extra = extra.saturating_add(capacity_growth.div_ceil(8));
         }
         // Per allocated slot terms: payload pointer table plus HNSW nodes.
         extra = extra.saturating_add(fresh.saturating_mul(12));
@@ -339,20 +345,26 @@ impl CollectionStore {
             }
         }
         // Payload data pages grow stepwise; charge the page boundary delta in
-        // addition to the raw payload bytes supplied by the caller.
+        // addition to the raw payload bytes supplied by the caller. Both the
+        // new slots (one block floor each) and the payload's own blocks can
+        // cross a page boundary.
+        let block_bytes = self.storage.payload_block_size.max(1) as u64;
         let blocks_per_page =
-            (self.storage.payload_page_size / self.storage.payload_block_size).max(1) as u64;
-        let pages_now = allocated.div_ceil(blocks_per_page).max(1);
+            (self.storage.payload_page_size as u64 / block_bytes).max(1);
+        let payload_blocks = payload_bytes.div_ceil(block_bytes);
+        let pages_now = allocated.div_ceil(blocks_per_page);
         let pages_next = allocated
             .saturating_add(fresh)
-            .div_ceil(blocks_per_page)
-            .max(1);
+            .saturating_add(payload_blocks)
+            .div_ceil(blocks_per_page);
         extra = extra.saturating_add(
             pages_next
                 .saturating_sub(pages_now)
                 .saturating_mul(self.storage.payload_page_size as u64),
         );
-        // WAL record framing/overhead on top of the payload bytes.
+        // WAL record body: the serialized vector row plus per-record framing.
+        // The payload JSON bytes are covered by `payload_bytes` below.
+        extra = extra.saturating_add(fresh.saturating_mul(stride));
         extra = extra.saturating_add(fresh.saturating_mul(64));
         if payload_bytes > 0 {
             extra = extra.saturating_add(64);

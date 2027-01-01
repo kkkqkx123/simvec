@@ -442,7 +442,7 @@ fn promote_and_restore_rebind_the_engine_ledger_without_stale_charges() {
 }
 
 #[test]
-fn payload_replacement_shrinking_or_equal_is_admitted_over_budget() {
+fn payload_replacement_growth_accounting_matches_payload_storage_kind() {
     let dir = tempfile::tempdir().unwrap();
     let engine = LocalVectorEngine::open(dir.path()).unwrap();
     let big = "x".repeat(4096);
@@ -471,7 +471,11 @@ fn payload_replacement_shrinking_or_equal_is_admitted_over_budget() {
     };
     let engine = LocalVectorEngine::open_with_storage(dir.path(), storage).unwrap();
     assert!(engine.process_metrics().memory_over_budget);
-    for collection in ["d", "n", "k"] {
+
+    // Dense payload pages reuse freed blocks at checkpoint, so an equal/smaller
+    // replacement is not positive growth and stays admissible over budget.
+    {
+        let collection = "d";
         let equal: Payload = [("k".to_string(), serde_json::json!("y".repeat(4096)))]
             .into_iter()
             .collect();
@@ -507,7 +511,6 @@ fn payload_replacement_shrinking_or_equal_is_admitted_over_budget() {
             ),
             Err(VectorSearchError::InsufficientSpace { .. })
         ));
-        // Genuine growth must still be rejected while over budget.
         let grown: Payload = [("k".to_string(), serde_json::json!("w".repeat(4096)))]
             .into_iter()
             .collect();
@@ -515,6 +518,31 @@ fn payload_replacement_shrinking_or_equal_is_admitted_over_budget() {
             engine.set_payload(collection, &PointId::Num(0), grown),
             Err(VectorSearchError::InsufficientSpace { .. })
         ));
+    }
+
+    // Named/kind payload streams are append-only: every replacement writes a
+    // fresh blob and old blobs are reclaimed only by compaction, so shrinking
+    // and equal replacements still count as growth and are rejected over budget.
+    for collection in ["n", "k"] {
+        let equal: Payload = [("k".to_string(), serde_json::json!("y".repeat(4096)))]
+            .into_iter()
+            .collect();
+        assert!(matches!(
+            engine.set_payload(collection, &PointId::Num(0), equal),
+            Err(VectorSearchError::InsufficientSpace { .. })
+        ));
+        let smaller: Payload = [("k".to_string(), serde_json::json!("z"))]
+            .into_iter()
+            .collect();
+        assert!(matches!(
+            engine.set_payload(collection, &PointId::Num(0), smaller),
+            Err(VectorSearchError::InsufficientSpace { .. })
+        ));
+        let got = engine.get(collection, &PointId::Num(0)).unwrap().unwrap();
+        assert_eq!(
+            got.payload.as_ref().unwrap().get("k"),
+            Some(&serde_json::json!(big))
+        );
     }
 }
 
@@ -609,4 +637,39 @@ fn named_fused_search_checks_only_the_external_query_window() {
         ),
         Err(VectorSearchError::InvalidConfig(_))
     ));
+}
+
+#[test]
+fn kind_multi_arena_bytes_are_charged_to_the_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LocalVectorEngine::open(dir.path()).unwrap();
+    let cfg = CollectionConfig::with_multi(
+        DIM,
+        DistanceMetric::Cosine,
+        simvec::types::MultiConfig::new(4),
+    );
+    engine.create_collection("m", &cfg).unwrap();
+    let empty = engine.maintenance_status("m").unwrap().quota_used_bytes;
+    let point = VectorPoint::with_data(
+        0,
+        VectorData::Multi(simvec::types::MultiVector::new(vec![
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0, 0.0],
+        ])),
+    );
+    engine.upsert("m", point).unwrap();
+    let used = engine.maintenance_status("m").unwrap().quota_used_bytes;
+    // Multi vectors live in the arena's vector region plus a 16-byte offset
+    // record; both must be part of the admission estimate.
+    assert!(
+        used >= empty + 2 * DIM as u64 * 4 + 16,
+        "quota must include Multi arena vectors and offset records: {empty} -> {used}"
+    );
+    engine.delete("m", &PointId::Num(0)).unwrap();
+    engine.compact_collection("m").unwrap();
+    let compacted = engine.maintenance_status("m").unwrap().quota_used_bytes;
+    assert!(
+        compacted < used,
+        "compaction must reclaim the Multi arena bytes: {used} -> {compacted}"
+    );
 }

@@ -176,6 +176,15 @@ impl MultiArena {
         self.state.read().slots
     }
 
+    /// Bytes occupied by this arena on disk: the vector region plus every
+    /// slot's fixed-size offset record.
+    pub(crate) fn stored_bytes(&self) -> u64 {
+        let state = self.state.read();
+        state
+            .vec_len
+            .saturating_add(state.slots.saturating_mul(OFFSET_RECORD_BYTES as u64))
+    }
+
     pub(crate) fn mapped_bytes(&self) -> u64 {
         self.state.read().vec_len
     }

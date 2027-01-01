@@ -78,11 +78,12 @@ fn simulated_current_payload(
         .and_then(|point| point.payload.clone())
 }
 
-/// Net positive payload growth for a record batch. Upsert payloads are
-/// charged in full (a new slot is allocated); whole-payload and field
-/// replacements are charged only by their positive delta, so replacing a
-/// payload with a smaller or equal one is not growth and stays admissible
-/// even when the collection or engine is already over budget.
+/// Payload bytes an append-only payload stream will grow by for a record
+/// batch. Named/kind payloads are written to `payloads.bin` as fresh blobs on
+/// replacement and old blobs are reclaimed only by compaction, so every
+/// record that dirties a point's payload appends its full new serialized
+/// size. Charging only the logical delta would let a smaller/equal replacement
+/// over an already over-budget collection keep growing the file unbounded.
 fn payload_growth_projection(inner: &Inner, records: &[WalRecord]) -> u64 {
     let mut simulated: HashMap<String, Option<Payload>> = HashMap::new();
     let mut growth = 0u64;
@@ -92,17 +93,22 @@ fn payload_growth_projection(inner: &Inner, records: &[WalRecord]) -> u64 {
                 let parsed = payload
                     .as_deref()
                     .and_then(|json| serde_json::from_str::<Payload>(json).ok());
-                growth = growth.saturating_add(payload.as_ref().map_or(0, |s| s.len() as u64));
+                let new_len = parsed
+                    .as_ref()
+                    .map_or(0, |p| payload_serialized_len(Some(p)))
+                    .max(payload.as_ref().map_or(0, |s| s.len() as u64));
+                growth = growth.saturating_add(new_len);
                 simulated.insert(id.clone(), parsed);
             }
             WalRecord::SetPayload { point_id, payload } => {
                 let parsed = payload
                     .as_deref()
                     .and_then(|json| serde_json::from_str::<Payload>(json).ok());
-                let old = simulated_current_payload(inner, &simulated, point_id);
-                let old_len = payload_serialized_len(old.as_ref());
-                let new_len = payload_serialized_len(parsed.as_ref());
-                growth = growth.saturating_add(new_len.saturating_sub(old_len));
+                let new_len = parsed
+                    .as_ref()
+                    .map_or(0, |p| payload_serialized_len(Some(p)))
+                    .max(payload.as_ref().map_or(0, |s| s.len() as u64));
+                growth = growth.saturating_add(new_len);
                 simulated.insert(point_id.clone(), parsed);
             }
             WalRecord::SetPayloadField {
@@ -111,12 +117,10 @@ fn payload_growth_projection(inner: &Inner, records: &[WalRecord]) -> u64 {
                 value,
             } => {
                 let old = simulated_current_payload(inner, &simulated, point_id);
-                let old_len = payload_serialized_len(old.as_ref());
                 if let Some(parsed_value) = serde_json::from_str::<serde_json::Value>(value).ok() {
                     let mut payload = old.unwrap_or_default();
                     payload.insert(key.clone(), parsed_value);
-                    let new_len = payload_serialized_len(Some(&payload));
-                    growth = growth.saturating_add(new_len.saturating_sub(old_len));
+                    growth = growth.saturating_add(payload_serialized_len(Some(&payload)));
                     simulated.insert(point_id.clone(), Some(payload));
                 }
             }
@@ -127,6 +131,7 @@ fn payload_growth_projection(inner: &Inner, records: &[WalRecord]) -> u64 {
                         payload.remove(key.as_str());
                     }
                 }
+                growth = growth.saturating_add(payload_serialized_len(payload.as_ref()));
                 simulated.insert(point_id.clone(), payload);
             }
             WalRecord::Delete { point_id } => {

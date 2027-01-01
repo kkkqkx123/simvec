@@ -114,7 +114,7 @@ impl NamedStore {
             .ann
             .load()
             .values()
-            .map(|space| space.resident_bytes())
+            .map(|space| space.accounted_bytes())
             .sum();
         vectors
             .saturating_add(postings)
@@ -348,7 +348,12 @@ impl NamedStore {
     /// posting buckets).
     pub fn storage_bytes(&self) -> (u64, u64) {
         let blob_bytes: u64 = self.blobs.load().values().map(|blobs| blobs.len()).sum();
-        let arena_bytes: u64 = self.multi.load().values().map(|arena| arena.len()).sum();
+        let arena_bytes: u64 = self
+            .multi
+            .load()
+            .values()
+            .map(|arena| arena.stored_bytes())
+            .sum();
         (
             blob_bytes + arena_bytes,
             self.postings
@@ -388,7 +393,7 @@ impl NamedStore {
             .ann
             .load()
             .values()
-            .map(|space| space.accounted_bytes())
+            .map(|space| space.resident_bytes())
             .sum();
         directory
             .saturating_add(norms)

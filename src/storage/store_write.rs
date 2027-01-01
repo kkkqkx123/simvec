@@ -182,7 +182,13 @@ impl CollectionStore {
             // The id reservations and the queue position are fixed in this
             // one critical section: together they are the log order. The
             // worker assigns LSNs and slot numbers later, in that same order.
-            let completion = CommitQueue::enqueue(&self.queue, &self.self_weak, ops.to_vec())?;
+            let completion = CommitQueue::enqueue(
+                &self.queue,
+                &self.self_weak,
+                ops.to_vec(),
+                fresh,
+                payload_bytes,
+            )?;
             // Only after the ticket is queued: every `?` above returns before
             // the counters move, and the completion path always settles them.
             inner.inflight_fresh = inner.inflight_fresh.saturating_add(fresh);
@@ -214,13 +220,13 @@ impl CollectionStore {
             Ok(()) => {
                 if let Some(reservation) = reservation {
                     reservation.commit(&collection, self.quota_used_bytes());
-                } else {
-                    // No growth reservation (delete / payload clear) still
-                    // appended WAL bytes to the admission estimate; bring the
-                    // ledger up to date now instead of waiting for the next
-                    // checkpoint/compaction.
-                    self.reconcile_engine_budget();
                 }
+                // Reconcile on every success, not only no-growth batches: a
+                // mixed batch (upserts plus deletes or a shrinking payload)
+                // can lower the net estimate after `commit` applied its
+                // high-water `max`. The version guard keeps a stale snapshot
+                // from overriding a concurrent newer commit.
+                self.reconcile_engine_budget();
             }
             Err(_) => {
                 if completion.was_cancelled() {
@@ -231,6 +237,9 @@ impl CollectionStore {
                     let mut inner = self.inner.write();
                     release_reserved_ids(&mut inner, &reserved_ids);
                     drop(inner);
+                    // A cancelled ticket never reached the worker, so its
+                    // in-flight projection is released here instead.
+                    self.release_inflight(fresh, payload_bytes);
                     self.metrics.record_commit_cancelled();
                 }
                 if let Some(reservation) = reservation {
@@ -242,17 +251,23 @@ impl CollectionStore {
                 self.reconcile_engine_budget();
             }
         }
-        // The ticket settled (applied, cancelled, or failed after logging):
-        // its in-flight slot/payload reservation no longer exists. When it
-        // applied, the estimate already includes the new slots.
-        {
-            let mut inner = self.inner.write();
-            inner.inflight_fresh = inner.inflight_fresh.saturating_sub(fresh);
-            inner.inflight_payload_bytes = inner
-                .inflight_payload_bytes
-                .saturating_sub(payload_bytes);
-        }
         outcome
+    }
+
+    /// Release one ticket's contribution to the dense in-flight projection.
+    /// Called by the commit worker as soon as the ticket reaches a terminal
+    /// state (and by a cancelled writer, since the worker never sees that
+    /// ticket). Subtracting under the store write lock keeps the counters
+    /// coherent with `estimate_locked`.
+    pub(super) fn release_inflight(&self, fresh: u64, payload_bytes: u64) {
+        if fresh == 0 && payload_bytes == 0 {
+            return;
+        }
+        let mut inner = self.inner.write();
+        inner.inflight_fresh = inner.inflight_fresh.saturating_sub(fresh);
+        inner.inflight_payload_bytes = inner
+            .inflight_payload_bytes
+            .saturating_sub(payload_bytes);
     }
 
     /// Apply one queued transaction. Runs on the commit-queue worker, in lsn

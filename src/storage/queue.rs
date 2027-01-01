@@ -288,6 +288,11 @@ pub(super) struct Ticket {
     /// enqueue-to-take delay here so writers can split queueing from
     /// flush and apply in their wait.
     enqueued_at: Instant,
+    /// Slots/payload bytes this transaction added to the store's in-flight
+    /// projection. The worker releases them once the ticket reaches a
+    /// terminal state so an applied batch is never double-counted.
+    pub(super) inflight_fresh: u64,
+    pub(super) inflight_payload_bytes: u64,
 }
 
 struct QueueState {
@@ -464,6 +469,8 @@ impl CommitQueue {
         queue: &Arc<Self>,
         store: &Weak<CollectionStore>,
         ops: Vec<WalRecord>,
+        inflight_fresh: u64,
+        inflight_payload_bytes: u64,
     ) -> Result<Arc<Completion>> {
         let completion = Arc::new(Completion::with_progress(Arc::clone(&queue.progress)));
         let mut state = queue.state.lock();
@@ -476,6 +483,8 @@ impl CommitQueue {
             ops,
             completion: Arc::clone(&completion),
             enqueued_at: Instant::now(),
+            inflight_fresh,
+            inflight_payload_bytes,
         });
         state.waiters.push(Arc::clone(&completion));
         state.in_flight += 1;
@@ -561,6 +570,7 @@ impl CommitQueue {
             // classification for payload cap/page-fit rejections instead of
             // wrapping them as an internal error.
             for ticket in &batch {
+                store.release_inflight(ticket.inflight_fresh, ticket.inflight_payload_bytes);
                 self.settle(&ticket.completion, Err(clone_validation_error(&e)));
             }
             return;
@@ -589,6 +599,7 @@ impl CommitQueue {
             store.abort_unlogged_batch(base, &batch);
             let message = format!("wal group commit failed: {e}");
             for ticket in &batch {
+                store.release_inflight(ticket.inflight_fresh, ticket.inflight_payload_bytes);
                 self.settle(&ticket.completion, Err(internal(&message)));
             }
             return;
@@ -608,6 +619,9 @@ impl CommitQueue {
         }
         for (index, ticket) in batch.iter().enumerate() {
             let outcome = store.apply_queued_txn(base + index as u64, &ticket.ops, Some(self));
+            // This ticket is applied or failed; its in-flight projection no
+            // longer exists. Remaining tickets stay counted until their turn.
+            store.release_inflight(ticket.inflight_fresh, ticket.inflight_payload_bytes);
             // Applied but not acknowledged: the caller must still see the
             // transaction after a crash, and replay must not double-count it.
             super::fault::fault_point("apply_before_ack");
@@ -630,6 +644,9 @@ impl CommitQueue {
                     state
                         .waiters
                         .retain(|w| !Arc::ptr_eq(w, &ticket.completion));
+                }
+                for rest in &batch[index + 1..] {
+                    store.release_inflight(rest.inflight_fresh, rest.inflight_payload_bytes);
                 }
                 self.poison_with(&message, &|rest| {
                     store

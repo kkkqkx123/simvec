@@ -712,6 +712,8 @@ fn poison_mixed_batch_classification() {
             ops: Vec::new(),
             completion: Arc::clone(&queued),
             enqueued_at: Instant::now(),
+            inflight_fresh: 0,
+            inflight_payload_bytes: 0,
         });
         state.waiters.push(Arc::clone(&queued));
         state.waiters.push(Arc::clone(&taken));

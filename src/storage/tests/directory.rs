@@ -739,8 +739,7 @@ fn test_sparse_quota_estimate_charges_present_segments_only() {
         let stride = data.vectors.dtype_meta().bytes_per_vector(4) as u64;
         let blocks_per_page =
             (store.storage.payload_page_size / store.storage.payload_block_size).max(1) as u64;
-        let pages =
-            covered.div_ceil(blocks_per_page).max(1) * store.storage.payload_page_size as u64;
+        let pages = covered.div_ceil(blocks_per_page) * store.storage.payload_page_size as u64;
         let aux = {
             let inner = store.inner.read();
             inner.filter_bitmap.allocated_bytes() as u64

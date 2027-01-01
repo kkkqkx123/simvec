@@ -292,10 +292,15 @@ impl KindStore {
         self.postings.load().was_restored()
     }
 
-    /// (bytes of the vector blob file, bytes of the posting buckets). Both are
-    /// on disk and mapped, not resident.
+    /// (bytes of the vector blob file plus the Multi arena, bytes of the
+    /// posting buckets). All are on disk, not resident.
     pub fn storage_bytes(&self) -> (u64, u64) {
-        (self.blobs.load().len(), self.postings.load().disk_bytes())
+        let blob_bytes = self.blobs.load().len();
+        let arena_bytes = self.multi().map_or(0, |arena| arena.stored_bytes());
+        (
+            blob_bytes.saturating_add(arena_bytes),
+            self.postings.load().disk_bytes(),
+        )
     }
 
     /// Committed JSON bytes held in `payloads.bin`, outside the snapshot.
