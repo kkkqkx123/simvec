@@ -808,6 +808,17 @@ impl LocalVectorEngine {
             .ok_or_else(|| VectorSearchError::CollectionNotFound(collection.to_string()))
     }
 
+    fn snapshot_store(&self, collection: &str) -> Result<Arc<CollectionStore>> {
+        let handle = self
+            .handle(collection)
+            .ok_or_else(|| VectorSearchError::CollectionNotFound(collection.to_string()))?;
+        handle.as_dense().cloned().ok_or_else(|| {
+            VectorSearchError::InvalidConfig(
+                "snapshot is supported for dense collections only".to_string(),
+            )
+        })
+    }
+
     /// Take a point-in-time dense collection snapshot.
     ///
     /// Exact-scan stores have their own generation format and are not mixed
@@ -817,7 +828,7 @@ impl LocalVectorEngine {
         collection: &str,
         dest: impl AsRef<Path>,
     ) -> Result<SnapshotInfo> {
-        self.store(collection)?.snapshot_to(dest)
+        self.snapshot_store(collection)?.snapshot_to(dest)
     }
 
     /// Take a dense snapshot that reuses unchanged files from `base`.
@@ -827,7 +838,8 @@ impl LocalVectorEngine {
         base: impl AsRef<Path>,
         dest: impl AsRef<Path>,
     ) -> Result<SnapshotInfo> {
-        self.store(collection)?.snapshot_to_incremental(base, dest)
+        self.snapshot_store(collection)?
+            .snapshot_to_incremental(base, dest)
     }
 }
 

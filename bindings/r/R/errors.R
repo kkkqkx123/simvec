@@ -9,11 +9,17 @@ stop_simvec <- function(code, message) {
   }
   text <- sprintf("[simvec:%d] %s", code, message)
   cls <- switch(as.character(code),
+    "1" = "simvec_generic_error",
+    "2" = "simvec_internal_error",
+    "7" = "simvec_no_memory_error",
+    "10" = "simvec_io_error",
+    "11" = "simvec_corrupt_data_error",
     "12" = "simvec_not_found",
     "13" = "simvec_already_exists",
     "16" = "simvec_invalid_config",
     "19" = "simvec_invalid_dimension",
     "20" = "simvec_misuse",
+    "21" = "simvec_non_finite_error",
     "22" = "simvec_capacity_exceeded",
     "23" = "simvec_filter",
     "simvec_error"
@@ -62,6 +68,31 @@ is_code <- function(err, code) {
 }
 
 #' @export
+is_generic_error <- function(err) {
+  is_code(err, 1L)
+}
+
+#' @export
+is_internal_error <- function(err) {
+  is_code(err, 2L)
+}
+
+#' @export
+is_no_memory <- function(err) {
+  is_code(err, 7L)
+}
+
+#' @export
+is_io_error <- function(err) {
+  is_code(err, 10L)
+}
+
+#' @export
+is_corrupt_data <- function(err) {
+  is_code(err, 11L)
+}
+
+#' @export
 is_not_found <- function(err) {
   is_code(err, 12L)
 }
@@ -84,6 +115,11 @@ is_invalid_dimension <- function(err) {
 #' @export
 is_misuse <- function(err) {
   is_code(err, 20L)
+}
+
+#' @export
+is_non_finite <- function(err) {
+  is_code(err, 21L)
 }
 
 #' @export

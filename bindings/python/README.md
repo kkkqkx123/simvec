@@ -26,18 +26,22 @@ Method names map one-to-one onto the C API:
 | `upsert` / `upsert_batch` / `upsert_batch_raw` / `delete` / `delete_batch` / `delete_by_filter` | `simvec_upsert` et al |
 | `set_payload` / `merge_payload` / `set_payload_field` / `update_named_vectors` / `apply_txn` / `delete_payload_keys` | `simvec_set_payload` et al |
 | `create_payload_index` / `delete_payload_index` / `list_payload_indexes` | `simvec_create_payload_index` et al |
-| `search` / `search_vector` / `search_vector_ex` / `search_vector_packed` / `get` / `count` / `count_by_filter` / `scroll` / `scroll_by_filter` | `simvec_search` et al |
-| `build_index` / `build_quantization` / `has_index` / `has_quantization` / `drop_index` / `drop_published_index` / `compact` / `drain_pending` / `set_bulk_loading` / `collection_metrics` / `collection_metrics_openmetrics` / `process_metrics_openmetrics` / `run_maintenance_sweep` | `simvec_build_index` et al |
+| `search` / `search_named` / `search_sparse` / `search_vector` / `search_vector_ex` / `search_vector_packed` / `search_vector_packed_ex` / `get` / `count` / `count_by_filter` / `scroll` / `scroll_by_filter` | `simvec_search` et al |
+| `health` / `engine_info` | `simvec_health` / `simvec_engine_info` |
+| `build_index` / `build_quantization` / `has_index` / `has_quantization` / `drop_index` / `drop_published_index` / `compact` / `drain_pending` / `set_bulk_loading` / `collection_metrics` / `collection_metrics_openmetrics` / `process_metrics` / `process_metrics_openmetrics` / `reset_metrics` / `search_stats` / `maintenance_status` / `run_maintenance_sweep` | `simvec_build_index` et al |
 | `promote_temp_collection` / `restore_promote_backup` / `list_temp_collections` / `list_old_backups` | `simvec_promote_temp_collection` et al |
 | `snapshot_collection` / `snapshot_collection_incremental` / `verify_snapshot` / `restore_snapshot` | `simvec_snapshot_collection` et al |
 | `set_default_hnsw_config` / `get_default_hnsw_config` / `set_default_ivf_config` / `get_default_ivf_config` / `set_default_quantization_config` / `get_default_quantization_config` | `simvec_set_default_*` et al |
 
-Error mapping: seven status codes raise typed subclasses of `SimvecError`
-(`NotFoundError`, `AlreadyExistsError`, `InvalidConfigError`,
-`InvalidDimensionError`, `MisuseError`, `CapacityExceededError`,
-`FilterError`). All other non-zero codes (generic error, internal error,
-out of memory, IO error, corrupt data, non-finite element) raise the
-`SimvecError` base with the numeric code kept in the message.
+Error mapping: all 13 non-zero status codes raise typed subclasses of
+`SimvecError` (`GenericError`, `InternalError`, `NoMemoryError`, `IoError`,
+`CorruptDataError`, `NotFoundError`, `AlreadyExistsError`, `InvalidConfigError`,
+`InvalidDimensionError`, `MisuseError`, `NonFiniteError`,
+`CapacityExceededError`, `FilterError`), with the numeric code kept in the
+message. `search_vector_packed` keeps the legacy non-negative threshold
+options; `search_vector_packed_ex` adds explicit threshold, offset and
+Range cap controls. File snapshots are dense-only; named/kind collections
+raise `InvalidConfigError`.
 The `last_code` and `last_message` properties expose the most recent
 native status without raising, useful for logging around caught errors.
 

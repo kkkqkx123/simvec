@@ -33,20 +33,23 @@ Method names follow Go exported camel case and map one-to-one onto the C API:
 | `Upsert` / `UpsertBatch` / `UpsertBatchRaw` / `Delete` / `DeleteBatch` / `DeleteByFilter` | `simvec_upsert` et al |
 | `SetPayload` / `MergePayload` / `SetPayloadField` / `UpdateNamedVectors` / `ApplyTxn` / `DeletePayloadKeys` | `simvec_set_payload` et al |
 | `CreatePayloadIndex` / `DeletePayloadIndex` / `ListPayloadIndexes` | `simvec_create_payload_index` et al |
-| `Search` / `SearchVector` / `SearchVectorEx` / `SearchVectorPacked` / `Get` / `Count` / `CountByFilter` / `Scroll` / `ScrollByFilter` | `simvec_search` et al |
-| `BuildIndex` / `BuildQuantization` / `HasIndex` / `HasQuantization` / `DropIndex` / `DropPublishedIndex` / `Compact` / `DrainPending` / `SetBulkLoading` / `CollectionMetrics` / `CollectionMetricsOpenMetrics` / `ProcessMetricsOpenMetrics` / `RunMaintenanceSweep` | `simvec_build_*` et al |
+| `Search` / `SearchNamed` / `SearchSparse` / `SearchVector` / `SearchVectorEx` / `SearchVectorPacked` / `SearchVectorPackedEx` / `Get` / `Count` / `CountByFilter` / `Scroll` / `ScrollByFilter` | `simvec_search` et al |
+| `Health` / `EngineInfo` | `simvec_health` / `simvec_engine_info` |
+| `BuildIndex` / `BuildQuantization` / `HasIndex` / `HasQuantization` / `DropIndex` / `DropPublishedIndex` / `Compact` / `DrainPending` / `SetBulkLoading` / `CollectionMetrics` / `CollectionMetricsOpenMetrics` / `ProcessMetrics` / `ProcessMetricsOpenMetrics` / `ResetMetrics` / `SearchStats` / `MaintenanceStatus` / `RunMaintenanceSweep` | `simvec_build_*` et al |
 | `PromoteTempCollection` / `RestorePromoteBackup` / `ListTempCollections` / `ListOldBackups` | `simvec_promote_temp_collection` et al |
 | `SnapshotCollection` / `SnapshotCollectionIncremental` / `VerifySnapshot` / `RestoreSnapshot` | `simvec_snapshot_collection` et al |
 | `SetDefaultHnswConfig` / `GetDefaultHnswConfig` / `SetDefaultIvfConfig` / `GetDefaultIvfConfig` / `SetDefaultQuantizationConfig` / `GetDefaultQuantizationConfig` | `simvec_set_default_*` et al |
 
-Error mapping: seven status codes return typed errors wrapping
-`SimvecError` (`NotFoundError`, `AlreadyExistsError`,
-`InvalidConfigError`, `InvalidDimensionError`, `MisuseError`,
-`CapacityExceededError`, `FilterError`). All other non-zero codes
-(generic error, internal error, out of memory, IO error, corrupt data,
-non-finite element) return the `SimvecError` base with the numeric code
-kept in the message. Use the `IsNotFound` family or `CodeOf` to branch
-without parsing message text. The `LastCode` and `LastMessage` accessors
+Error mapping: all 13 non-zero status codes return typed errors wrapping
+`SimvecError` (`GenericError`, `InternalError`, `NoMemoryError`, `IoError`,
+`CorruptDataError`, `NotFoundError`, `AlreadyExistsError`, `InvalidConfigError`,
+`InvalidDimensionError`, `MisuseError`, `NonFiniteError`,
+`CapacityExceededError`, `FilterError`), with the numeric code kept in the
+message. Use the `IsNotFound` / `IsCorruptData` / `IsIoError` / `IsNonFinite`
+family or `CodeOf` to branch without parsing message text.
+`SearchVectorPacked` keeps the legacy options; `SearchVectorPackedEx` accepts
+the full `SearchOptions` controls. File snapshots are dense-only; named/kind
+collections return `InvalidConfigError`. The `LastCode` and `LastMessage` accessors
 expose the most recent native status without returning an error, useful
 for logging around handled failures.
 

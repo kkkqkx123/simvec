@@ -21,6 +21,41 @@ export class SimvecError extends Error {
   }
 }
 
+export class GenericError extends SimvecError {
+  constructor(message, code) {
+    super(message, code);
+    this.name = "GenericError";
+  }
+}
+
+export class InternalError extends SimvecError {
+  constructor(message, code) {
+    super(message, code);
+    this.name = "InternalError";
+  }
+}
+
+export class NoMemoryError extends SimvecError {
+  constructor(message, code) {
+    super(message, code);
+    this.name = "NoMemoryError";
+  }
+}
+
+export class IoError extends SimvecError {
+  constructor(message, code) {
+    super(message, code);
+    this.name = "IoError";
+  }
+}
+
+export class CorruptDataError extends SimvecError {
+  constructor(message, code) {
+    super(message, code);
+    this.name = "CorruptDataError";
+  }
+}
+
 export class NotFoundError extends SimvecError {
   constructor(message, code) {
     super(message, code);
@@ -56,6 +91,13 @@ export class MisuseError extends SimvecError {
   }
 }
 
+export class NonFiniteError extends SimvecError {
+  constructor(message, code) {
+    super(message, code);
+    this.name = "NonFiniteError";
+  }
+}
+
 export class CapacityExceededError extends SimvecError {
   constructor(message, code) {
     super(message, code);
@@ -71,11 +113,17 @@ export class FilterError extends SimvecError {
 }
 
 const CODE_TO_ERROR = new Map([
+  [SIMVEC_ERROR, GenericError],
+  [SIMVEC_INTERNAL, InternalError],
+  [SIMVEC_NOMEM, NoMemoryError],
+  [SIMVEC_IOERR, IoError],
+  [SIMVEC_CORRUPT, CorruptDataError],
   [SIMVEC_NOTFOUND, NotFoundError],
   [SIMVEC_ALREADY_EXISTS, AlreadyExistsError],
   [SIMVEC_INVALID_CONFIG, InvalidConfigError],
   [SIMVEC_INVALID_DIM, InvalidDimensionError],
   [SIMVEC_MISUSE, MisuseError],
+  [SIMVEC_NON_FINITE, NonFiniteError],
   [SIMVEC_CAPACITY_EXCEEDED, CapacityExceededError],
   [SIMVEC_FILTER, FilterError],
 ]);

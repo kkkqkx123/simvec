@@ -14,6 +14,8 @@ class BindingSmokeTest(unittest.TestCase):
                 engine.create_collection("docs", config)
                 self.assertTrue(engine.collection_exists("docs"))
                 self.assertEqual(engine.list_collections(), ["docs"])
+                self.assertTrue(engine.health()["is_healthy"])
+                self.assertEqual(engine.engine_info()["name"], "simvec")
 
                 engine.upsert("docs", "1", [1.0, 0.0, 0.0, 0.0], {"title": "hello"})
                 engine.upsert_batch(
@@ -57,6 +59,11 @@ class BindingSmokeTest(unittest.TestCase):
                     score_threshold=0.0,
                 )
                 self.assertEqual(len(ex_off), 2)
+                packed = engine.search_vector_packed_ex(
+                    "docs", [1.0, 0.0, 0.0, 0.0], limit=5, max_results=1
+                )
+                self.assertEqual(len(packed["ids"]), 1)
+                self.assertEqual(str(packed["ids"][0]), "1")
 
                 point = engine.get("docs", "1")
                 self.assertEqual(point["vectors"][""]["Dense"], [1.0, 0.0, 0.0, 0.0])

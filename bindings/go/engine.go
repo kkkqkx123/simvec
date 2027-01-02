@@ -1065,6 +1065,57 @@ func (e *Engine) SearchVectorPacked(collection string, vector []float32, limit u
 	return parsePacked(buf)
 }
 
+// SearchVectorPackedEx runs the packed binary search channel with the full
+// SearchOptions controls (offset, explicit threshold and Range cap). A nil
+// options pointer falls back to defaults. Payload echo is rejected by the C
+// API when WithPayload is set.
+func (e *Engine) SearchVectorPackedEx(collection string, vector []float32, opts *SearchOptions, filter any) (*PackedResult, error) {
+	var raw []byte
+	var present bool
+	if filter != nil {
+		body, err := jsonBytes(filter)
+		if err != nil {
+			return nil, err
+		}
+		raw, present = body, true
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.handle == nil {
+		return nil, newError(CodeMisuse, "engine is closed")
+	}
+	cCollection := cString(collection)
+	defer C.free(unsafe.Pointer(cCollection))
+	cFilter := cJSONOrNull(raw, present)
+	if cFilter != nil {
+		defer C.free(unsafe.Pointer(cFilter))
+	}
+	data, size := vectorParts(vector)
+	var cOpts *C.simvec_search_options_t
+	if opts != nil {
+		cOpts = &C.simvec_search_options_t{
+			struct_size:         C.uint32_t(unsafe.Sizeof(C.simvec_search_options_t{})),
+			abi_version:         C.uint32_t(1),
+			limit:               C.uint64_t(opts.Limit),
+			offset:              C.uint64_t(opts.Offset),
+			has_score_threshold: boolToInt(opts.HasScoreThreshold),
+			score_threshold:     C.float(opts.ScoreThreshold),
+			max_results:         C.uint64_t(opts.MaxResults),
+			with_payload:        boolToInt(opts.WithPayload),
+			with_vector:         boolToInt(opts.WithVector),
+		}
+	}
+	var out *C.uint8_t
+	var outLen C.uintptr_t
+	code := C.simvec_search_packed(e.handle, cCollection, data, size, cOpts, cFilter, &out, &outLen)
+	if err := e.fail(code); err != nil {
+		return nil, err
+	}
+	defer C.simvec_free_buffer(out, outLen)
+	buf := C.GoBytes(unsafe.Pointer(out), C.int(outLen))
+	return parsePacked(buf)
+}
+
 // Get fetches one point by id.
 func (e *Engine) Get(collection, id string) (map[string]any, error) {
 	e.mu.RLock()
@@ -1345,6 +1396,42 @@ func (e *Engine) MaintenanceStatus(collection string) (map[string]any, error) {
 		return nil, err
 	}
 	return status, nil
+}
+
+// Health returns the engine health snapshot.
+func (e *Engine) Health() (map[string]any, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.handle == nil {
+		return nil, newError(CodeMisuse, "engine is closed")
+	}
+	var out *C.char
+	if err := e.fail(C.simvec_health(e.handle, &out)); err != nil {
+		return nil, err
+	}
+	var health map[string]any
+	if err := decodeText(out, &health); err != nil {
+		return nil, err
+	}
+	return health, nil
+}
+
+// EngineInfo returns engine identity and capability information.
+func (e *Engine) EngineInfo() (map[string]any, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.handle == nil {
+		return nil, newError(CodeMisuse, "engine is closed")
+	}
+	var out *C.char
+	if err := e.fail(C.simvec_engine_info(e.handle, &out)); err != nil {
+		return nil, err
+	}
+	var info map[string]any
+	if err := decodeText(out, &info); err != nil {
+		return nil, err
+	}
+	return info, nil
 }
 
 // ProcessMetrics returns the engine-level process gauges: stats-window

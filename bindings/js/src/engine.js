@@ -209,6 +209,20 @@ export class Engine {
     return takeString(readPointer(out));
   }
 
+  health() {
+    const handle = this._requireOpen();
+    const out = outPointer();
+    check(functions.simvec_health(handle, out), handle);
+    return takeJson(readPointer(out));
+  }
+
+  engineInfo() {
+    const handle = this._requireOpen();
+    const out = outPointer();
+    check(functions.simvec_engine_info(handle, out), handle);
+    return takeJson(readPointer(out));
+  }
+
   [Symbol.dispose]() {
     this.close();
   }
@@ -572,6 +586,55 @@ export class Engine {
     buf.writeInt32LE(Number(scoreThreshold) >= 0 ? 1 : 0, 24);
     buf.writeFloatLE(Number(scoreThreshold), 28);
     buf.writeBigUInt64LE(0n, 32);
+    buf.writeInt32LE(0, 40);
+    buf.writeInt32LE(withVector ? 1 : 0, 44);
+    const out = outPointer();
+    const outLen = outPointer();
+    check(
+      functions.simvec_search_packed(
+        handle,
+        String(collection),
+        data,
+        BigInt(data.length),
+        buf,
+        encodeJson(filter),
+        out,
+        outLen,
+      ),
+      handle,
+    );
+    const addr = readPointer(out);
+    const length = Number(outLen.readBigUInt64LE(0));
+    let raw;
+    try {
+      raw = Buffer.from(ffi.toBuffer(addr, length));
+    } finally {
+      functions.simvec_free_buffer(addr, BigInt(length));
+    }
+    return parsePacked(raw);
+  }
+
+  searchVectorPackedEx(collection, vector, options = {}) {
+    const handle = this._requireOpen();
+    const data = toFloat32(vector);
+    const {
+      limit = 10,
+      offset = 0,
+      hasScoreThreshold = false,
+      scoreThreshold = 0,
+      maxResults = 0,
+      withVector = false,
+      filter = null,
+    } = options;
+    const buf = Buffer.alloc(48);
+    assertSearchOptionsSize(buf);
+    buf.writeUInt32LE(buf.length, 0);
+    buf.writeUInt32LE(1, 4);
+    buf.writeBigUInt64LE(BigInt(limit), 8);
+    buf.writeBigUInt64LE(BigInt(offset), 16);
+    buf.writeInt32LE(hasScoreThreshold ? 1 : 0, 24);
+    buf.writeFloatLE(Number(scoreThreshold), 28);
+    buf.writeBigUInt64LE(BigInt(maxResults), 32);
     buf.writeInt32LE(0, 40);
     buf.writeInt32LE(withVector ? 1 : 0, 44);
     const out = outPointer();

@@ -87,6 +87,22 @@ simvec_last_message <- function(engine) {
   .Call(C_simvec_last_message, engine$ptr)$payload
 }
 
+#' Engine health snapshot.
+#' @export
+simvec_health <- function(engine) {
+  check_engine(engine)
+  res <- .Call(C_simvec_health, engine$ptr)
+  from_json(payload_or_raise(res))
+}
+
+#' Engine identity and capability information.
+#' @export
+simvec_engine_info <- function(engine) {
+  check_engine(engine)
+  res <- .Call(C_simvec_engine_info, engine$ptr)
+  from_json(payload_or_raise(res))
+}
+
 #' @export
 simvec_create_collection <- function(engine, name, config = NULL) {
   check_engine(engine)
@@ -332,13 +348,57 @@ simvec_search_vector_ex <- function(engine, collection, vector, limit = 10, offs
 simvec_search_vector_packed <- function(engine, collection, vector, limit = 10,
                                       filter = NULL, score_threshold = -1,
                                       with_vector = FALSE) {
+  simvec_search_vector_packed_ex(engine, collection, vector, limit = limit,
+    offset = 0, has_score_threshold = score_threshold >= 0,
+    score_threshold = score_threshold, max_results = 0,
+    with_vector = with_vector, filter = filter)
+}
+
+#' @export
+simvec_search_vector_packed_ex <- function(engine, collection, vector, limit = 10,
+                                           offset = 0, has_score_threshold = FALSE,
+                                           score_threshold = 0, max_results = 0,
+                                           with_vector = FALSE, filter = NULL) {
   check_engine(engine)
   res <- .Call(C_simvec_search_packed, engine$ptr,
     tostring(collection, "collection"), as.numeric(vector),
-    as.numeric(limit), to_json_or_null(filter), as.numeric(score_threshold),
-    isTRUE(with_vector))
+    as.numeric(limit), as.numeric(offset), isTRUE(has_score_threshold),
+    as.numeric(score_threshold), as.numeric(max_results),
+    to_json_or_null(filter), isTRUE(with_vector))
   raw <- payload_or_raise(res)
   parse_packed_buffer(raw)
+}
+
+#' Named-space data search convenience wrapper.
+#' @export
+simvec_search_named <- function(engine, collection, space, data, limit = 10, ...) {
+  query <- list(
+    vectors = list(list(space = tostring(space, "space"), data = data)),
+    limit = limit
+  )
+  extra <- list(...)
+  if (length(extra) > 0L) {
+    query <- c(query, extra)
+  }
+  simvec_search(engine, collection, query)
+}
+
+#' Sparse single-space search convenience wrapper.
+#' @export
+simvec_search_sparse <- function(engine, collection, indices, values, limit = 10, ...) {
+  data <- list(Sparse = list(
+    indices = I(as.integer(indices)),
+    values = I(as.numeric(values))
+  ))
+  query <- list(
+    vectors = list(list(space = "", data = data)),
+    limit = limit
+  )
+  extra <- list(...)
+  if (length(extra) > 0L) {
+    query <- c(query, extra)
+  }
+  simvec_search(engine, collection, query)
 }
 
 parse_packed_buffer <- function(raw) {

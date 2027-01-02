@@ -17,13 +17,22 @@ test("wasm binding requires a wasm-pack build", async () => {
   engine.createCollection("docs", { vector_size: 2, distance: "Dot" });
   engine.upsert("docs", "a", [1, 0], { color: "red" });
   engine.upsertBatch("docs", [{ id: "b", vector: [0, 1], payload: { color: "blue" } }]);
+  engine.upsertBatchRaw("docs", ["a"], [1, 0], 2);
   assert.equal(engine.count("docs"), 2);
   assert.equal(engine.collectionConfig("docs").vector_size, 2);
+  assert.equal(engine.health().is_healthy, true);
+  assert.deepEqual(engine.engineInfo().supported_kinds, ["Dense"]);
 
   const results = engine.search("docs", { vector: [1, 0], limit: 10 });
   assert.equal(results[0].id, "a");
   const shortcut = engine.searchVector("docs", [1, 0], 10);
   assert.equal(shortcut[0].id, "a");
+  const ex = engine.searchVectorEx("docs", [1, 0], { limit: 10, maxResults: 1 });
+  assert.equal(ex.length, 1);
+  const packed = engine.searchVectorPacked("docs", [1, 0], { limit: 10, withVector: true });
+  assert.equal(packed.ids[0], "a");
+  assert.equal(packed.dim, 2);
+  engine.setBulkLoading("docs", true);
 
   engine.mergePayload("docs", "a", { size: "large" });
   engine.setPayloadField("docs", "b", "size", "small");

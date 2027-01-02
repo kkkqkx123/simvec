@@ -333,6 +333,24 @@ int simvec_errcode(struct simvec_engine_t *engine);
 int simvec_last_error(struct simvec_engine_t *engine, char **out);
 
 /**
+ * Engine health snapshot as JSON (`HealthStatus`).
+ *
+ * # Safety
+ * - `engine` must be a valid handle.
+ * - `out` must be a valid out pointer freed with `simvec_free_string`.
+ */
+int simvec_health(struct simvec_engine_t *engine, char **out);
+
+/**
+ * Engine identity and capability report as JSON.
+ *
+ * # Safety
+ * - `engine` must be a valid handle.
+ * - `out` must be a valid out pointer freed with `simvec_free_string`.
+ */
+int simvec_engine_info(struct simvec_engine_t *engine, char **out);
+
+/**
  * Set the engine-wide default HNSW config from JSON.
  *
  * # Safety

@@ -51,6 +51,10 @@ _lib.simvec_last_error.argtypes = [_engine_p, _c_out_str]
 _lib.simvec_last_error.restype = ctypes.c_int
 _lib.simvec_last_error_text.argtypes = []
 _lib.simvec_last_error_text.restype = ctypes.c_void_p
+_lib.simvec_health.argtypes = [_engine_p, _c_out_str]
+_lib.simvec_health.restype = ctypes.c_int
+_lib.simvec_engine_info.argtypes = [_engine_p, _c_out_str]
+_lib.simvec_engine_info.restype = ctypes.c_int
 
 _lib.simvec_create_collection.argtypes = [_engine_p, _c_str, _c_str]
 _lib.simvec_create_collection.restype = ctypes.c_int

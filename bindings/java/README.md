@@ -32,20 +32,24 @@ Method names follow Java camel case and map one-to-one onto the C API:
 | `upsert` / `upsertBatch` / `upsertBatchRaw` / `delete` / `deleteBatch` / `deleteByFilter` | `simvec_upsert` et al |
 | `setPayload` / `mergePayload` / `setPayloadField` / `updateNamedVectors` / `applyTxn` / `deletePayloadKeys` | `simvec_set_payload` et al |
 | `createPayloadIndex` / `deletePayloadIndex` / `listPayloadIndexes` | `simvec_create_payload_index` et al |
-| `search` / `searchVector` / `searchVectorEx` / `searchVectorPacked` / `get` / `count` / `countByFilter` / `scroll` / `scrollByFilter` | `simvec_search` et al |
-| `buildIndex` / `buildQuantization` / `hasIndex` / `hasQuantization` / `dropIndex` / `dropPublishedIndex` / `compact` / `drainPending` / `setBulkLoading` / `collectionMetrics` / `collectionMetricsOpenMetrics` / `processMetricsOpenMetrics` / `runMaintenanceSweep` | `simvec_build_*` et al |
+| `search` / `searchNamed` / `searchSparse` / `searchVector` / `searchVectorEx` / `searchVectorPacked` / `searchVectorPackedEx` / `get` / `count` / `countByFilter` / `scroll` / `scrollByFilter` | `simvec_search` et al |
+| `health` / `engineInfo` | `simvec_health` / `simvec_engine_info` |
+| `buildIndex` / `buildQuantization` / `hasIndex` / `hasQuantization` / `dropIndex` / `dropPublishedIndex` / `compact` / `drainPending` / `setBulkLoading` / `collectionMetrics` / `collectionMetricsOpenMetrics` / `processMetrics` / `processMetricsOpenMetrics` / `resetMetrics` / `searchStats` / `maintenanceStatus` / `runMaintenanceSweep` | `simvec_build_*` et al |
 | `promoteTempCollection` / `restorePromoteBackup` / `listTempCollections` / `listOldBackups` | `simvec_promote_temp_collection` et al |
 | `snapshotCollection` / `snapshotCollectionIncremental` / `verifySnapshot` / `restoreSnapshot` | `simvec_snapshot_collection` et al |
 | `setDefaultHnswConfig` / `getDefaultHnswConfig` / `setDefaultIvfConfig` / `getDefaultIvfConfig` / `setDefaultQuantizationConfig` / `getDefaultQuantizationConfig` | `simvec_set_default_*` et al |
 
-Error mapping: seven status codes throw typed subclasses of
-`SimvecError` (`NotFoundError`, `AlreadyExistsError`,
-`InvalidConfigError`, `InvalidDimensionError`, `MisuseError`,
-`CapacityExceededError`, `FilterError`). All other non-zero codes
-(generic error, internal error, out of memory, IO error, corrupt data,
-non-finite element) throw the `SimvecError` base with the numeric code
-kept in the message and in `getCode()`. Use the `isNotFound` family or
-`codeOf` to branch without parsing message text. The `lastCode` and
+Error mapping: all 13 non-zero status codes throw typed subclasses of
+`SimvecError` (`GenericError`, `InternalError`, `NoMemoryError`, `IoError`,
+`CorruptDataError`, `NotFoundError`, `AlreadyExistsError`, `InvalidConfigError`,
+`InvalidDimensionError`, `MisuseError`, `NonFiniteError`,
+`CapacityExceededError`, `FilterError`), with the numeric code kept in the
+message and in `getCode()`. Use the `isNotFound` / `isCorruptData` / `isIoError` /
+`isNonFinite` family or `codeOf` to branch without parsing message text.
+`searchVectorPacked` keeps the legacy options; `searchVectorPackedEx` adds
+explicit threshold, offset and Range cap controls. `searchNamed` and
+`searchSparse` are convenience wrappers over `search`. File snapshots are
+dense-only; named/kind collections throw `InvalidConfigError`. The `lastCode` and
 `lastMessage` accessors expose the most recent native status without
 throwing, useful for logging around handled failures.
 

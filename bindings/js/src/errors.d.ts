@@ -17,11 +17,17 @@ export class SimvecError extends Error {
   code: number;
   constructor(message: string, code: number);
 }
+export class GenericError extends SimvecError {}
+export class InternalError extends SimvecError {}
+export class NoMemoryError extends SimvecError {}
+export class IoError extends SimvecError {}
+export class CorruptDataError extends SimvecError {}
 export class NotFoundError extends SimvecError {}
 export class AlreadyExistsError extends SimvecError {}
 export class InvalidConfigError extends SimvecError {}
 export class InvalidDimensionError extends SimvecError {}
 export class MisuseError extends SimvecError {}
+export class NonFiniteError extends SimvecError {}
 export class CapacityExceededError extends SimvecError {}
 export class FilterError extends SimvecError {}
 

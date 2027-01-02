@@ -12,6 +12,8 @@ export declare class Engine {
   readonly closed: boolean;
   close(): void;
   [Symbol.dispose](): void;
+  health(): JsonObject;
+  engineInfo(): JsonObject;
   createCollection(name: string, config?: unknown): void;
   deleteCollection(name: string): void;
   collectionExists(name: string): boolean;
@@ -20,6 +22,12 @@ export declare class Engine {
   collectionConfig(name: string): unknown;
   upsert(collection: string, id: string | number, vector: number[] | Float32Array, payload?: unknown): void;
   upsertBatch(collection: string, points: unknown[]): void;
+  upsertBatchRaw(
+    collection: string,
+    ids: Array<string | number>,
+    vectors: number[] | Float32Array,
+    dim: number,
+  ): void;
   delete(collection: string, id: string | number): void;
   deleteBatch(collection: string, ids: Array<string | number>): void;
   deleteByFilter(collection: string, filter: unknown): number;
@@ -41,6 +49,33 @@ export declare class Engine {
     withPayload?: boolean,
     withVector?: boolean,
   ): unknown[];
+  searchVectorEx(
+    collection: string,
+    vector: number[] | Float32Array,
+    options?: {
+      limit?: number;
+      offset?: number;
+      hasScoreThreshold?: boolean;
+      scoreThreshold?: number;
+      maxResults?: number;
+      withPayload?: boolean;
+      withVector?: boolean;
+      filter?: unknown;
+    },
+  ): unknown[];
+  searchVectorPacked(
+    collection: string,
+    vector: number[] | Float32Array,
+    options?: {
+      limit?: number;
+      offset?: number;
+      hasScoreThreshold?: boolean;
+      scoreThreshold?: number;
+      maxResults?: number;
+      withVector?: boolean;
+      filter?: unknown;
+    },
+  ): { ids: string[]; scores: number[]; vectors: number[][] | null; dim: number };
   get(collection: string, id: string | number): unknown;
   count(collection: string): number;
   countByFilter(collection: string, filter: unknown): number;
@@ -54,6 +89,7 @@ export declare class Engine {
   dropPublishedIndex(collection: string): void;
   compact(collection: string): number;
   drainPending(collection: string): void;
+  setBulkLoading(collection: string, enabled: boolean): void;
   collectionMetrics(collection: string): unknown;
   collectionMetricsOpenMetrics(collection: string): string;
   processMetrics(): unknown;
