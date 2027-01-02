@@ -23,9 +23,12 @@ crates.io 的 `simvec` / `simvec-cli` 源码包仍由 `scripts/publish.sh` 发�
 
 GitHub 会在每个 tag 上自动生成源码压缩包（`simvec-X.Y.Z.tar.gz` 与
 `.zip`），源码（含 bindings 目录）从那里取得，不再重复上传一份源码归档；
-bindings 归档仅为省去整仓下载的便利存在，缺它不影响安装路径，因为五端
-binding 本就自带库（bring your own `libsimvec`），发行物里不含预编译
-wheel/jar/npm 包。
+bindings 归档仅为省去整仓下载的便利存在。仓库现有
+`.github/workflows/bindings-release.yml` 会按五平台（Linux x86_64/aarch64、
+macOS x86_64/arm64、Windows x86_64）构建预编译原生库，并由 `tools/ci/`
+打包出带平台标签的 Python wheel、通用 npm tarball、通用 jar、Go 模块包与
+R 源码包；tag 触发时这些包会附加到对应 Release。源码检出仍保留
+`SIMVEC_LIB` / 工作区 `target/{debug,release}` 的本地构建路径。
 
 ## 命名约定
 
@@ -58,11 +61,17 @@ wheel/jar/npm 包。
 
 ## 平台覆盖与构建来源
 
-暂存产物只覆盖 `x86_64-unknown-linux-gnu` 一档：构建机是 devs
-（Ubuntu 18.04，glibc 2.27，x86_64），产物要求 glibc 不低于 2.27 的
-Linux。仓库没有 CI workflow，也没有 macOS、Windows、aarch64 的构建
-来源，发版时不得为这些平台虚构资产；补齐 runner 矩阵后按同一命名
-约定追加对应 triple 的归档即可。
+CLI 与 C 归档的本地暂存仍来自 devs（Ubuntu 18.04，glibc 2.27，x86_64，
+`x86_64-unknown-linux-gnu`）。绑定预编译包由
+`.github/workflows/bindings-release.yml` 的 `build-native` 矩阵产生，覆盖
+`linux-x86_64`、`linux-aarch64`、`macos-x86_64`、`macos-arm64`、
+`windows-x86_64`；`assemble` 作业把 `dist/native/<platform-key>/` 制品打入
+`dist/packages/{python,js,java,go,r}/`。Linux wheel 的 PEP 600 标签按构建机
+glibc 推导（Ubuntu 22.04 为 `manylinux_2_35_x86_64`，Ubuntu 24.04 arm64 为
+`manylinux_2_39_aarch64`）；若需要 `manylinux_2_17` 基线，在对应 manylinux
+容器中运行同一 `tools/ci/build_native.sh`，脚本会按容器 glibc 生成标签。
+未实际产出的平台不得在 Release 中虚构资产。详见
+`docs/plan/prebuilt-native-packaging.md` 与 `tools/ci/README.md`。
 
 构建在 devs 的暖缓存上一次完成：先把与本地 HEAD 不一致的源文件同步
 进 `/data/kkkqkx/simvec/repo/`，再经一条日志落盘的后台命令依次执行
@@ -89,7 +98,7 @@ Release 逐个上传。
   GitHub 识别不到许可。补入 LICENSE 后，两份二进制归档内各带一份。
 - 版本号未 bump：发版时改 `[workspace.package]` 的版本，并同步
   `[workspace.dependencies].simvec` 的重复值（`scripts/publish.sh`
-  会校验漂移）。五端 binding 仍停在 0.1.0（python/js/wasm/java/R 各一份），
+  会校验漂移）。五端 binding 版本为 0.2.2（python/js/wasm/java/R 各一份），
   须决定与引擎版本对齐还是保持独立版本。
 - 没有 CHANGELOG 文件：Release 说明用 `--generate-notes` 依 `dev` 上
   Conventional Commits 生成即可，无需另行维护。

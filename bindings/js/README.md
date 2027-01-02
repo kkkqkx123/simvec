@@ -1,17 +1,19 @@
 # simvec JavaScript binding (node:ffi over libsimvec)
 
 Zero-dependency wrapper around the simvec C API using the Node.js built-in
-`node:ffi` module. The package ships no native code: build the Rust dynamic
-library first and point the wrapper at it.
+`node:ffi` module. npm packages built by `tools/ci` embed prebuilt native
+libraries under `native/<platform-key>/`; source checkouts can still build the
+Rust dynamic library first and point the wrapper at it.
 
 ```sh
 cargo build --features c_api
 SIMVEC_LIB=$PWD/target/debug/libsimvec.so node --experimental-ffi --test bindings/js/tests/
 ```
 
-The loader resolves the library by checking the `SIMVEC_LIB` environment
-variable first, then the `target/debug` and `target/release` outputs under
-the workspace root. A load failure throws with the list of tried paths.
+The loader resolves the library by checking `SIMVEC_LIB` first, then the
+package-embedded `native/<platform-key>/` directory, then the `target/debug`
+and `target/release` outputs under the workspace root. A load failure throws
+with the list of tried paths.
 
 `node:ffi` is experimental and requires the `--experimental-ffi` flag
 (Node 22+). If permission flags are in use, also pass `--allow-ffi`.
@@ -74,8 +76,7 @@ const engine = new Engine("./data", {
 });
 ```
 
-Bundling the shared library into an npm package is follow-up distribution
-work and intentionally out of scope for this binding revision. Until then the
-recommended pairing is the `SIMVEC_LIB` override above against a local
-`cargo build --features c_api` output, keeping binding and library from
-the same checkout.
+npm tarballs are produced by `tools/ci/package_js.sh` with all staged
+platforms embedded (see `docs/plan/prebuilt-native-packaging.md`). For local
+development keep pairing the `SIMVEC_LIB` override above with a
+`cargo build --features c_api` output from the same checkout.

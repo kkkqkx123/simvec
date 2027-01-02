@@ -2,9 +2,39 @@
 
 import ctypes
 import os
+import platform
+import sys
 from pathlib import Path
 
 from . import errors
+
+
+def _platform_key():
+    """Return the native artifact key used by the wheel packaging scripts."""
+    machine = platform.machine().lower()
+    if sys.platform.startswith("linux"):
+        arch = {
+            "x86_64": "x86_64",
+            "amd64": "x86_64",
+            "aarch64": "aarch64",
+            "arm64": "aarch64",
+        }.get(machine, machine)
+        return f"linux-{arch}"
+    if sys.platform == "darwin":
+        arch = "arm64" if machine in ("arm64", "aarch64") else "x86_64"
+        return f"macos-{arch}"
+    if sys.platform in ("win32", "cygwin"):
+        arch = "x86_64" if machine in ("amd64", "x86_64") else machine
+        return f"windows-{arch}"
+    return f"{sys.platform}-{machine}"
+
+
+def _library_names():
+    if sys.platform == "darwin":
+        return ("libsimvec.dylib",)
+    if sys.platform in ("win32", "cygwin"):
+        return ("simvec.dll",)
+    return ("libsimvec.so",)
 
 
 def _candidate_paths():
@@ -12,10 +42,14 @@ def _candidate_paths():
     if explicit:
         yield Path(explicit)
     here = Path(__file__).resolve()
+    # Prebuilt wheels embed exactly one platform library under simvec/_native/.
+    bundled = here.parent / "_native" / _platform_key()
+    for name in _library_names():
+        yield bundled / name
+    # Source checkout fallback for `cargo build --features c_api`.
     for profile in ("debug", "release"):
-        yield here.parents[3] / "target" / profile / "libsimvec.so"
-        yield here.parents[3] / "target" / profile / "libsimvec.dylib"
-        yield here.parents[3] / "target" / profile / "simvec.dll"
+        for name in _library_names():
+            yield here.parents[3] / "target" / profile / name
 
 
 def load_library():

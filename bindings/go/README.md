@@ -1,19 +1,22 @@
 # simvec Go binding (cgo over libsimvec)
 
-Thin Go wrapper around the simvec C API. The package ships no native
-code: build the Rust dynamic library first, then build or test the Go
-module against it. A C toolchain with cgo enabled is required.
+Thin Go wrapper around the simvec C API. Distributable module bundles built
+by `tools/ci/package_go.sh` embed prebuilt static `libsimvec.a` archives under
+`native/<platform-key>/` and vendor `include/simvec.h`; source checkouts can
+still build the Rust library first and build/test against it. A C toolchain
+with cgo enabled is required.
 
 ```sh
 cargo build --features c_api
 cd bindings/go && go test ./...
 ```
 
-The cgo directives point at `../../include/simvec.h` for declarations and
-at the `target/debug` and `target/release` outputs under the workspace root
-for linking, with matching run paths embedded. Against a custom library
-location, override with `CGO_CFLAGS`, `CGO_LDFLAGS`, or `LD_LIBRARY_PATH`
-instead of relying on the default search paths. A link failure names the
+cgo declarations use the vendored `include/simvec.h`. Platform-specific
+`#cgo LDFLAGS` files search `native/<platform-key>/` first and fall back to
+`target/debug` / `target/release` under the workspace root, with matching run
+paths embedded for the dynamic fallback. Against a custom library location,
+override with `CGO_CFLAGS`, `CGO_LDFLAGS`, or `LD_LIBRARY_PATH` instead of
+relying on the bundled / default search paths. A link failure names the
 missing library rather than a list of tried paths, which is the one place
 where this binding cannot mirror the dynamic loaders of the other two
 bindings.
@@ -74,8 +77,7 @@ engine, err = simvec.NewEngineWithStorage("./data", map[string]any{
 })
 ```
 
-Bundling the shared library into a distributable module is follow-up
-distribution work and intentionally out of scope for this binding revision.
-Until then the recommended pairing is the `cargo build --features c_api`
-output above against the same checkout, keeping binding and library from
-the same source.
+A distributable module bundle with prebuilt static libraries is produced by
+`tools/ci/package_go.sh` (see `docs/plan/prebuilt-native-packaging.md`). For
+local development keep pairing the `cargo build --features c_api` output above
+against the same checkout, keeping binding and library from the same source.

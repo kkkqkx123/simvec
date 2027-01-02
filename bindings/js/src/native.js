@@ -5,17 +5,48 @@ import { fileURLToPath } from "node:url";
 
 import { SimvecError } from "./errors.js";
 
+function platformKey() {
+  const arch = process.arch === "arm64" ? (process.platform === "darwin" ? "arm64" : "aarch64") : "x86_64";
+  if (process.platform === "linux") {
+    return `linux-${arch}`;
+  }
+  if (process.platform === "darwin") {
+    return `macos-${arch}`;
+  }
+  if (process.platform === "win32") {
+    return `windows-${process.arch === "x64" ? "x86_64" : process.arch}`;
+  }
+  return `${process.platform}-${process.arch}`;
+}
+
+function libraryNames() {
+  if (process.platform === "darwin") {
+    return ["libsimvec.dylib"];
+  }
+  if (process.platform === "win32") {
+    return ["simvec.dll"];
+  }
+  return ["libsimvec.so"];
+}
+
 function* candidatePaths() {
   const explicit = process.env.SIMVEC_LIB;
   if (explicit) {
     yield explicit;
   }
   const here = path.dirname(fileURLToPath(import.meta.url));
+  // Prebuilt npm packages embed native libraries under native/<platform-key>/.
+  const packageRoot = path.resolve(here, "..");
+  const bundled = path.join(packageRoot, "native", platformKey());
+  for (const name of libraryNames()) {
+    yield path.join(bundled, name);
+  }
+  // Source checkout fallback for `cargo build --features c_api`.
   const root = path.resolve(here, "..", "..", "..");
   for (const profile of ["debug", "release"]) {
-    yield path.join(root, "target", profile, "libsimvec.so");
-    yield path.join(root, "target", profile, "libsimvec.dylib");
-    yield path.join(root, "target", profile, "simvec.dll");
+    for (const name of libraryNames()) {
+      yield path.join(root, "target", profile, name);
+    }
   }
 }
 

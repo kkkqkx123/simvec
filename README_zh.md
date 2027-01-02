@@ -98,7 +98,9 @@ Cosine 在计算时实时求范数，而不是写入时归一化：`vectors.bin`
 |---------|------|------|
 | `lock-metrics` | 关闭 | 编译进邻接表 / 链表写锁等待埋点；指标经 `MetricsSnapshot` 输出 |
 | `simd_portable` | 关闭 | 可移植 `std::simd` 内核（stable Rust 尚不可用）；目前作为占位实现委托给 `naive`，待 `std::simd` 稳定 |
-| `wasm` | 关闭 | 浏览器内存引擎（`bindings/wasm`，经 wasm-bindgen）；原生路径不涉及存储、索引或线程变更 |
+| `wasm` | 关闭 | 浏览器内存引擎（跨平台预编译原生库内嵌打包由 `tools/ci/` 实现，方案说明见 `docs/plan/prebuilt-native-packaging.md`：每个平台构建任务产出 cdylib、静态库与自包含 JNI 桥接，打包脚本再把它们嵌入带平台标签的 wheel、通用 npm tarball、Go 模块包、通用 jar 与 R 源码包。
+
+`bindings/wasm`，经 wasm-bindgen）；原生路径不涉及存储、索引或线程变更 |
 
 ## 可观测性控制
 
@@ -115,11 +117,11 @@ Cosine 在计算时实时求范数，而不是写入时归一化：`vectors.bin`
 
 `c_api` cargo 特性在同一引擎之上暴露稳定的 C ABI：所有入口返回整型状态码，入参一律借用，分配的出参统一用 `simvec_free_string` 释放；配置、查询、过滤器、payload 与检索结果以 JSON 穿越 FFI，直接复用 Rust 侧的 serde 结构。手写的 `include/simvec.h` 与 cbindgen 输出保持对齐（`build.rs` 在 cbindgen 可用时重生成）；用 `cargo build --features c_api` 构建，默认构建仍是纯 Rust rlib。五个本机绑定均可在打开时经 `simvec_open_with_storage_json` 传入部分 `StorageConfig`（JSON 或对象），未知字段会被拒绝。
 
-`bindings/python` 是该 C API 上的纯 Python ctypes 封装，不含任何原生代码：先构建 Rust 动态库，再通过 `SIMVEC_LIB` 指向它（否则回退到 checkout 旁的 `target/debug` / `target/release`）。配置、过滤器、payload 与查询都是普通 dict，向量接受任意浮点序列并以连续 float32 数组传递，`Engine` 把非零状态码映射为类型化异常。在 `bindings/python` 下用 `SIMVEC_LIB=/path/to/libsimvec.so python -m pytest tests -q` 运行烟囱测试。
+`bindings/python` 是该 C API 上的纯 Python ctypes 封装。由 `tools/ci` 构建的平台 wheel 会把预编译 `libsimvec` 内嵌到 `simvec/_native/<platform-key>/`；源码检出仍可先构建 Rust 动态库，通过 `SIMVEC_LIB` 指向它（加载器随后也会检查内嵌目录与 checkout 旁的 `target/debug` / `target/release`）。配置、过滤器、payload 与查询都是普通 dict，向量接受任意浮点序列并以连续 float32 数组传递，`Engine` 把非零状态码映射为类型化异常。在 `bindings/python` 下用 `SIMVEC_LIB=/path/to/libsimvec.so python -m pytest tests -q` 运行烟囱测试。
 
-`bindings/js` 是同构的零依赖 JavaScript 封装：经 Node.js 内建 `node:ffi` 模块调用 C API（Node 22+，需 `--experimental-ffi`），同样经 `SIMVEC_LIB` 解析 `libsimvec` 并回退到 `target/debug` / `target/release`，对外提供驼峰命名的 `Engine` 类与类型化错误。在 `bindings/js` 下用 `SIMVEC_LIB=/path/to/libsimvec.so node --experimental-ffi --test tests/` 运行烟囱测试。
+`bindings/js` 是同构的零依赖 JavaScript 封装：经 Node.js 内建 `node:ffi` 模块调用 C API（Node 22+，需 `--experimental-ffi`），按 `SIMVEC_LIB`、包内 `native/<platform-key>/`、`target/debug` / `target/release` 的顺序解析 `libsimvec`，对外提供驼峰命名的 `Engine` 类与类型化错误。在 `bindings/js` 下用 `SIMVEC_LIB=/path/to/libsimvec.so node --experimental-ffi --test tests/` 运行烟囱测试。
 
-`bindings/go` 是同一 C API 上的薄 cgo 封装，不含原生代码：先构建 Rust 动态库，再针对它构建或测试 Go 模块（需要启用 cgo 的 C 工具链）。配置、过滤器、payload 与查询为可序列化的普通 map 或值，编码为 Rust 侧已理解的 JSON 形状；向量以 `[]float32` 切片作为连续数组穿越边界，`[]float64` 调用者可用 `Float32s` 辅助转换（窄化转换）；点标识为字符串。方法名按 Go 导出的驼峰命名并一对一映射到 C API；十三个状态码全部返回包装 `SimvecError` 的类型化错误，保留数字码。`Engine` 实例可并发使用，但 `Close` 不得与进行中的调用并发执行。构建与测试：
+`bindings/go` 是同一 C API 上的薄 cgo 封装。`tools/ci/package_go.sh` 生成的模块包会在 `native/<platform-key>/` 内嵌预编译静态库 `libsimvec.a`，并把 `include/simvec.h` 放进模块目录；源码检出也仍可针对 `target/debug` / `target/release` 构建（需要启用 cgo 的 C 工具链）。配置、过滤器、payload 与查询为可序列化的普通 map 或值，编码为 Rust 侧已理解的 JSON 形状；向量以 `[]float32` 切片作为连续数组穿越边界，`[]float64` 调用者可用 `Float32s` 辅助转换（窄化转换）；点标识为字符串。方法名按 Go 导出的驼峰命名并一对一映射到 C API；十三个状态码全部返回包装 `SimvecError` 的类型化错误，保留数字码。`Engine` 实例可并发使用，但 `Close` 不得与进行中的调用并发执行。构建与测试：
 
 ```sh
 cargo build --features c_api
@@ -128,7 +130,7 @@ cd bindings/go && go test ./...
 
 针对自定义库位置，改用 `CGO_CFLAGS`、`CGO_LDFLAGS` 或 `LD_LIBRARY_PATH`，而非依赖默认搜索路径。
 
-`bindings/java` 是同一 C API 上的 JNI 封装，不含原生代码：先构建 Rust 动态库与 JNI 桥接，再针对它们构建或测试 Java 包（桥接需要 C 工具链与 JDK 头文件）。加载器按顺序检查 `simvec.jni.lib` 系统属性、`SIMVEC_JNI_LIB` 环境变量、工作区根下的 `target/debug` 与 `target/release` 输出，最后是 `java.library.path`；当 `SIMVEC_LIB` 指定显式 Rust 库路径时，该文件会被预加载，使桥接针对它解析。配置、过滤器、payload 与查询为普通 map 或 list，编码为 Rust 侧已理解的 JSON 形状；向量以 `float[]` 切片作为连续数组穿越边界，另有 `double[]` 重载以拷贝方式窄化转换；点标识为字符串。方法名按 Java 驼峰命名并一对一映射到 C API；十三个状态码全部抛出 `SimvecError` 的类型化子类，保留数字码（可通过 `getCode()` 访问）。`Engine` 实例可并发使用（所有方法均同步）。构建与测试：
+`bindings/java` 是同一 C API 上的 JNI 封装。`tools/ci/package_java.sh` 生成的 jar 会在 `io/simvec/native/<platform-key>/` 内嵌各平台自包含 JNI 桥接（已静态链接 Rust 库），运行时解压到临时缓存加载；源码检出仍先构建 Rust 动态库与 JNI 桥接（桥接需要 C 工具链与 JDK 头文件）。加载器按顺序检查 `simvec.jni.lib` 系统属性、`SIMVEC_JNI_LIB` 环境变量、classpath 内嵌资源、工作区根下的 `target/debug` 与 `target/release` 输出，最后是 `java.library.path`；当 `SIMVEC_LIB` 指定显式 Rust 库路径时，该文件会被预加载，使桥接针对它解析。配置、过滤器、payload 与查询为普通 map 或 list，编码为 Rust 侧已理解的 JSON 形状；向量以 `float[]` 切片作为连续数组穿越边界，另有 `double[]` 重载以拷贝方式窄化转换；点标识为字符串。方法名按 Java 驼峰命名并一对一映射到 C API；十三个状态码全部抛出 `SimvecError` 的类型化子类，保留数字码（可通过 `getCode()` 访问）。`Engine` 实例可并发使用（所有方法均同步）。构建与测试：
 
 ```sh
 cargo build --features c_api
@@ -136,7 +138,7 @@ sh bindings/java/scripts/build-native.sh
 cd bindings/java && mvn test
 ```
 
-`bindings/r` 是同一 C API 上的 R 包，不含原生代码：先构建 Rust 动态库，再针对它安装 R 包（需要 C 工具链）。`configure` 优先检查 `SIMVEC_LIB` 环境变量（显式命名库文件），其次检查工作区根下的 `target/debug` 与 `target/release` 输出。配置、过滤器、payload 与查询为普通 list，经 jsonlite 序列化为 Rust 侧已理解的 JSON 形状；向量为数值向量，由桥接层拷贝转换为连续单精度数组（窄化转换）；点标识为字符串；计数以双精度穿越。函数名为蛇形 `simvec_*`，一对一映射到 C API；十三个状态码全部发出携带 `simvec_error` 基类的类型化条件，保留数字码（可通过 `code` 字段访问）。引擎为持有单个外部指针的环境对象。构建、安装与烟囱测试：
+`bindings/r` 是同一 C API 上的 R 包。`tools/ci/package_r.sh` 生成的源码包会在 `inst/libs/<platform-key>/` 内嵌预编译静态库 `libsimvec.a` 并携带 `src/simvec.h`，安装时只需 C 编译器构建薄 R 桥接。`configure` 优先检查 `SIMVEC_LIB` 环境变量（显式命名库文件），其次检查内嵌 `inst/libs/<platform-key>/`，再次检查工作区根下的 `target/debug` 与 `target/release` 输出。配置、过滤器、payload 与查询为普通 list，经 jsonlite 序列化为 Rust 侧已理解的 JSON 形状；向量为数值向量，由桥接层拷贝转换为连续单精度数组（窄化转换）；点标识为字符串；计数以双精度穿越。函数名为蛇形 `simvec_*`，一对一映射到 C API；十三个状态码全部发出携带 `simvec_error` 基类的类型化条件，保留数字码（可通过 `code` 字段访问）。引擎为持有单个外部指针的环境对象。构建、安装与烟囱测试：
 
 ```sh
 cargo build --features c_api

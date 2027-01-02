@@ -1,9 +1,11 @@
 # simvec Java binding (JNI over libsimvec)
 
-Thin Java wrapper around the simvec C API. The package ships no native
-code: build the Rust dynamic library and the JNI bridge first, then build
-or test the Java package against them. A C toolchain with the JDK headers
-is required for the bridge.
+Thin Java wrapper around the simvec C API. Jars built by
+`tools/ci/package_java.sh` embed a self-contained JNI bridge (Rust static
+library linked in) for each platform under `io/simvec/native/<platform-key>/`;
+source checkouts can still build the Rust dynamic library and the JNI bridge
+first, then build or test the Java package against them. A C toolchain with
+the JDK headers is required for the bridge.
 
 ```sh
 cargo build --features c_api
@@ -13,9 +15,11 @@ cd bindings/java && mvn test
 
 The loader resolves the bridge by checking the `simvec.jni.lib` system
 property first, then the `SIMVEC_JNI_LIB` environment variable, then the
-`target/debug` and `target/release` outputs under the workspace root, and
-finally `java.library.path`. When `SIMVEC_LIB` names an explicit Rust
-library path, that file is preloaded so the bridge resolves against it.
+classpath-bundled `io/simvec/native/<platform-key>/` resource (extracted to
+`java.io.tmpdir/simvec-native/`, overridable with `-Dsimvec.native.cache`),
+then the `target/debug` and `target/release` outputs under the workspace
+root, and finally `java.library.path`. When `SIMVEC_LIB` names an explicit
+Rust library path, that file is preloaded so the bridge resolves against it.
 A load failure names the missing library with the list of tried paths.
 
 Configs, filters, payloads and queries are plain maps or lists encoded to
@@ -76,8 +80,8 @@ try (Engine engine = new Engine("./data",
 }
 ```
 
-Bundling the native libraries into a distributable artifact is follow-up
-distribution work and intentionally out of scope for this binding revision.
-Until then the recommended pairing is the `cargo build --features c_api`
-plus `scripts/build-native.sh` outputs above against the same checkout,
-keeping binding, bridge, and library from the same source.
+A jar with embedded per-platform native bridges is produced by
+`tools/ci/package_java.sh` (see `docs/plan/prebuilt-native-packaging.md`).
+For local development keep pairing the `cargo build --features c_api` plus
+`scripts/build-native.sh` outputs above against the same checkout, keeping
+binding, bridge, and library from the same source.

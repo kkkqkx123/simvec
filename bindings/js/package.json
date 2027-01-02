@@ -1,7 +1,7 @@
 {
   "name": "simvec",
   "version": "0.2.2",
-  "description": "JavaScript binding for the simvec local vector engine (bring your own libsimvec, zero dependencies)",
+  "description": "JavaScript binding for the simvec local vector engine (prebuilt native libraries embedded per platform)",
   "license": "Apache-2.0",
   "type": "module",
   "main": "src/index.js",
@@ -17,5 +17,10 @@
   },
   "scripts": {
     "test": "node --experimental-ffi --test tests/"
-  }
+  },
+  "files": [
+    "src",
+    "native",
+    "README.md"
+  ]
 }

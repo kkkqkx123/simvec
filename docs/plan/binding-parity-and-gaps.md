@@ -2,6 +2,8 @@
 
 本方案根据当前 C API 与 Python / JavaScript / Go / Java / R / WASM 六端绑定的差异制定。所有决策点均给出最终结论；“暂缓”表示本次不实现，但必须用明确错误或文档说明，不能留下模糊行为。安装/分发问题（把动态库打入 wheel、npm、Go 模块、Java 制品、R 包）本次不修改。
 
+> 后续状态：上述“安装/打包暂缓”是当时的范围；跨平台预编译原生库内嵌打包已由 `docs/plan/prebuilt-native-packaging.md` 与 `tools/ci/` 实现（见 `docs/plan/prebuilt-native-packaging.md`）。
+
 ## 总体原则
 
 1. **C API 是唯一契约源**：本机五端只做薄封装，不各自发明语义。

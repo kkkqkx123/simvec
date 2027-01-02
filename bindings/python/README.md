@@ -1,16 +1,19 @@
 # simvec Python binding (ctypes over libsimvec)
 
-Pure-Python wrapper around the simvec C API. The package ships no native
-code: build the Rust dynamic library first and point the wrapper at it.
+Pure-Python ctypes wrapper around the simvec C API. Platform wheels built by
+`tools/ci` embed the prebuilt `libsimvec` under `simvec/_native/<platform-key>/`;
+source checkouts can still build the Rust dynamic library first and point the
+wrapper at it.
 
 ```sh
 cargo build --features c_api
 SIMVEC_LIB=$PWD/target/debug/libsimvec.so python -m pytest bindings/python/tests -q
 ```
 
-The loader resolves the library by checking the `SIMVEC_LIB` environment
-variable first, then the `target/debug` and `target/release` outputs under
-the workspace root. A load failure raises with the list of tried paths.
+The loader resolves the library by checking `SIMVEC_LIB` first, then the
+package-embedded `simvec/_native/<platform-key>/` directory, then the
+`target/debug` and `target/release` outputs under the workspace root. A load
+failure raises with the list of tried paths.
 
 Configs, filters, payloads and queries are plain dicts serialized to the
 JSON shapes the Rust side already understands. Vectors accept any
@@ -70,8 +73,8 @@ result JSON -- at large `k` prefer fetching ids first and reading back
 only the hits actually consumed (`get`, or a second targeted call)
 instead of echoing every candidate.
 
-Bundling the shared library into wheels is follow-up distribution work
-and intentionally out of scope for this binding revision. Until then the
-recommended pairing is the `SIMVEC_LIB` override above against a local
-`cargo build --features c_api` output, keeping binding and library from
-the same checkout.
+Platform wheels are produced by `tools/ci/package_python.py` (see
+`docs/plan/prebuilt-native-packaging.md`); they carry a platform tag and
+contain exactly one `simvec/_native/<platform-key>/` library. For local
+development keep pairing the `SIMVEC_LIB` override above with a
+`cargo build --features c_api` output from the same checkout.

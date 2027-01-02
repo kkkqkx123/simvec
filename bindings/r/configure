@@ -1,34 +1,109 @@
 #!/bin/sh
-# Resolve the prebuilt libsimvec location and generate src/Makevars.
-# SIMVEC_LIB may name the library file explicitly; otherwise the workspace
-# target/debug and target/release outputs next to this checkout are used.
+# Resolve libsimvec and generate src/Makevars.
+#
+# Search order:
+#   1. SIMVEC_LIB explicit path (shared or static archive)
+#   2. Prebuilt library bundled in the package under inst/libs/<platform-key>/
+#      (CI packages libsimvec.a there so the bridge links a self-contained module)
+#   3. Workspace builds under target/{debug,release} next to this checkout
 set -eu
 
-pkg_dir=$(dirname "$0")
+pkg_dir=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$pkg_dir/../.." && pwd)
 
+os=$(uname -s)
+arch=$(uname -m)
+case $os in
+  Linux)
+    case $arch in
+      x86_64|amd64) key=linux-x86_64 ;;
+      aarch64|arm64) key=linux-aarch64 ;;
+      *) key="linux-$arch" ;;
+    esac
+    ;;
+  Darwin)
+    case $arch in
+      arm64|aarch64) key=macos-arm64 ;;
+      *) key=macos-x86_64 ;;
+    esac
+    ;;
+  MINGW*|MSYS*|CYGWIN*) key=windows-x86_64 ;;
+  *) key="$os-$arch" ;;
+esac
+
+static_name=libsimvec.a
+case $os in
+  Darwin) shared_names="libsimvec.dylib" ;;
+  MINGW*|MSYS*|CYGWIN*) shared_names="simvec.dll" ;;
+  *) shared_names="libsimvec.so" ;;
+esac
+
 lib_file=${SIMVEC_LIB:-}
-if [ -z "$lib_file" ]; then
+mode=
+if [ -n "$lib_file" ] && [ -f "$lib_file" ]; then
+  mode=explicit
+fi
+if [ -z "$mode" ]; then
+  if [ -f "$pkg_dir/inst/libs/$key/$static_name" ]; then
+    lib_file="$pkg_dir/inst/libs/$key/$static_name"
+    mode=bundled-static
+  else
+    for name in $shared_names; do
+      if [ -f "$pkg_dir/inst/libs/$key/$name" ]; then
+        lib_file="$pkg_dir/inst/libs/$key/$name"
+        mode=bundled-shared
+        break
+      fi
+    done
+  fi
+fi
+if [ -z "$mode" ]; then
   for profile in debug release; do
-    for name in libsimvec.so libsimvec.dylib simvec.dll; do
+    for name in $shared_names; do
       candidate="$root/target/$profile/$name"
       if [ -f "$candidate" ]; then
         lib_file=$candidate
+        mode=workspace
         break 2
       fi
     done
   done
 fi
 
-if [ -z "$lib_file" ] || [ ! -f "$lib_file" ]; then
+if [ -z "$mode" ]; then
   echo "configure: libsimvec not found; set SIMVEC_LIB or run cargo build --features c_api first." >&2
   exit 1
 fi
 
-lib_dir=$(dirname "$lib_file")
+include_dir="$pkg_dir/src"
+[ -f "$pkg_dir/src/simvec.h" ] || include_dir="$root/include"
 
-sed -e "s|@SIMVEC_INCLUDE@|$root/include|g" \
-    -e "s|@SIMVEC_LIBDIR@|$lib_dir|g" \
+case $lib_file in
+  *.a)
+    case $os in
+      Darwin) system_libs="-liconv -framework Security -framework CoreFoundation" ;;
+      MINGW*|MSYS*|CYGWIN*) system_libs="-lws2_32 -luserenv -lbcrypt -lntdll -ladvapi32" ;;
+      *) system_libs="-lpthread -ldl -lm" ;;
+    esac
+    simvec_libs="$lib_file $system_libs"
+    ;;
+  *)
+    lib_dir=$(dirname "$lib_file")
+    if [ "$mode" = bundled-shared ]; then
+      case $os in
+        Darwin) rpath="-Wl,-rpath,@loader_path/$key" ;;
+        MINGW*|MSYS*|CYGWIN*) rpath= ;;
+        *) rpath="-Wl,-rpath,'\$\$ORIGIN/$key'" ;;
+      esac
+    else
+      rpath="-Wl,-rpath,$lib_dir"
+    fi
+    simvec_libs="-L$lib_dir -lsimvec $rpath"
+    ;;
+esac
+
+sed -e "s|@SIMVEC_INCLUDE@|$include_dir|g" \
+    -e "s|@SIMVEC_LIBS@|$simvec_libs|g" \
     "$pkg_dir/src/Makevars.in" > "$pkg_dir/src/Makevars"
 
-echo "configure: using libsimvec at $lib_file"
+echo "configure: using $mode libsimvec at $lib_file"

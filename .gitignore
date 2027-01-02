@@ -25,3 +25,11 @@ wheelhouse*/
 # GitHub Release staging: archives assembled locally from devs builds,
 # uploaded manually at release time (see docs/dev/github-releases.md).
 /releases/
+
+# Generated prebuilt-native staging directories (tools/ci); only vendored
+# headers are committed, binaries are produced by CI/packaging scripts.
+/bindings/js/native/
+/bindings/go/native/
+/bindings/r/inst/libs/
+/bindings/java/src/main/resources/io/simvec/native/
+/bindings/python/simvec/_native/

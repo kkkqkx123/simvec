@@ -1,8 +1,10 @@
 # simvec R binding (C over libsimvec)
 
-Thin R binding around the simvec C API. The package ships no native
-code: build the Rust dynamic library first, then install the R package
-against it. A C toolchain is required.
+Thin R binding around the simvec C API. Prebuilt source packages built by
+`tools/ci/package_r.sh` embed static `libsimvec.a` archives under
+`inst/libs/<platform-key>/` and vendor `src/simvec.h`; installing them only
+needs a C toolchain for the thin R bridge. Source checkouts can still build
+the Rust dynamic library first and install against it.
 
 ```sh
 cargo build --features c_api
@@ -11,12 +13,14 @@ Rscript bindings/r/tests/smoke.R
 ```
 
 `configure` resolves the library by checking the `SIMVEC_LIB` environment
-variable first (naming the library file explicitly), then the
-`target/debug` and `target/release` outputs under the workspace root. The
-resolved directory is baked into the bridge link with a run path, so the
-smoke script needs no extra environment. Against a custom location later,
-override with `SIMVEC_LIB` at install time or `LD_LIBRARY_PATH` at run
-time. A missing library fails `configure` with the tried locations.
+variable first (naming the library file explicitly), then the bundled
+`inst/libs/<platform-key>/libsimvec.a` (or bundled shared library), then the
+`target/debug` and `target/release` outputs under the workspace root. Bundled
+static archives are linked directly into the R bridge, so no runtime library
+path is needed; the workspace dynamic fallback keeps its absolute run path.
+Against a custom location later, override with `SIMVEC_LIB` at install time or
+`LD_LIBRARY_PATH` at run time. A missing library fails `configure` with the
+tried locations.
 
 Configs, filters, payloads and queries are plain lists serialized with
 jsonlite to the JSON shapes the Rust side already understands. Vectors
@@ -84,8 +88,8 @@ length-1 vectors in `I()` for single-dimension collections. The same
 engine object must not be shared across parallel workers; use one engine
 per process.
 
-Bundling the shared library into a distributable package is follow-up
-distribution work and intentionally out of scope for this binding
-revision. Until then the recommended pairing is the `cargo build
---features c_api` output above against the same checkout, keeping
-binding and library from the same source.
+A platform-universal R source package with embedded static libraries is
+produced by `tools/ci/package_r.sh` (see
+`docs/plan/prebuilt-native-packaging.md`). For local development keep pairing
+the `cargo build --features c_api` output above against the same checkout,
+keeping binding and library from the same source.

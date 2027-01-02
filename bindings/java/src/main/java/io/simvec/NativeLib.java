@@ -1,10 +1,15 @@
 package io.simvec;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Thin JNI declarations over the simvec C API plus library location.
@@ -36,6 +41,9 @@ final class NativeLib {
             System.load(explicitBridge);
             return;
         }
+        if (tryLoadBundled(tried)) {
+            return;
+        }
         Path userDir = Paths.get(System.getProperty("user.dir", ".")).toAbsolutePath();
         Path workspace = userDir.resolve("../../").normalize();
         for (String profile : new String[]{"debug", "release"}) {
@@ -55,12 +63,87 @@ final class NativeLib {
             return;
         } catch (UnsatisfiedLinkError first) {
             throw new UnsatisfiedLinkError(
-                    "libsimvec_jni not found; build it with scripts/build-native.sh after "
+                    "libsimvec_jni not found; use the packaged jar with bundled native libraries, "
+                            + "or build it with scripts/build-native.sh after "
                             + "`cargo build --features c_api`, then set SIMVEC_JNI_LIB, "
                             + "use -Dsimvec.jni.lib=<path>, or rely on java.library.path. "
                             + "Tried: " + String.join(", ", tried)
                             + ". Original: " + first.getMessage());
         }
+    }
+
+    /**
+     * Extract and load the self-contained JNI bridge embedded in the jar under
+     * {@code /io/simvec/native/<platform-key>/}. CI builds this bridge with the
+     * Rust static library linked in, so no second shared object is required.
+     */
+    private static boolean tryLoadBundled(List<String> tried) {
+        String key = platformKey();
+        String bridge = bridgeNames()[0];
+        String resource = "/io/simvec/native/" + key + "/" + bridge;
+        try (InputStream in = NativeLib.class.getResourceAsStream(resource)) {
+            if (in == null) {
+                tried.add("classpath:" + resource);
+                return false;
+            }
+            Path cacheDir = bundledCacheDir().resolve(key)
+                    .resolve("p" + ProcessHandle.current().pid());
+            Files.createDirectories(cacheDir);
+            cacheDir.toFile().deleteOnExit();
+            Path target = cacheDir.resolve(bridge);
+            extract(in, target, cacheDir);
+            tried.add("classpath:" + resource + " -> " + target);
+            System.load(target.toAbsolutePath().toString());
+            return true;
+        } catch (IOException e) {
+            throw new UnsatisfiedLinkError(
+                    "failed to extract bundled " + resource + ": " + e.getMessage());
+        }
+    }
+
+    private static Path bundledCacheDir() {
+        String override = System.getProperty("simvec.native.cache");
+        if (override != null && !override.isBlank()) {
+            return Paths.get(override).toAbsolutePath();
+        }
+        return Paths.get(System.getProperty("java.io.tmpdir", "."), "simvec-native")
+                .toAbsolutePath();
+    }
+
+    private static void extract(InputStream in, Path target, Path dir) throws IOException {
+        Path temp = Files.createTempFile(dir, target.getFileName().toString() + ".", ".tmp");
+        try {
+            Files.copy(in, temp, StandardCopyOption.REPLACE_EXISTING);
+            try {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+        target.toFile().deleteOnExit();
+    }
+
+    private static String platformKey() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
+        String normalized;
+        if (arch.equals("amd64") || arch.equals("x86_64")) {
+            normalized = "x86_64";
+        } else if (arch.equals("aarch64") || arch.equals("arm64")) {
+            normalized = os.contains("mac") || os.contains("darwin") ? "arm64" : "aarch64";
+        } else {
+            normalized = arch;
+        }
+        if (os.contains("win")) {
+            return "windows-" + normalized;
+        }
+        if (os.contains("mac") || os.contains("darwin")) {
+            return "macos-" + normalized;
+        }
+        return "linux-" + normalized;
     }
 
     private static void preloadRustLib() {

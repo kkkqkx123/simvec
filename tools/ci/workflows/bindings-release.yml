@@ -1,0 +1,155 @@
+name: Build prebuilt binding packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "bindings/**"
+      - "include/**"
+      - "src/c_api/**"
+      - "tools/ci/**"
+      - ".github/workflows/bindings-release.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build-native:
+    name: native-${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+          - platform: macos-x86_64
+            os: macos-15-intel
+            rust_target: x86_64-apple-darwin
+          - platform: macos-arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+          - platform: windows-x86_64
+            os: windows-2022
+            rust_target: x86_64-pc-windows-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install MinGW toolchain (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc
+
+      - name: Expose MinGW tools in Git Bash (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "/c/msys64/mingw64/bin" >> "$GITHUB_PATH"
+
+      - name: Build Rust cdylib, staticlib and C API artifacts
+        shell: bash
+        env:
+          SIMVEC_RUST_TARGET: ${{ matrix.rust_target }}
+        run: bash tools/ci/build_native.sh "${{ matrix.platform }}"
+
+      - name: Build self-contained JNI bridge
+        shell: bash
+        env:
+          SIMVEC_RUST_TARGET: ${{ matrix.rust_target }}
+          SIMVEC_JNI_STATIC: "1"
+        run: bash tools/ci/build_jni.sh "${{ matrix.platform }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/native/${{ matrix.platform }}
+          if-no-files-found: error
+
+  assemble:
+    name: assemble-binding-packages
+    needs: build-native
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*"
+          path: dist/native
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: true
+
+      - name: Verify vendored C headers
+        run: bash tools/ci/verify_headers.sh
+
+      - name: Build platform wheels
+        run: python3 tools/ci/package_python.py
+
+      - name: Build npm package
+        run: bash tools/ci/package_js.sh
+
+      - name: Build Java jar
+        run: bash tools/ci/package_java.sh
+
+      - name: Build Go module bundle
+        run: bash tools/ci/package_go.sh
+
+      - name: Build R package
+        run: bash tools/ci/package_r.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binding-packages
+          path: dist/packages
+          if-no-files-found: error
+
+      - name: Attach packages to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/packages/python/*.whl
+            dist/packages/js/*.tgz
+            dist/packages/java/*.jar
+            dist/packages/go/*.tar.gz
+            dist/packages/r/*.tar.gz

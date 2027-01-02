@@ -255,8 +255,11 @@ WASM 的异常类与映射集合与五端一致。
 - 测试覆盖：五绑定烟囱测试场景对等，均覆盖集合、写入、读取、载荷索引、
   索引与量化维护、事务、批量与过滤删除、压缩、提升与默认配置全链路。
   另有 Rust 侧 C API 回归测试覆盖空指针、非法 JSON、正常往返与新增高级路径。
-- 打包分发：五绑定仅发布纯代码包，动态库由调用者先构建并指定路径，
-  自述已统一推荐命令与路径写法。轮子、npm 包、发行产物内嵌动态库仍是后续工作。
+- 打包分发：源码检出默认由调用者构建并指定路径；`tools/ci/` 提供跨平台预编译
+  原生库内嵌打包（Python 平台 wheel 内嵌 `simvec/_native/<platform-key>/`，
+  npm 包内嵌 `native/<platform-key>/`，Go 模块包内嵌静态 `libsimvec.a`，
+  Java jar 内嵌自包含 JNI 桥接，R 源码包内嵌静态 `libsimvec.a` 并由 `configure`
+  优先选用）。设计细节与平台矩阵见 `docs/plan/prebuilt-native-packaging.md`。
 - 类型描述：Python 随包提供类型存根与 `py.typed` 标记，
   JavaScript 随包提供类型声明，Java 随包提供具名 `ScrollPage` 与 `PayloadIndex` 记录，
   Go 随包提供具名 `ScrollPage` 与 `PayloadIndex` 结构，
