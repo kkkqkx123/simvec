@@ -192,6 +192,20 @@ expect_true(!is.null(simvec_get_default_ivf_config(engine)), "ivf default round 
 expect_true(!is.null(simvec_get_default_quantization_config(engine)),
   "quant default round trip")
 
+# Storage config reaches the engine through simvec_open(storage = ...).
+storage_root <- tempfile("simvec-r-storage-")
+restricted <- simvec_open(storage_root, storage = list(memory_budget_bytes = 1))
+simvec_create_collection(restricted, "docs", flat_config(4))
+budget_err <- tryCatch({
+  simvec_upsert(restricted, "docs", "1", c(1, 0, 0, 0)); NULL
+}, error = function(e) e)
+expect_true(is_simvec_error(budget_err), "memory budget rejects growth")
+simvec_close(restricted)
+bad_storage <- tryCatch({
+  simvec_open(storage_root, storage = list(memory_budget_byte = 5)); NULL
+}, error = function(e) e)
+expect_true(is_simvec_error(bad_storage), "unknown storage field rejected")
+
 simvec_close(engine)
 simvec_close(engine)
 expect_true(simvec_closed(engine), "engine reports closed")

@@ -283,17 +283,31 @@ class Engine:
         )
 
     def upsert_batch_raw(self, collection, ids, vectors):
-        import numpy as np
-
-        flat = np.ascontiguousarray(vectors, dtype=np.float32)
-        if flat.ndim == 1:
-            dim = int(flat.size) if len(ids) <= 1 else 0
-            flat = flat.ravel()
-        elif flat.ndim == 2:
-            dim = int(flat.shape[1])
-            flat = flat.ravel()
+        ids = list(ids)
+        try:
+            import numpy as np
+        except ImportError:
+            rows = list(vectors)
+            if rows and hasattr(rows[0], "__iter__") and not isinstance(rows[0], (str, bytes)):
+                width = len(rows[0])
+                for row in rows:
+                    if len(row) != width:
+                        raise ValueError("vectors rows must share one non-zero dim")
+                flat = [float(v) for row in rows for v in row]
+                dim = width
+            else:
+                flat = [float(v) for v in rows]
+                dim = len(flat) if len(ids) <= 1 else 0
         else:
-            raise ValueError("vectors must be a 1D or 2D float array")
+            flat = np.ascontiguousarray(vectors, dtype=np.float32)
+            if flat.ndim == 1:
+                dim = int(flat.size) if len(ids) <= 1 else 0
+                flat = flat.ravel()
+            elif flat.ndim == 2:
+                dim = int(flat.shape[1])
+                flat = flat.ravel()
+            else:
+                raise ValueError("vectors must be a 1D or 2D float array")
         if dim == 0 and len(ids) > 0:
             raise ValueError("vectors must be a 2D float array with non-zero dim")
         data, size = _vector_array(flat)

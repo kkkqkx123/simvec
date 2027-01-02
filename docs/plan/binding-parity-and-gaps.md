@@ -199,3 +199,10 @@ C API 的 `simvec_search_packed` 已支持完整的 `simvec_search_options_t`。
 6. 文档矩阵与各 README 同步。
 7. 构建、测试、静态核对。
 8. 生成 patch 文件。
+
+
+## 后续补齐状态（实现记录）
+
+- P0：Python / JS / Go / Java / R 五端均支持打开时传入部分 `StorageConfig`（未知字段拒绝），Python `upsert_batch_raw` 增加无 numpy 的纯 Python 回退。
+- P1：WASM `MemoryEngine` 支持 Dense / Sparse / Multi 单空间与具名多空间、部分 upsert、`updateNamedVectors`、多目标融合、稀疏 IDF、Multi MaxSim；新增 `maintenanceStatus`、`updateIndexAndQuantization`（显式报错）、临时集合提升/恢复/列表、默认配置（setter 报错 / getter 返回 null）与 `searchNamed` / `searchSparse` / `searchVectorPackedEx` 边界方法；修复 wasm32 构建（tokio 目标依赖、32 位稀疏上界、存储配置模块条件编译）与 WASM 批量写入 JSON 点形状。
+- P2：`docs/binding-matrix.md`、`README.md` / `README_zh.md`、`AGENTS.md` 与各绑定 README/类型声明同步；Go 绑定修复 Go 1.21 语法与过期测试断言。

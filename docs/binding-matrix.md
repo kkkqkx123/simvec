@@ -1,8 +1,9 @@
 # 绑定功能矩阵：C API / Python / JavaScript / Go / Java / R / WASM
 
-统计口径：C 侧以 `include/simvec.h` 与 `src/c_api` 对照为准，两者一致，共 71 个导出函数
-（`grep -oE "simvec_[a-z_]+\(" include/simvec.h | tr -d '(' | sort -u` 得到 71 个函数名；
-`simvec_engine_t`、`simvec_error_code_t` 与 `simvec_search_options_t` 是类型名）。
+统计口径：C 侧以 `include/simvec.h` 与 `src/c_api` 对照为准，两者一致，共 72 个导出符号
+（`grep -oE "simvec_[a-z0-9_]+\(" include/simvec.h | tr -d '(' | sort -u`）；
+其中 70 个业务函数 + 2 个内部释放辅助 `simvec_free_string` / `simvec_free_buffer`；
+`simvec_engine_t`、`simvec_error_code_t` 与 `simvec_search_options_t` 是类型名。
 `simvec_health` 与 `simvec_engine_info` 返回 JSON 文本，分别暴露引擎健康快照与
 名称/版本/支持类型/是否支持命名空间。新增的
 `simvec_search_vector_ex` 与旧 `simvec_search_vector` 并存（后者委托前者，行为不变）。
@@ -27,8 +28,10 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 引擎级内存与查询上限（`StorageConfig` 的 `memory_budget_bytes`、`build_memory_budget_bytes`、
 `max_query_limit`、`max_query_ef_search`、`max_payload_bytes`）由 Rust API 与命令行
 `--storage` / `--storage-file` 配置，并经 C ABI 的 `simvec_open_with_storage_json`
-（部分 JSON 合并到默认存储配置、未知字段拒绝）与 Python `Engine(path, storage=...)` 透传；
-JS、Go、Java、R 与 wasm 的打开接口仍不传该结构，一律使用缺省不设限。
+（部分 JSON 合并到默认存储配置、未知字段拒绝）与五端本机绑定的可选 storage 参数透传：
+Python `Engine(path, storage=...)`、JS `new Engine(dir, { storage })`、
+Go `NewEngineWithStorage(dir, storage)`、Java `new Engine(dir, storage)`、
+R `simvec_open(path, storage = ...)`；wasm 无文件/引擎配置，始终使用缺省不设限。
 `process_metrics` JSON 中的 `memory_budget_bytes`、`memory_used_bytes`、`memory_reserved_bytes`、
 `memory_over_budget` 以及 `collection_metrics` JSON 中的 `quota_soft_degraded`、
 `build_budget_skips`、`ef_search_clamps` 随现有观测接口在原样透传的绑定中可见。
@@ -37,7 +40,7 @@ JS、Go、Java、R 与 wasm 的打开接口仍不传该结构，一律使用缺�
 
 | 能力 | C API | Python Engine | JS Engine | Go Engine | Java Engine | R | 备注 |
 |---|---|---|---|---|---|---|---|
-| 打开引擎 | `simvec_open`、`simvec_open_with_storage_json` | `Engine(path, storage=...)` 构造器 | `new Engine(dirPath)` | `NewEngine(dir)` | `new Engine(dirPath)` | `simvec_open(path)` 构造环境对象 | 五端齐全 |
+| 打开引擎 | `simvec_open`、`simvec_open_with_storage_json` | `Engine(path, storage=...)` 构造器 | `new Engine(dirPath, { storage })` | `NewEngine(dir)` / `NewEngineWithStorage(dir, storage)` | `new Engine(dirPath)` / `new Engine(dirPath, storage)` | `simvec_open(path, storage = NULL)` 构造环境对象 | 五端齐全，均可传入部分 `StorageConfig`，未知字段拒绝 |
 | 关闭引擎 | `simvec_close` | `close`，上下文管理器与析构兜底 | `close`，`closed` 属性与显式资源管理 | `Close`，`Closed` 查询与终结器兜底 | `close`，`isClosed` 查询、资源块写法与回收器兜底 | `simvec_close`，可重复调用与终结器兜底，`simvec_closed` 查询 | 五端齐全 |
 | 释放返回字符串 | `simvec_free_string` | 内部调用 | 内部调用 | 内部调用 | 内部调用 | 内部调用 | 调用者不可见是正确设计 |
 | 查询最近错误码 | `simvec_errcode` | `last_code` 只读属性 | `lastCode` 只读属性 | `LastCode` 只读访问 | `lastCode` 只读访问 | `simvec_last_code` | 异常之外可主动查询 |
@@ -270,7 +273,7 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 | 创建引擎 | 有，`new` 无路径 | 会话级内存 |
 | 关闭引擎 | 有，`close` 可重复调用加 `closed` 查询 | 与 JS 一致 |
 | 引擎健康快照 | 有，`health` | 恒健康，`engine_name=simvec`，版本取 crate 版本 |
-| 引擎身份与能力 | 有，`engineInfo` | `supported_kinds=["Dense"]`，`supports_named_spaces=false` |
+| 引擎身份与能力 | 有，`engineInfo` | `supported_kinds=["Dense","Sparse","Multi"]`，`supports_named_spaces=true` |
 | 错误查询 | 缺席 | 调用直接抛类型化异常 |
 | 类型化异常 | 有，与本机五端同码 | 13 个非零状态码全部具名 |
 
@@ -284,11 +287,11 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 | 列出集合 | 有 | 数组 |
 | 集合信息 | 有 | 解析后结构 |
 | 集合配置 | 有 | 解析后结构 |
-| 图与量化在线更新 | 缺席 | 内存形态不支持配置切换 |
-| 提升临时集合 | 缺席 | 无文件语义 |
-| 恢复提升备份 | 缺席 | 无文件语义 |
-| 列出临时集合 | 缺席 | 无文件语义 |
-| 列出备份代际 | 缺席 | 无文件语义 |
+| 图与量化在线更新 | 有（显式报错） | 抛 `InvalidConfigError`：内存形态不支持配置切换 |
+| 提升临时集合 | 有（显式报错） | 抛 `InvalidConfigError`：无文件语义 |
+| 恢复提升备份 | 有（显式报错） | 抛 `InvalidConfigError`：无文件语义 |
+| 列出临时集合 | 有，返回空数组 | 无文件语义 |
+| 列出备份代际 | 有，返回空数组 | 无文件语义 |
 
 ### 写入与载荷
 
@@ -297,7 +300,7 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 | 单点写入 | 有 | 同形 |
 | 批量写入 | 有 | 同形 |
 | 原生批量写入（连续缓冲） | 有，`upsertBatchRaw` | JS 侧校验长度后组装批量点 |
-| 命名向量部分更新 | 缺席 | 仅单空间 Dense |
+| 命名向量部分更新 | 有，`updateNamedVectors` | 只覆盖声明空间，支持 Dense / Sparse / Multi 空间 |
 | 按标识删除 | 有 | 同形 |
 | 批量删除 | 有 | 同形 |
 | 按过滤器删除 | 有，返回计数 | 同形 |
@@ -323,7 +326,8 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 | 向量快捷查询 | 有，`JS` 侧组装通用查询 | 单一检索入口 |
 | 扩展向量查询 | 有，`searchVectorEx` | 支持显式阈值、偏移、`Range`/`TopK` 上限 |
 | 打包形状查询 | 有，`searchVectorPacked` | 由通用查询组装 `{ids,scores,vectors,dim}`，非二进制缓冲 |
-| 命名空间/稀疏/多向量查询 | 缺席 | `MemoryEngine` 仅单空间 Dense，见限制说明 |
+| 命名空间/稀疏/多向量查询 | 有 | 通用 `search` 支持多目标融合；另提供 `searchNamed` / `searchSparse` 便捷方法 |
+| 打包形状查询扩展名 | 有，`searchVectorPackedEx` 别名 | 语义同 `searchVectorPacked` |
 | 单点读取 | 有，缺失抛未找到 | 与本机一致 |
 | 计数 | 有，宿主数字 | 同形 |
 | 过滤计数 | 有，宿主数字 | 纯只读，与本机同语义 |
@@ -349,7 +353,7 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 | 进程指标 OpenMetrics 文本 | 有 | OS 字段不产生样本 |
 | 重置集合指标 | 有 | 同形 |
 | 单查询执行统计 | 有，`path` 恒为 exact，探测数 null | 内存精确扫描 |
-| 维护状态（段级水位） | 无（wasm 无文件段） | 不暴露 |
+| 维护状态（段级水位） | 有，`maintenanceStatus` | 恒健康、无 WAL/段，仅返回配额字段 |
 | 全局维护扫描 | 空操作 | 无后台线程 |
 
 ### 文件快照
@@ -362,16 +366,18 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 
 | 能力 | WASM | 备注 |
 |---|---|---|
-| 默认 HNSW 读写 | 缺席 | 按设计不提供 |
-| 默认 IVF 读写 | 缺席 | 按设计不提供 |
-| 默认量化读写 | 缺席 | 按设计不提供 |
+| 默认 HNSW 读写 | 有（显式报错 / 返回 null） | setter 抛 `InvalidConfigError`，getter 返回 `null` |
+| 默认 IVF 读写 | 有（显式报错 / 返回 null） | 同上 |
+| 默认量化读写 | 有（显式报错 / 返回 null） | 同上 |
 
 ### 多空间能力边界
 
-WASM 的 `MemoryEngine` 仅接受单空间 Dense 集合：named layout、kind/named 集合、
-sparse 向量、multi 向量、多目标查询与融合排序均不支持；`engineInfo()` 会如实报告
-`supported_kinds=["Dense"]` 与 `supports_named_spaces=false`。完整多空间支持属于
-独立引擎任务，本次不夹带实现。
+WASM 的 `MemoryEngine` 现支持单空间 Dense / Sparse / Multi 集合与具名多空间布局，
+包含 named 部分 upsert（保留未声明空间）、`updateNamedVectors`、多目标查询与融合排序、
+稀疏 IDF 权重与 Multi MaxSim，全部走单线程精确扫描；`engineInfo()` 报告
+`supported_kinds=["Dense","Sparse","Multi"]` 与 `supports_named_spaces=true`。
+索引构建/量化/压实/维护仍为空操作或恒假；无文件段与 WAL，因此
+`updateIndexAndQuantization`、提升/恢复显式报错，`maintenanceStatus` 仅返回配额与健康字段。
 
 ### 持久化
 
@@ -389,7 +395,7 @@ sparse 向量、multi 向量、多目标查询与融合排序均不支持；`eng
 
 ## Go 绑定对照
 
-Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 71 个导出函数，逐一映射，
+Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 70 个业务导出函数（另 2 个释放辅助为内部调用），逐一映射，
 方法命名按 Go 首字母大写驼峰改写，语义与 Python 和 JavaScript 两绑定一致：
 存在性查询返回布尔值，删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
 过滤删除与压缩返回计数，查询与读取返回解析后的通用结构，默认配置未设置时返回空。
@@ -410,7 +416,7 @@ Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 71 个导出函数，�
 
 ## Java 绑定对照
 
-Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 71 个导出函数，
+Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 70 个业务导出函数（另 2 个释放辅助为内部调用），
 方法命名按 Java 首字母小写驼峰改写，语义与 Python、JavaScript、Go 绑定一致：
 存在性查询返回布尔值，删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
 过滤删除与压缩返回计数，查询与读取返回解析后的通用结构，默认配置未设置时返回空。
@@ -433,7 +439,7 @@ Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 71 个导出函数�
 
 ## R 绑定对照
 
-R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖全部 71 个导出函数，
+R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖全部 70 个业务导出函数（另 2 个释放辅助为内部调用），
 函数命名按 R 小写下划线风格改写为 `simvec_*`，
 语义与 Python、JavaScript、Go、Java 绑定一致：存在性查询返回逻辑值，
 删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，

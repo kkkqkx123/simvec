@@ -13,7 +13,13 @@ pub const DEFAULT_VECTOR_NAME: &str = "";
 
 /// Sparse dimensions are open `u32` ids. Configurations do not declare a
 /// vocabulary bound; this constant only gives validation a finite upper bound.
+#[cfg(target_pointer_width = "64")]
 pub const SPARSE_DIM_BOUND: usize = u32::MAX as usize + 1;
+/// On 32-bit targets (wasm32) `u32::MAX + 1` does not fit in `usize`; the
+/// sparse bound below uses `>` against this value so every `u32` term id is
+/// still accepted.
+#[cfg(not(target_pointer_width = "64"))]
+pub const SPARSE_DIM_BOUND: usize = u32::MAX as usize;
 
 /// Payload kind of one vector space. Dense and multi spaces share the dense
 /// storage pipeline; sparse spaces use the inverted index.

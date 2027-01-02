@@ -28,6 +28,9 @@ export declare class Engine {
     vectors: number[] | Float32Array,
     dim: number,
   ): void;
+  updateNamedVectors(collection: string, id: string | number, vectors: JsonObject): void;
+  searchNamed(collection: string, space: string, data: JsonValue, limit: number, options?: JsonObject): unknown[];
+  searchSparse(collection: string, indices: number[], values: number[], limit: number, options?: JsonObject): unknown[];
   delete(collection: string, id: string | number): void;
   deleteBatch(collection: string, ids: Array<string | number>): void;
   deleteByFilter(collection: string, filter: unknown): number;
@@ -76,6 +79,11 @@ export declare class Engine {
       filter?: unknown;
     },
   ): { ids: string[]; scores: number[]; vectors: number[][] | null; dim: number };
+  searchVectorPackedEx(
+    collection: string,
+    vector: number[] | Float32Array,
+    options?: JsonObject,
+  ): { ids: string[]; scores: number[]; vectors: number[][] | null; dim: number };
   get(collection: string, id: string | number): unknown;
   count(collection: string): number;
   countByFilter(collection: string, filter: unknown): number;
@@ -97,6 +105,18 @@ export declare class Engine {
   resetMetrics(collection: string): void;
   searchStats(collection: string, query: unknown): unknown;
   runMaintenanceSweep(): void;
+  maintenanceStatus(collection: string): JsonObject;
+  updateIndexAndQuantization(collection: string, config: unknown): void;
+  promoteTempCollection(live: string, temp: string, backupSuffix: string): void;
+  restorePromoteBackup(live: string): string[];
+  listTempCollections(): string[];
+  listOldBackups(live: string): string[];
+  setDefaultHnswConfig(config: JsonObject): void;
+  getDefaultHnswConfig(): JsonObject | null;
+  setDefaultIvfConfig(config: JsonObject): void;
+  getDefaultIvfConfig(): JsonObject | null;
+  setDefaultQuantizationConfig(config: JsonObject): void;
+  getDefaultQuantizationConfig(): JsonObject | null;
   exportSnapshot(): unknown;
   importSnapshot(snapshot: unknown): void;
   revision(): number;

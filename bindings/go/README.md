@@ -66,6 +66,12 @@ if err != nil {
 defer engine.Close()
 
 err = engine.CreateCollection("docs", map[string]any{"vector_size": 4, "distance": "Cosine"})
+
+// Optional partial StorageConfig as a map or JSON string; unknown fields fail open.
+engine, err = simvec.NewEngineWithStorage("./data", map[string]any{
+    "memory_budget_bytes": 1 << 30,
+    "max_query_limit":     100,
+})
 ```
 
 Bundling the shared library into a distributable module is follow-up

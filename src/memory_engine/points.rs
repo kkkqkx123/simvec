@@ -1,8 +1,9 @@
-use crate::distance::{distance, to_score};
-use crate::error::{Result, VectorSearchError};
-use crate::types::{PointId, SearchQuery, SearchResult, VectorFilter, VectorPoint};
+use std::collections::BTreeMap;
 
-use super::{op_elapsed, op_start, project_payload, validate_point, MemoryEngine};
+use crate::error::{Result, VectorSearchError};
+use crate::types::{PointId, VectorData, VectorFilter, VectorPoint};
+
+use super::{op_elapsed, op_start, validate_point, MemoryEngine};
 
 #[derive(Clone)]
 struct ScoredId {
@@ -35,8 +36,21 @@ impl MemoryEngine {
     pub fn upsert(&self, collection: &str, point: VectorPoint) -> Result<()> {
         let started = op_start();
         self.with_collection_mut(collection, |c| {
-            validate_point(&c.config, &point)
+            let existing = c.points.get(&point.id).cloned();
+            validate_point(&c.config, &point, existing.as_ref())
                 .inspect_err(|e| c.metrics.record_upsert_error_kind(e.category()))?;
+            let mut point = point;
+            point.normalize();
+            if c.config.is_named_layout() {
+                if let Some(old) = existing {
+                    let mut merged = old;
+                    for (space, data) in point.vectors {
+                        merged.vectors.insert(space, data);
+                    }
+                    merged.payload = point.payload;
+                    point = merged;
+                }
+            }
             let existing_payload_bytes = c
                 .points
                 .get(&point.id)
@@ -158,103 +172,39 @@ impl MemoryEngine {
         })
     }
 
-    /// Exact-scan search. Scores follow the crate-wide higher-is-better contract.
-    /// Kernel dispatch degrades to the scalar baseline on wasm32.
-    pub fn search(&self, collection: &str, query: &SearchQuery) -> Result<Vec<SearchResult>> {
-        query.validate_nonempty()?;
-        query.validate_thresholds()?;
-        if query.vectors.len() != 1
-            || query.vectors[0].space != crate::types::DEFAULT_VECTOR_NAME
-            || query.vectors[0].data.kind() != crate::types::VectorKind::Dense
-        {
-            return Err(VectorSearchError::InvalidConfig(
-                "memory engine supports single-space dense queries only".to_string(),
-            ));
-        }
-        let started = op_start();
-        self.with_collection(collection, |c| {
-            if query.primary_vector().len() != c.config.vector_size {
-                let error = VectorSearchError::InvalidVectorDimension {
-                    expected: c.config.vector_size,
-                    actual: query.primary_vector().len(),
-                };
-                c.metrics.record_search_error_kind(error.category());
-                return Err(error);
+    /// Replace selected named spaces of an existing point, preserving the
+    /// payload and every undeclared space.
+    pub fn update_named_vectors(
+        &self,
+        collection: &str,
+        point_id: &PointId,
+        vectors: BTreeMap<String, VectorData>,
+    ) -> Result<()> {
+        self.with_collection_mut(collection, |c| {
+            if !c.config.is_named_layout() {
+                return Err(VectorSearchError::InvalidConfig(format!(
+                    "collection {collection} is not a named-vectors collection"
+                )));
             }
-            for (idx, v) in query.primary_vector().iter().enumerate() {
-                if !v.is_finite() {
-                    let error = VectorSearchError::NonFiniteElement(idx);
-                    c.metrics.record_search_error_kind(error.category());
-                    return Err(error);
-                }
+            if vectors.is_empty() {
+                return Ok(());
             }
-            let offset = query.offset.unwrap_or(0);
-            let limit = query.effective_limit();
-            let k = offset.saturating_add(limit);
-            let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<ScoredId>> =
-                std::collections::BinaryHeap::with_capacity(k.min(c.points.len()));
-            for point in c.points.values() {
-                if let Some(filter) = &query.filter {
-                    let matched = crate::filter::matches(filter, &point.id, point.payload.as_ref())
-                        .inspect_err(|e| c.metrics.record_search_error_kind(e.category()))?;
-                    if !matched {
-                        continue;
-                    }
-                }
-                let dist = distance(c.config.distance, query.primary_vector(), point.vector());
-                let score = to_score(c.config.distance, dist);
-                if let Some(threshold) = query.score_threshold() {
-                    if score < threshold {
-                        continue;
-                    }
-                }
-                if k == 0 {
-                    continue;
-                }
-                let item = ScoredId {
-                    score,
-                    id: point.id.clone(),
-                };
-                if heap.len() < k {
-                    heap.push(std::cmp::Reverse(item));
-                } else if heap
-                    .peek()
-                    .is_some_and(|std::cmp::Reverse(worst)| item.score > worst.score)
-                {
-                    heap.pop();
-                    heap.push(std::cmp::Reverse(item));
-                }
+            let point = c
+                .points
+                .get_mut(point_id)
+                .ok_or_else(|| VectorSearchError::InvalidPointId(point_id.to_string()))?;
+            for (space, data) in vectors {
+                let meta = c.config.vectors.get(&space).ok_or_else(|| {
+                    VectorSearchError::InvalidConfig(format!(
+                        "unknown named-vector space {space}"
+                    ))
+                })?;
+                let normalized = data.normalized();
+                super::validate_space_data(meta, &space, &normalized)?;
+                point.vectors.insert(space, normalized);
             }
-            let mut top: Vec<ScoredId> = heap
-                .into_iter()
-                .map(|std::cmp::Reverse(item)| item)
-                .collect();
-            top.sort_by(|a, b| b.score.total_cmp(&a.score));
-            let with_payload = query.with_payload.unwrap_or(true);
-            let with_vector = query.with_vector.unwrap_or(false);
-            let results: Vec<SearchResult> = top
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .filter_map(|item| {
-                    let point = c.points.get(&item.id)?;
-                    let mut result = SearchResult::new(point.id.clone(), item.score);
-                    if with_payload {
-                        result.payload = project_payload(point.payload.clone(), query);
-                    }
-                    if with_vector {
-                        result.vector = Some(point.vector().to_vec());
-                    }
-                    Some(result)
-                })
-                .collect();
-            c.metrics.record_search(
-                crate::metrics::SearchPath::Exact,
-                query.filter.is_some(),
-                limit,
-                op_elapsed(started),
-            );
-            Ok(results)
+            self.bump_revision();
+            Ok(())
         })
     }
 

@@ -6,6 +6,10 @@ import path from "node:path";
 
 import { AlreadyExistsError, Engine, NotFoundError } from "../src/index.js";
 
+function denseVector(point) {
+  return point.vectors[""].Dense;
+}
+
 describe("simvec js binding smoke", () => {
   let root;
   let engine;
@@ -60,7 +64,7 @@ describe("simvec js binding smoke", () => {
     assert.equal(String(packedEx.ids[0]), "1");
 
     const point = engine.get("docs", "1");
-    assert.deepEqual(point.vector, [1, 0, 0, 0]);
+    assert.deepEqual(denseVector(point), [1, 0, 0, 0]);
 
     engine.setPayload("docs", "1", { title: "hello", lang: "en" });
     assert.equal(engine.get("docs", "1").payload.lang, "en");
@@ -152,10 +156,10 @@ describe("simvec js binding smoke", () => {
     assert.deepEqual(engine.listTempCollections(), ["live.rebuild-7"]);
 
     engine.promoteTempCollection("live", "live.rebuild-7", ".old-7");
-    assert.deepEqual(engine.get("live", "2").vector, [0, 1]);
+    assert.deepEqual(denseVector(engine.get("live", "2")), [0, 1]);
     assert.deepEqual(engine.listOldBackups("live"), ["live.old-7"]);
     assert.equal(engine.restorePromoteBackup("live"), "live.old-7");
-    assert.deepEqual(engine.get("live", "1").vector, [1, 0]);
+    assert.deepEqual(denseVector(engine.get("live", "1")), [1, 0]);
     engine.deleteCollection("live");
 
     assert.equal(engine.getDefaultHnswConfig(), null);
@@ -177,5 +181,27 @@ describe("simvec js binding smoke", () => {
     assert.equal(engine.getDefaultHnswConfig().m, 8);
     assert.equal(typeof engine.getDefaultIvfConfig(), "object");
     assert.equal(typeof engine.getDefaultQuantizationConfig(), "object");
+  });
+
+  it("forwards storage options to the engine open path", () => {
+    const restrictedRoot = fs.mkdtempSync(path.join(os.tmpdir(), "simvec-js-storage-"));
+    const restricted = new Engine(restrictedRoot, {
+      storage: { memory_budget_bytes: 1 },
+    });
+    try {
+      restricted.createCollection("docs", {
+        vector_size: 4,
+        distance: "Cosine",
+        index: "Flat",
+      });
+      assert.throws(() => restricted.upsert("docs", "1", [1, 0, 0, 0]));
+    } finally {
+      restricted.close();
+      fs.rmSync(restrictedRoot, { recursive: true, force: true });
+    }
+    assert.throws(
+      () => new Engine(restrictedRoot, { storage: { memory_budget_byte: 5 } }),
+      /unknown StorageConfig field/,
+    );
   });
 });

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::error::{Result, VectorSearchError};
-use crate::types::{CollectionConfig, CollectionInfo, CollectionStatus, DistanceMetric};
+use crate::types::{CollectionConfig, CollectionInfo, CollectionStatus};
 
 use super::{validate_name, MemoryCollection, MemoryEngine};
 
@@ -23,26 +23,6 @@ impl MemoryEngine {
         let mut config = config.clone();
         config.normalize();
         config.validate_kind()?;
-        if config.kind != crate::types::VectorKind::Dense || config.is_named_layout() {
-            return Err(VectorSearchError::InvalidConfig(
-                "memory engine supports single-space dense collections only".to_string(),
-            ));
-        }
-        if config.vector_size == 0 {
-            return Err(VectorSearchError::InvalidVectorDimension {
-                expected: 1,
-                actual: 0,
-            });
-        }
-        if !matches!(
-            config.distance,
-            DistanceMetric::Cosine
-                | DistanceMetric::Euclid
-                | DistanceMetric::Dot
-                | DistanceMetric::Manhattan
-        ) {
-            return Err(VectorSearchError::UnsupportedMetric(config.distance));
-        }
         config.validate_quota()?;
         let mut guard = self
             .collections

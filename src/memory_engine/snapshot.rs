@@ -20,18 +20,15 @@ fn snapshot_entry(name: &str, collection: &MemoryCollection) -> MemorySnapshotCo
 }
 
 fn staged_collection(
-    entry: MemorySnapshotCollection,
+    mut entry: MemorySnapshotCollection,
     staged: &HashMap<String, MemoryCollection>,
 ) -> Result<(String, MemoryCollection)> {
     validate_name(&entry.name)?;
-    if entry.config.vector_size == 0 {
-        return Err(VectorSearchError::InvalidVectorDimension {
-            expected: 1,
-            actual: 0,
-        });
-    }
-    for point in &entry.points {
-        validate_point(&entry.config, point)?;
+    entry.config.normalize();
+    entry.config.validate_kind()?;
+    for point in &mut entry.points {
+        point.normalize();
+        validate_point(&entry.config, point, None)?;
     }
     if staged.contains_key(&entry.name) {
         return Err(VectorSearchError::CollectionAlreadyExists(entry.name));

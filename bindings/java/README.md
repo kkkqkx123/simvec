@@ -66,6 +66,16 @@ try (Engine engine = new Engine("./data")) {
 }
 ```
 
+An overload accepts a partial `StorageConfig` (map/value or JSON string) at
+open; unknown fields are rejected:
+
+```java
+try (Engine engine = new Engine("./data",
+        Map.of("memory_budget_bytes", 1L << 30, "max_query_limit", 100))) {
+    // ...
+}
+```
+
 Bundling the native libraries into a distributable artifact is follow-up
 distribution work and intentionally out of scope for this binding revision.
 Until then the recommended pairing is the `cargo build --features c_api`

@@ -113,7 +113,7 @@ pub struct SegmentDurability {
 }
 
 /// Durability state of the per-segment flush worker.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct MaintenanceStatus {
     /// Whether the flush/maintenance worker reports a healthy state.
     pub healthy: bool,

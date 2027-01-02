@@ -45,6 +45,24 @@ impl MemoryEngine {
         self.count(collection)
     }
 
+    /// Maintenance/durability status for the in-memory form: always healthy,
+    /// no WAL, segment, or background worker state.
+    pub fn maintenance_status(&self, collection: &str) -> Result<crate::types::MaintenanceStatus> {
+        self.with_collection(collection, |c| {
+            let used = c.quota_used_bytes();
+            let soft = c.config.soft_bytes;
+            Ok(crate::types::MaintenanceStatus {
+                healthy: true,
+                persisted_lsn: 0,
+                quota_used_bytes: used,
+                quota_soft_bytes: soft,
+                quota_hard_bytes: c.config.max_bytes,
+                quota_soft_exceeded: soft.is_some_and(|bound| used > bound),
+                ..Default::default()
+            })
+        })
+    }
+
     /// Metrics snapshot. Memory form reports the live per-collection counters.
     pub fn collection_metrics(&self, collection: &str) -> Result<MetricsSnapshot> {
         self.with_collection(collection, |c| Ok(c.metrics.snapshot()))

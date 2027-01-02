@@ -3,6 +3,7 @@
 #include <R_ext/Rdynload.h>
 
 SEXP C_simvec_open(SEXP r_path);
+SEXP C_simvec_open_with_storage(SEXP r_path, SEXP r_storage);
 SEXP C_simvec_close(SEXP r_handle);
 SEXP C_simvec_closed(SEXP r_handle);
 SEXP C_simvec_last_code(SEXP r_handle);
@@ -94,6 +95,7 @@ SEXP C_simvec_search_packed(SEXP r_handle, SEXP r_collection, SEXP r_vector,
 
 static const R_CallMethodDef call_defs[] = {
     {"C_simvec_open", (DL_FUNC)&C_simvec_open, 1},
+    {"C_simvec_open_with_storage", (DL_FUNC)&C_simvec_open_with_storage, 2},
     {"C_simvec_close", (DL_FUNC)&C_simvec_close, 1},
     {"C_simvec_closed", (DL_FUNC)&C_simvec_closed, 1},
     {"C_simvec_last_code", (DL_FUNC)&C_simvec_last_code, 1},

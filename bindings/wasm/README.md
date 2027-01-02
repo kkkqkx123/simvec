@@ -39,23 +39,31 @@ const hits = engine.searchVector("docs", [1, 0], 10);
 engine.close();
 ```
 
-The in-memory engine accepts single-space Dense collections only. Named
-layouts, kind/named collections, sparse vectors, multi vectors, multi-target
-queries and fusion are not supported; `engineInfo()` reports
-`supported_kinds: ["Dense"]` and `supports_named_spaces: false`. This is an
-engine-level boundary, not a JS wrapper omission.
+The in-memory engine supports single-space Dense, Sparse and Multi
+collections, named multi-space layouts, partial named updates
+(`updateNamedVectors`), multi-target queries and fusion, sparse IDF weighting
+and Multi MaxSim, all through the same single-threaded exact scan.
+`engineInfo()` reports `supported_kinds: ["Dense", "Sparse", "Multi"]` and
+`supports_named_spaces: true`. Namespace/space presence is enforced on write,
+and named snapshots validate every declared space on import.
 
 The JS surface covers collection management, writes (including
-`upsertBatchRaw`), deletes, filter deletes, transactions, payload merge,
-indexes, `search`, `searchVector`, `searchVectorEx`, `searchVectorPacked`,
-scroll, maintenance no-ops, metrics, `health`/`engineInfo`, and snapshot
-roundtrip. See `tests/smoke.mjs` for the reference flow.
+`upsertBatchRaw` and `updateNamedVectors`), deletes, filter deletes,
+transactions, payload merge, indexes, `search`, `searchNamed`, `searchSparse`,
+`searchVector`, `searchVectorEx`, `searchVectorPacked` /
+`searchVectorPackedEx`, scroll, maintenance no-ops, metrics,
+`maintenanceStatus`, `health`/`engineInfo`, and snapshot roundtrip. See
+`tests/smoke.mjs` for the reference flow.
 
 Index building, quantization, compaction, and maintenance are compatible
 no-ops in this form and always report not-effective; `setBulkLoading` is a
-validated no-op. Publish, backup, `updateIndexAndQuantization`,
-`updateNamedVectors`, and engine-default configuration groups are not
-exposed here.
+validated no-op. `updateIndexAndQuantization`, `promoteTempCollection` and
+`restorePromoteBackup` are exposed but throw typed `InvalidConfigError`
+because the memory form has no persistent index or file-backed promotion
+lifecycle. `listTempCollections` / `listOldBackups` return empty arrays, and
+`maintenanceStatus` returns an always-healthy status without segment or WAL
+state. Engine-default configuration getters return `null` and setters throw
+`InvalidConfigError` (the memory form has no engine-wide default builder).
 
 ## Persistence
 

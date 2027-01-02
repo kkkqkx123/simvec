@@ -161,9 +161,16 @@ function outInt32() {
 }
 
 export class Engine {
-  constructor(dirPath) {
+  constructor(dirPath, options = {}) {
     const out = outPointer();
-    const code = functions.simvec_open(String(dirPath), out);
+    const storage = options && typeof options === "object" ? options.storage : undefined;
+    let code;
+    if (storage === undefined || storage === null) {
+      code = functions.simvec_open(String(dirPath), out);
+    } else {
+      const payload = typeof storage === "string" ? storage : JSON.stringify(storage);
+      code = functions.simvec_open_with_storage_json(String(dirPath), payload, out);
+    }
     if (code !== SIMVEC_OK) {
       checkNoHandle(code);
     }

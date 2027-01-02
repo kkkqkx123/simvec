@@ -202,6 +202,28 @@ class BindingSmokeTest(unittest.TestCase):
                 self.assertIsNotNone(engine.get_default_ivf_config())
                 self.assertIsNotNone(engine.get_default_quantization_config())
 
+    def test_upsert_batch_raw_without_numpy(self):
+        with tempfile.TemporaryDirectory() as root:
+            engine = Engine(root)
+            try:
+                engine.create_collection(
+                    "docs", {"vector_size": 2, "distance": "Dot", "index": "Flat"}
+                )
+                import sys
+
+                saved = sys.modules.get("numpy")
+                sys.modules["numpy"] = None
+                try:
+                    engine.upsert_batch_raw("docs", ["a", "b"], [[1.0, 0.0], [0.0, 1.0]])
+                finally:
+                    if saved is None:
+                        sys.modules.pop("numpy", None)
+                    else:
+                        sys.modules["numpy"] = saved
+                self.assertEqual(engine.count("docs"), 2)
+            finally:
+                engine.close()
+
     def test_storage_json_budget_is_enforced(self):
         # A 1-byte engine budget opens fine (existing data may exceed it) but
         # rejects growth, proving the JSON storage config reached the engine.

@@ -4,12 +4,15 @@
 //! as JSON text reusing the existing serde forms, vectors cross as
 //! single-precision arrays. No retrieval logic lives here.
 
+use std::collections::BTreeMap;
+
 use wasm_bindgen::prelude::*;
 
 use crate::error::VectorSearchError;
 use crate::memory_engine::{MemoryEngine, MemorySnapshotCollection, MemoryTxnOp};
 use crate::types::{
-    CollectionConfig, HealthStatus, Payload, PayloadSchemaType, PointId, SearchQuery, VectorPoint,
+    CollectionConfig, HealthStatus, Payload, PayloadSchemaType, PointId, SearchQuery, VectorData,
+    VectorPoint,
 };
 
 const CODE_INTERNAL: i32 = 2;
@@ -84,12 +87,44 @@ fn parse_schema_type(raw: &str) -> Option<PayloadSchemaType> {
     }
 }
 
+/// FFI point shape mirroring the C API: `vector` is the dense shortcut and
+/// `vectors` is the unified named-space form, taking precedence when present.
+#[derive(serde::Deserialize)]
+struct PointDto {
+    id: String,
+    #[serde(default)]
+    vector: Vec<f32>,
+    #[serde(default)]
+    vectors: BTreeMap<String, VectorData>,
+    #[serde(default)]
+    payload: Option<Payload>,
+}
+
+impl PointDto {
+    fn into_point(self) -> VectorPoint {
+        let mut point = VectorPoint {
+            id: PointId::from(self.id.as_str()),
+            vectors: if self.vectors.is_empty() {
+                BTreeMap::from([(
+                    crate::types::DEFAULT_VECTOR_NAME.to_string(),
+                    VectorData::Dense(self.vector),
+                )])
+            } else {
+                self.vectors
+            },
+            payload: self.payload,
+        };
+        point.normalize();
+        point
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum TxnOpDto {
     Upsert {
         collection: String,
-        point: VectorPoint,
+        point: PointDto,
     },
     Delete {
         collection: String,
@@ -131,8 +166,8 @@ impl WasmEngine {
         let info = serde_json::json!({
             "name": "simvec",
             "version": env!("CARGO_PKG_VERSION"),
-            "supported_kinds": ["Dense"],
-            "supports_named_spaces": false,
+            "supported_kinds": ["Dense", "Sparse", "Multi"],
+            "supports_named_spaces": true,
         });
         serde_json::to_string(&info).map_err(err_to_js)
     }
@@ -191,6 +226,64 @@ impl WasmEngine {
         serde_json::to_string(&config).map_err(err_to_js)
     }
 
+    /// Online index/quantization tuning requires the on-disk store; the
+    /// in-memory form is exact-scan only and reports this explicitly.
+    pub fn update_index_and_quantization(
+        &self,
+        collection: &str,
+        config_json: &str,
+    ) -> Result<(), JsValue> {
+        let _: CollectionConfig = parse_input_json(config_json)?;
+        self.inner
+            .collection_info(collection)
+            .map_err(engine_err_to_js)?;
+        Err(engine_err_to_js(VectorSearchError::InvalidConfig(
+            "memory engine does not support online index or quantization updates".to_string(),
+        )))
+    }
+
+    /// Temporary collection promotion is a file-backed lifecycle operation.
+    pub fn promote_temp_collection(
+        &self,
+        live: &str,
+        _temp: &str,
+        _backup_suffix: &str,
+    ) -> Result<(), JsValue> {
+        if !self.inner.collection_exists(live) {
+            return Err(engine_err_to_js(VectorSearchError::CollectionNotFound(
+                live.to_string(),
+            )));
+        }
+        Err(engine_err_to_js(VectorSearchError::InvalidConfig(
+            "memory engine does not support temporary collection promotion".to_string(),
+        )))
+    }
+
+    /// Restoring a promote backup is a file-backed lifecycle operation.
+    pub fn restore_promote_backup(&self, live: &str) -> Result<String, JsValue> {
+        if !self.inner.collection_exists(live) {
+            return Err(engine_err_to_js(VectorSearchError::CollectionNotFound(
+                live.to_string(),
+            )));
+        }
+        Err(engine_err_to_js(VectorSearchError::InvalidConfig(
+            "memory engine does not support restoring promote backups".to_string(),
+        )))
+    }
+
+    /// The in-memory form never creates temporary collections.
+    pub fn list_temp_collections(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&Vec::<String>::new()).map_err(err_to_js)
+    }
+
+    /// The in-memory form never creates promote backups.
+    pub fn list_old_backups(&self, live: &str) -> Result<String, JsValue> {
+        self.inner
+            .collection_info(live)
+            .map_err(engine_err_to_js)?;
+        serde_json::to_string(&Vec::<String>::new()).map_err(err_to_js)
+    }
+
     /// Upsert one point. Payload crosses as an optional JSON object string.
     pub fn upsert(
         &self,
@@ -214,9 +307,23 @@ impl WasmEngine {
 
     /// Upsert a batch from a JSON array of points.
     pub fn upsert_batch(&self, collection: &str, points_json: &str) -> Result<(), JsValue> {
-        let points: Vec<VectorPoint> = parse_input_json(points_json)?;
+        let points: Vec<PointDto> = parse_input_json(points_json)?;
+        let points: Vec<VectorPoint> = points.into_iter().map(PointDto::into_point).collect();
         self.inner
             .upsert_batch(collection, &points)
+            .map_err(engine_err_to_js)
+    }
+
+    /// Replace selected named spaces of an existing point.
+    pub fn update_named_vectors(
+        &self,
+        collection: &str,
+        id: &str,
+        vectors_json: &str,
+    ) -> Result<(), JsValue> {
+        let vectors: BTreeMap<String, VectorData> = parse_input_json(vectors_json)?;
+        self.inner
+            .update_named_vectors(collection, &PointId::from(id), vectors)
             .map_err(engine_err_to_js)
     }
 
@@ -252,7 +359,10 @@ impl WasmEngine {
         let ops: Vec<MemoryTxnOp> = ops
             .into_iter()
             .map(|item| match item {
-                TxnOpDto::Upsert { collection, point } => MemoryTxnOp::Upsert { collection, point },
+                TxnOpDto::Upsert { collection, point } => MemoryTxnOp::Upsert {
+                    collection,
+                    point: point.into_point(),
+                },
                 TxnOpDto::Delete { collection, id } => MemoryTxnOp::Delete {
                     collection,
                     point_id: PointId::from(id.as_str()),
@@ -495,6 +605,16 @@ impl WasmEngine {
         Ok(())
     }
 
+    /// Collection maintenance status as JSON. The memory form is always
+    /// healthy with no WAL/segment state and reports quota gauges only.
+    pub fn maintenance_status(&self, collection: &str) -> Result<String, JsValue> {
+        let status = self
+            .inner
+            .maintenance_status(collection)
+            .map_err(engine_err_to_js)?;
+        serde_json::to_string(&status).map_err(err_to_js)
+    }
+
     /// Metrics snapshot as a JSON string.
     pub fn collection_metrics(&self, collection: &str) -> Result<String, JsValue> {
         let snapshot = self
@@ -593,5 +713,29 @@ impl WasmEngine {
         self.inner
             .import_collection(entry)
             .map_err(engine_err_to_js)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn point_dto_accepts_legacy_dense_and_named_shapes() {
+        let legacy: PointDto = serde_json::from_str(r#"{"id":"a","vector":[1,2]}"#).unwrap();
+        let point = legacy.into_point();
+        assert_eq!(point.id.to_string(), "a");
+        assert_eq!(point.vector(), &[1.0, 2.0]);
+
+        let named: PointDto = serde_json::from_str(
+            r#"{"id":"b","vectors":{"text":{"Dense":[3,4]},"tags":{"Sparse":{"indices":[9,1],"values":[0.5,1.5]}}}}"#,
+        )
+        .unwrap();
+        let point = named.into_point();
+        assert_eq!(point.vectors.len(), 2);
+        match point.vectors.get("tags").unwrap() {
+            VectorData::Sparse { indices, .. } => assert_eq!(indices, &vec![1, 9]),
+            other => panic!("expected sparse data, got {other:?}"),
+        }
     }
 }

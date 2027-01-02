@@ -21,7 +21,8 @@ test("wasm binding requires a wasm-pack build", async () => {
   assert.equal(engine.count("docs"), 2);
   assert.equal(engine.collectionConfig("docs").vector_size, 2);
   assert.equal(engine.health().is_healthy, true);
-  assert.deepEqual(engine.engineInfo().supported_kinds, ["Dense"]);
+  assert.deepEqual(engine.engineInfo().supported_kinds, ["Dense", "Sparse", "Multi"]);
+  assert.equal(engine.engineInfo().supports_named_spaces, true);
 
   const results = engine.search("docs", { vector: [1, 0], limit: 10 });
   assert.equal(results[0].id, "a");
@@ -89,6 +90,82 @@ test("wasm binding requires a wasm-pack build", async () => {
   const { saveSnapshotToOpfs, loadSnapshotToOpfs } = await import("../src/persist.js");
   await assert.rejects(saveSnapshotToOpfs(engine), /OPFS/);
   await assert.rejects(loadSnapshotToOpfs(engine), /OPFS/);
+
+  engine.createCollection("named", {
+    vector_size: 2,
+    distance: "Dot",
+    index: "Flat",
+    vectors: {
+      text: { kind: "Dense", vector_size: 2, distance: "Dot" },
+      tags: { kind: "Sparse", distance: "Dot" },
+    },
+  });
+  engine.upsertBatch("named", [{
+    id: "n1",
+    vectors: {
+      text: { Dense: [1, 0] },
+      tags: { Sparse: { indices: [1], values: [2] } },
+    },
+  }]);
+  engine.upsertBatch("named", [{
+    id: "n2",
+    vectors: {
+      text: { Dense: [0, 1] },
+      tags: { Sparse: { indices: [1], values: [1] } },
+    },
+  }]);
+  assert.equal(engine.searchNamed("named", "text", { Dense: [1, 0] }, 10)[0].id, "n1");
+  engine.createCollection("sparse", { kind: "Sparse", distance: "Dot", index: "Flat" });
+  engine.upsertBatch("sparse", [{
+    id: "s1",
+    vectors: { "": { Sparse: { indices: [1, 5], values: [2, 3] } } },
+  }]);
+  assert.equal(engine.searchSparse("sparse", [1, 5], [1, 1], 10)[0].id, "s1");
+  engine.updateNamedVectors("named", "n1", { text: { Dense: [0, 0.5] } });
+  assert.equal(
+    engine.search("named", {
+      vectors: [{ space: "tags", data: { Sparse: { indices: [1], values: [1] } } }],
+      limit: 10,
+    })[0].id,
+    "n1",
+  );
+  const fused = engine.search("named", {
+    vectors: [
+      { space: "text", data: { Dense: [1, 0] } },
+      { space: "tags", data: { Sparse: { indices: [1], values: [1] } } },
+    ],
+    limit: 10,
+  });
+  assert.equal(fused.length, 2);
+  assert.ok(engine.maintenanceStatus("named").healthy);
+  assert.deepEqual(engine.listTempCollections(), []);
+  assert.deepEqual(engine.listOldBackups("named"), []);
+  assert.throws(() => engine.promoteTempCollection("named", "tmp", ".old"), /\[simvec:16\]/);
+  assert.throws(
+    () => engine.updateIndexAndQuantization("named", engine.collectionConfig("named")),
+    /\[simvec:16\]/,
+  );
+  assert.equal(engine.getDefaultHnswConfig(), null);
+  assert.throws(() => engine.setDefaultHnswConfig({ m: 8 }), /\[simvec:16\]/);
+
+  engine.createCollection("multi", {
+    vector_size: 2,
+    distance: "Dot",
+    index: "Flat",
+    kind: "Multi",
+    multi_config: { max_vectors_per_point: 4 },
+  });
+  engine.upsertBatch("multi", [{
+    id: "m1",
+    vectors: { "": { Multi: { flat: [1, 0, 0, 1], dim: 2 } } },
+  }]);
+  assert.equal(
+    engine.search("multi", {
+      vectors: [{ space: "", data: { Multi: { flat: [1, 0, 0, 1], dim: 2 } } }],
+      limit: 10,
+    })[0].id,
+    "m1",
+  );
 
   assert.throws(() => engine.get("docs", "missing"), /\[simvec:12\]/);
   engine.close();

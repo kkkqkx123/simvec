@@ -29,11 +29,22 @@ check_engine <- function(engine) {
 
 #' Open the engine rooted at a directory.
 #'
+#' `storage` optionally carries engine-level `StorageConfig` overrides as a
+#' named list or a JSON string; `NULL` uses the default storage config.
 #' The caller keeps the binding and libsimvec from the same checkout.
 #' @export
-simvec_open <- function(path) {
+simvec_open <- function(path, storage = NULL) {
   path <- tostring(path, "path")
-  res <- .Call(C_simvec_open, path)
+  if (is.null(storage)) {
+    res <- .Call(C_simvec_open, path)
+  } else {
+    storage_json <- if (is.character(storage) && length(storage) == 1L && !is.na(storage)) {
+      as.character(storage)
+    } else {
+      to_json_or_null(storage)
+    }
+    res <- .Call(C_simvec_open_with_storage, path, storage_json)
+  }
   if (as.integer(res$code) != 0L) {
     stop_simvec(res$code, res$errmsg)
   }

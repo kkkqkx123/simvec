@@ -65,6 +65,15 @@ import { Engine } from "simvec";
 
 Or close manually with `engine.close()`, which is safe to call more than once.
 
+Pass a partial `StorageConfig` (object or JSON string) as `options.storage` to
+tune engine-level limits at open; unknown fields are rejected:
+
+```js
+const engine = new Engine("./data", {
+  storage: { memory_budget_bytes: 1 << 30, max_query_limit: 100 },
+});
+```
+
 Bundling the shared library into an npm package is follow-up distribution
 work and intentionally out of scope for this binding revision. Until then the
 recommended pairing is the `SIMVEC_LIB` override above against a local

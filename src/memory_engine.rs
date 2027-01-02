@@ -18,6 +18,7 @@ mod lifecycle;
 mod maintenance;
 mod payload;
 mod points;
+mod search;
 mod snapshot;
 mod txn;
 
@@ -34,34 +35,76 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_point(config: &CollectionConfig, point: &VectorPoint) -> Result<()> {
-    if point.vectors.len() != 1
-        || !point
-            .vectors
-            .contains_key(crate::types::DEFAULT_VECTOR_NAME)
-    {
-        return Err(VectorSearchError::InvalidConfig(
-            "memory engine points must carry a single dense vector".to_string(),
-        ));
+fn validate_space_data(
+    space: &crate::types::VectorSpaceConfig,
+    name: &str,
+    data: &crate::types::VectorData,
+) -> Result<()> {
+    use crate::types::VectorSpaceConfig;
+    if data.kind() != space.kind() {
+        return Err(VectorSearchError::InvalidConfig(format!(
+            "space {name:?} kind is {}, payload kind is {}",
+            space.kind().as_name(),
+            data.kind().as_name()
+        )));
     }
-    if point
-        .data()
-        .is_some_and(|data| data.kind() != crate::types::VectorKind::Dense)
-    {
-        return Err(VectorSearchError::InvalidConfig(
-            "memory engine points must be dense".to_string(),
-        ));
-    }
-    if point.vector().len() != config.vector_size {
-        return Err(VectorSearchError::InvalidVectorDimension {
-            expected: config.vector_size,
-            actual: point.vector().len(),
-        });
-    }
-    for (idx, v) in point.vector().iter().enumerate() {
-        if !v.is_finite() {
-            return Err(VectorSearchError::NonFiniteElement(idx));
+    let max_vectors = match space {
+        VectorSpaceConfig::Dense {
+            multi_config: Some(multi),
+            ..
+        } => multi.max_vectors_per_point,
+        _ => 1,
+    };
+    data.validate(space.vector_size(), max_vectors)
+}
+
+fn validate_point(
+    config: &CollectionConfig,
+    point: &VectorPoint,
+    existing: Option<&VectorPoint>,
+) -> Result<()> {
+    use crate::types::DEFAULT_VECTOR_NAME;
+    if !config.is_named_layout() {
+        if point.vectors.len() != 1 || !point.vectors.contains_key(DEFAULT_VECTOR_NAME) {
+            return Err(VectorSearchError::InvalidConfig(
+                "single-space points must carry one vector under the default space".to_string(),
+            ));
         }
+        let space = config
+            .default_space()
+            .or_else(|| config.vectors.values().next())
+            .ok_or_else(|| {
+                VectorSearchError::InvalidConfig(
+                    "collection has no declared vector space".to_string(),
+                )
+            })?;
+        let data = point.data().ok_or_else(|| {
+            VectorSearchError::InvalidConfig("missing default-space vector".to_string())
+        })?;
+        return validate_space_data(space, DEFAULT_VECTOR_NAME, data);
+    }
+    if point.vectors.is_empty() {
+        return Err(VectorSearchError::InvalidConfig(
+            "named collection upserts must carry named-space vectors".to_string(),
+        ));
+    }
+    if point.vectors.len() == 1 && point.vectors.contains_key(DEFAULT_VECTOR_NAME) {
+        return Err(VectorSearchError::InvalidConfig(
+            "named collection upserts must target declared named spaces".to_string(),
+        ));
+    }
+    if existing.is_none() && point.vectors.len() != config.vectors.len() {
+        return Err(VectorSearchError::InvalidConfig(format!(
+            "named point carries {} spaces but the collection declares {}",
+            point.vectors.len(),
+            config.vectors.len()
+        )));
+    }
+    for (name, data) in &point.vectors {
+        let space = config.vectors.get(name).ok_or_else(|| {
+            VectorSearchError::InvalidConfig(format!("unknown named-vector space {name}"))
+        })?;
+        validate_space_data(space, name, data)?;
     }
     Ok(())
 }
@@ -148,7 +191,29 @@ impl MemoryCollection {
     }
 
     fn per_point_bytes(&self) -> u64 {
-        (self.config.vector_size as u64 * 4).saturating_add(1024)
+        use crate::types::VectorSpaceConfig;
+        let vector_bytes: u64 = self
+            .config
+            .vectors
+            .values()
+            .map(|space| match space {
+                VectorSpaceConfig::Dense {
+                    vector_size,
+                    multi_config,
+                    ..
+                } => {
+                    let count = multi_config
+                        .map_or(1u64, |multi| {
+                            u64::try_from(multi.max_vectors_per_point.max(1)).unwrap_or(u64::MAX)
+                        });
+                    (u64::try_from(*vector_size).unwrap_or(u64::MAX))
+                        .saturating_mul(count)
+                        .saturating_mul(4)
+                }
+                VectorSpaceConfig::Sparse { .. } => 64,
+            })
+            .sum();
+        vector_bytes.saturating_add(1024)
     }
 
     /// Admission estimate: fixed per-point vector/overhead bytes plus the

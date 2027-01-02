@@ -203,6 +203,30 @@ SEXP C_simvec_open(SEXP r_path) {
     RETURN3(0, ptr, NULL);
 }
 
+SEXP C_simvec_open_with_storage(SEXP r_path, SEXP r_storage) {
+    NEED_STR(path, r_path);
+    NEED_STR(storage, r_storage);
+    if (!path) {
+        RETURN3(20, R_NilValue, "path must be a non-missing single string");
+    }
+    if (!storage) {
+        RETURN3(20, R_NilValue, "storage must be a non-missing single string or JSON object");
+    }
+    engine_t *handle = NULL;
+    int rc = simvec_open_with_storage_json(path, storage, &handle);
+    if (rc != 0) {
+        char *msg = simvec_last_error_text();
+        SEXP res = make_result(rc, R_NilValue, msg);
+        if (msg) {
+            simvec_free_string(msg);
+        }
+        return res;
+    }
+    SEXP ptr = R_MakeExternalPtr((void *)handle, R_NilValue, R_NilValue);
+    R_RegisterCFinalizerEx(ptr, finalize_engine, TRUE);
+    RETURN3(0, ptr, NULL);
+}
+
 SEXP C_simvec_close(SEXP r_handle) {
     engine_t *handle = engine_ptr(r_handle);
     if (!handle) {

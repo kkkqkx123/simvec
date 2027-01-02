@@ -18,7 +18,7 @@ export interface ScrollPage {
 }
 
 export declare class Engine {
-  constructor(dirPath: string);
+  constructor(dirPath: string, options?: { storage?: JsonObject | string | null });
   readonly closed: boolean;
   readonly lastCode: number;
   readonly lastMessage: string;

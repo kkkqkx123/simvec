@@ -68,6 +68,14 @@ simvec_upsert(engine, "docs", "1", c(1, 0, 0, 0), list(title = "hello"))
 print(simvec_search_vector(engine, "docs", c(1, 0, 0, 0), 5))
 ```
 
+`simvec_open()` accepts an optional partial `StorageConfig` as a named list
+or JSON string; unknown fields are rejected:
+
+```r
+engine <- simvec_open("./data",
+  storage = list(memory_budget_bytes = 2^30, max_query_limit = 100))
+```
+
 Notes: numeric vectors narrow from double to float32; counts cross as
 doubles and stay exact below 2^53. Scalar string arguments must not be
 `NA`; nested `NA` inside payloads serializes to JSON null. One-element

@@ -241,6 +241,17 @@ class EngineSmokeTest {
         }
     }
 
+    @Test
+    void storageConfig(@TempDir Path root) {
+        try (Engine engine = new Engine(root.toString(), Map.of("memory_budget_bytes", 1))) {
+            engine.createCollection("docs", flatConfig(4));
+            assertThrows(SimvecError.class,
+                    () -> engine.upsert("docs", "1", new float[]{1, 0, 0, 0}, null));
+        }
+        assertThrows(SimvecError.class,
+                () -> new Engine(root.toString(), Map.of("memory_budget_byte", 5)));
+    }
+
     @SuppressWarnings("unchecked")
     private static Map<String, Object> payloadOf(Engine engine, String id) {
         return (Map<String, Object>) engine.get("docs", id).get("payload");

@@ -72,9 +72,26 @@ public final class Engine implements AutoCloseable {
     }
 
     public Engine(String dirPath) {
+        this(dirPath, null);
+    }
+
+    /**
+     * Open the engine at {@code dirPath} with a partial StorageConfig.
+     *
+     * <p>{@code storage} may be a JSON string or any Jackson-serializable
+     * map/value; null or a blank string uses the default storage config.
+     */
+    public Engine(String dirPath, Object storage) {
         NativeLib.ensureLoaded();
         long[] out = new long[1];
-        int code = NativeLib.nOpen(utf8(dirPath), out);
+        int code;
+        boolean isString = storage instanceof String;
+        if (storage == null || (isString && ((String) storage).isBlank())) {
+            code = NativeLib.nOpen(utf8(dirPath), out);
+        } else {
+            byte[] storageJson = isString ? utf8((String) storage) : json(storage);
+            code = NativeLib.nOpenWithStorageJson(utf8(dirPath), storageJson, out);
+        }
         if (code != SimvecError.OK) {
             throw SimvecError.raiseForCode(code, text(NativeLib.nLastErrorText()));
         }

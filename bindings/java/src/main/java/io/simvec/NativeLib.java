@@ -93,6 +93,8 @@ final class NativeLib {
 
     static native int nOpen(byte[] pathUtf8, long[] handleOut);
 
+    static native int nOpenWithStorageJson(byte[] pathUtf8, byte[] storageJson, long[] handleOut);
+
     static native byte[] nLastErrorText();
 
     static native int nClose(long handle);

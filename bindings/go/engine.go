@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"math"
 	"runtime"
+	"strings"
 	"sync"
 	"unsafe"
 )
@@ -38,12 +39,47 @@ type Engine struct {
 	closed bool
 }
 
-// NewEngine opens the engine rooted at dir.
+// NewEngine opens the engine rooted at dir with the default storage config.
 func NewEngine(dir string) (*Engine, error) {
+	return openEngine(dir, nil)
+}
+
+// NewEngineWithStorage opens the engine rooted at dir with a partial
+// StorageConfig. storage may be a JSON string or any JSON-marshalable value;
+// nil or an empty string behaves like NewEngine. Unknown fields are rejected
+// by the native side.
+func NewEngineWithStorage(dir string, storage any) (*Engine, error) {
+	if storage == nil {
+		return openEngine(dir, nil)
+	}
+	switch value := storage.(type) {
+	case string:
+		if strings.TrimSpace(value) == "" {
+			return openEngine(dir, nil)
+		}
+		return openEngine(dir, []byte(value))
+	default:
+		raw, err := json.Marshal(storage)
+		if err != nil {
+			return nil, err
+		}
+		return openEngine(dir, raw)
+	}
+}
+
+func openEngine(dir string, storage []byte) (*Engine, error) {
 	cDir := C.CString(dir)
 	defer C.free(unsafe.Pointer(cDir))
 	var out *C.struct_simvec_engine_t
-	if code := C.simvec_open(cDir, &out); code != C.int(CodeOK) {
+	var code C.int
+	if storage == nil {
+		code = C.simvec_open(cDir, &out)
+	} else {
+		cStorage := C.CString(string(storage))
+		defer C.free(unsafe.Pointer(cStorage))
+		code = C.simvec_open_with_storage_json(cDir, cStorage, &out)
+	}
+	if code != C.int(CodeOK) {
 		return nil, openError(int(code))
 	}
 	engine := &Engine{handle: out}
@@ -949,7 +985,7 @@ var crc32cTable = func() [256]uint32 {
 	var table [256]uint32
 	for index := range table {
 		value := uint32(index)
-		for range 8 {
+		for i := 0; i < 8; i++ {
 			if value&1 != 0 {
 				value = (value >> 1) ^ poly
 			} else {

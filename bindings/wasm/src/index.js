@@ -1,5 +1,5 @@
 import init, { WasmEngine } from "../pkg/simvec.js";
-import { MisuseError, raiseForWasm } from "./errors.js";
+import { InvalidConfigError, MisuseError, raiseForWasm } from "./errors.js";
 
 let started = null;
 
@@ -144,6 +144,14 @@ export class Engine {
     callWasm(() => handle.upsert_batch(String(collection), JSON.stringify(points)));
   }
 
+  /** Replace selected named spaces of an existing point. */
+  updateNamedVectors(collection, id, vectors) {
+    const handle = this._requireOpen();
+    callWasm(() =>
+      handle.update_named_vectors(String(collection), String(id), JSON.stringify(vectors)),
+    );
+  }
+
   delete(collection, id) {
     const handle = this._requireOpen();
     callWasm(() => handle.delete(String(collection), String(id)));
@@ -225,6 +233,22 @@ export class Engine {
     return parseWasmJson(() => handle.search(String(collection), JSON.stringify(query)));
   }
 
+  searchNamed(collection, space, data, limit, options = {}) {
+    return this.search(collection, {
+      vectors: [{ space, data }],
+      limit,
+      ...options,
+    });
+  }
+
+  searchSparse(collection, indices, values, limit, options = {}) {
+    return this.search(collection, {
+      vectors: [{ space: "", data: { Sparse: { indices, values } } }],
+      limit,
+      ...options,
+    });
+  }
+
   searchVector(
     collection,
     vector,
@@ -282,6 +306,10 @@ export class Engine {
 
   /** In-memory packed-shape search compatibility. Emits the same envelope as
    *  the native packed channel without manufacturing a binary buffer. */
+  searchVectorPackedEx(collection, vector, options = {}) {
+    return this.searchVectorPacked(collection, vector, options);
+  }
+
   searchVectorPacked(collection, vector, options = {}) {
     const {
       limit = 10,
@@ -442,6 +470,80 @@ export class Engine {
   runMaintenanceSweep() {
     const handle = this._requireOpen();
     callWasm(() => handle.run_maintenance_sweep());
+  }
+
+  maintenanceStatus(collection) {
+    const handle = this._requireOpen();
+    return parseWasmJson(() => handle.maintenance_status(String(collection)));
+  }
+
+  /** Online index/quantization tuning is not supported by the memory form. */
+  updateIndexAndQuantization(collection, config) {
+    const handle = this._requireOpen();
+    callWasm(() =>
+      handle.update_index_and_quantization(String(collection), JSON.stringify(config)),
+    );
+  }
+
+  promoteTempCollection(live, temp, backupSuffix) {
+    const handle = this._requireOpen();
+    callWasm(() =>
+      handle.promote_temp_collection(String(live), String(temp), String(backupSuffix)),
+    );
+  }
+
+  restorePromoteBackup(live) {
+    const handle = this._requireOpen();
+    return parseWasmJson(() => handle.restore_promote_backup(String(live)));
+  }
+
+  listTempCollections() {
+    const handle = this._requireOpen();
+    return parseWasmJson(() => handle.list_temp_collections());
+  }
+
+  listOldBackups(live) {
+    const handle = this._requireOpen();
+    return parseWasmJson(() => handle.list_old_backups(String(live)));
+  }
+
+  setDefaultHnswConfig() {
+    this._requireOpen();
+    throw new InvalidConfigError(
+      "[simvec:16] engine default configs are not supported by the in-memory engine",
+      16,
+    );
+  }
+
+  getDefaultHnswConfig() {
+    this._requireOpen();
+    return null;
+  }
+
+  setDefaultIvfConfig() {
+    this._requireOpen();
+    throw new InvalidConfigError(
+      "[simvec:16] engine default configs are not supported by the in-memory engine",
+      16,
+    );
+  }
+
+  getDefaultIvfConfig() {
+    this._requireOpen();
+    return null;
+  }
+
+  setDefaultQuantizationConfig() {
+    this._requireOpen();
+    throw new InvalidConfigError(
+      "[simvec:16] engine default configs are not supported by the in-memory engine",
+      16,
+    );
+  }
+
+  getDefaultQuantizationConfig() {
+    this._requireOpen();
+    return null;
   }
 
   exportSnapshot() {

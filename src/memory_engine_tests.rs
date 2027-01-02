@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::types::{CollectionConfig, DistanceMetric, SearchQuery, VectorPoint};
+use crate::types::{
+    CollectionConfig, DistanceMetric, MultiConfig, SearchQuery, SparseModifier, VectorData,
+    VectorDataType, VectorPoint, VectorSpaceConfig,
+};
 
 fn engine_with_points() -> MemoryEngine {
     let engine = MemoryEngine::new();
@@ -134,23 +137,190 @@ fn memory_export_orders_points_by_id() {
 }
 
 #[test]
-fn memory_engine_rejects_non_dense_configs() {
+fn memory_engine_supports_sparse_and_idf_configs() {
     let engine = MemoryEngine::new();
-    assert!(engine
-        .create_collection(
+    let config = CollectionConfig::with_sparse(DistanceMetric::Dot);
+    engine.create_collection("sparse", &config).unwrap();
+    engine
+        .upsert(
             "sparse",
-            &CollectionConfig::with_sparse(DistanceMetric::Dot)
+            VectorPoint::with_data("a", VectorData::sparse(vec![5, 1], vec![3.0, 2.0])),
         )
-        .is_err());
-    assert!(engine
-        .create_collection(
+        .unwrap();
+    engine
+        .upsert(
+            "sparse",
+            VectorPoint::with_data("b", VectorData::sparse(vec![1], vec![1.0])),
+        )
+        .unwrap();
+    let results = engine
+        .search(
+            "sparse",
+            &SearchQuery::with_data(VectorData::sparse(vec![1, 5], vec![1.0, 1.0]), 10),
+        )
+        .unwrap();
+    assert_eq!(results[0].id.to_string(), "a");
+    assert!((results[0].score - 5.0).abs() < 1e-5);
+
+    let mut idf = CollectionConfig::with_sparse(DistanceMetric::Dot);
+    idf.vectors.insert(
+        crate::types::DEFAULT_VECTOR_NAME.to_string(),
+        VectorSpaceConfig::sparse_typed(DistanceMetric::Dot, SparseModifier::Idf, VectorDataType::F32),
+    );
+    engine.create_collection("idf", &idf).unwrap();
+    engine
+        .upsert(
+            "idf",
+            VectorPoint::with_data("common", VectorData::sparse(vec![1], vec![1.0])),
+        )
+        .unwrap();
+    engine
+        .upsert(
+            "idf",
+            VectorPoint::with_data("common2", VectorData::sparse(vec![1], vec![1.0])),
+        )
+        .unwrap();
+    engine
+        .upsert(
+            "idf",
+            VectorPoint::with_data("rare", VectorData::sparse(vec![2], vec![1.0])),
+        )
+        .unwrap();
+    let results = engine
+        .search(
+            "idf",
+            &SearchQuery::with_data(VectorData::sparse(vec![1, 2], vec![1.0, 1.0]), 10),
+        )
+        .unwrap();
+    assert_eq!(results[0].id.to_string(), "rare");
+}
+
+#[test]
+fn memory_engine_supports_named_spaces_patch_and_fusion() {
+    let engine = MemoryEngine::new();
+    let config = CollectionConfig::with_named(BTreeMap::from([
+        ("text".to_string(), VectorSpaceConfig::dense(2, DistanceMetric::Dot)),
+        ("tags".to_string(), VectorSpaceConfig::sparse(DistanceMetric::Dot)),
+    ]));
+    engine.create_collection("named", &config).unwrap();
+    engine
+        .upsert(
             "named",
-            &CollectionConfig::with_named(BTreeMap::from([(
-                "text".to_string(),
-                crate::types::VectorSpaceConfig::dense(2, DistanceMetric::Dot),
-            )]))
+            VectorPoint::with_named("p1", "text", VectorData::dense(vec![1.0, 0.0]))
+                .with_named_vector("tags", VectorData::sparse(vec![1], vec![2.0])),
         )
-        .is_err());
+        .unwrap();
+    engine
+        .upsert(
+            "named",
+            VectorPoint::with_named("p2", "text", VectorData::dense(vec![0.0, 1.0]))
+                .with_named_vector("tags", VectorData::sparse(vec![1], vec![1.0])),
+        )
+        .unwrap();
+
+    let dense = engine
+        .search(
+            "named",
+            &SearchQuery::with_named("text", VectorData::dense(vec![1.0, 0.0]), 10),
+        )
+        .unwrap();
+    assert_eq!(dense[0].id.to_string(), "p1");
+    let sparse = engine
+        .search(
+            "named",
+            &SearchQuery::with_named("tags", VectorData::sparse(vec![1], vec![1.0]), 10),
+        )
+        .unwrap();
+    assert_eq!(sparse[0].id.to_string(), "p1");
+    assert!((sparse[0].score - 2.0).abs() < 1e-5);
+
+    // Partial upsert keeps the undeclared space.
+    engine
+        .upsert(
+            "named",
+            VectorPoint::with_named("p1", "text", VectorData::dense(vec![0.0, 0.5])),
+        )
+        .unwrap();
+    let sparse = engine
+        .search(
+            "named",
+            &SearchQuery::with_named("tags", VectorData::sparse(vec![1], vec![1.0]), 10),
+        )
+        .unwrap();
+    assert_eq!(sparse[0].id.to_string(), "p1");
+
+    engine
+        .update_named_vectors(
+            "named",
+            &PointId::from("p2"),
+            BTreeMap::from([("text".to_string(), VectorData::dense(vec![2.0, 0.0]))]),
+        )
+        .unwrap();
+    let dense = engine
+        .search(
+            "named",
+            &SearchQuery::with_named("text", VectorData::dense(vec![1.0, 0.0]), 10),
+        )
+        .unwrap();
+    assert_eq!(dense[0].id.to_string(), "p2");
+
+    let fused = engine
+        .search(
+            "named",
+            &SearchQuery::with_named("text", VectorData::dense(vec![1.0, 0.0]), 10)
+                .with_named_vector("tags", VectorData::sparse(vec![1], vec![1.0])),
+        )
+        .unwrap();
+    assert_eq!(fused.len(), 2);
+    assert!(fused.iter().any(|hit| hit.id.to_string() == "p1"));
+    assert!(fused.iter().any(|hit| hit.id.to_string() == "p2"));
+
+    let snapshot = engine.export_snapshot().unwrap();
+    let restored = MemoryEngine::new();
+    restored.import_snapshot(snapshot).unwrap();
+    assert_eq!(restored.count("named").unwrap(), 2);
+    assert!((restored.collection_metrics("named").unwrap().search_total as u64) == 0);
+}
+
+#[test]
+fn memory_engine_supports_multi_vectors() {
+    let engine = MemoryEngine::new();
+    let config = CollectionConfig::with_multi(2, DistanceMetric::Dot, MultiConfig::new(4));
+    engine.create_collection("multi", &config).unwrap();
+    engine
+        .upsert(
+            "multi",
+            VectorPoint::with_data(
+                "a",
+                VectorData::multi(vec![vec![1.0, 0.0], vec![0.0, 1.0]]),
+            ),
+        )
+        .unwrap();
+    engine
+        .upsert(
+            "multi",
+            VectorPoint::with_data("b", VectorData::multi(vec![vec![0.0, 1.0]])),
+        )
+        .unwrap();
+    let results = engine
+        .search(
+            "multi",
+            &SearchQuery::with_data(VectorData::multi(vec![vec![1.0, 0.0], vec![0.0, 1.0]]), 10),
+        )
+        .unwrap();
+    assert_eq!(results[0].id.to_string(), "a");
+    assert!((results[0].score - 2.0).abs() < 1e-5);
+    assert_eq!(results[1].id.to_string(), "b");
+    assert!((results[1].score - 1.0).abs() < 1e-5);
+}
+
+#[test]
+fn memory_maintenance_status_is_healthy() {
+    let engine = engine_with_points();
+    let status = engine.maintenance_status("docs").unwrap();
+    assert!(status.healthy);
+    assert_eq!(status.persisted_lsn, 0);
+    assert!(status.segments.is_empty());
 }
 
 #[test]

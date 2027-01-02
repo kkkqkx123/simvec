@@ -21,6 +21,7 @@ function* candidatePaths() {
 
 const DEFINITIONS = {
   simvec_open: { arguments: ["string", "pointer"], return: "int32" },
+  simvec_open_with_storage_json: { arguments: ["string", "string", "pointer"], return: "int32" },
   simvec_close: { arguments: ["pointer"], return: "int32" },
   simvec_free_string: { arguments: ["pointer"], return: "void" },
   simvec_errcode: { arguments: ["pointer"], return: "int32" },

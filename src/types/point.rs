@@ -151,7 +151,10 @@ impl VectorData {
                     }
                 }
                 if let Some(&last) = indices.last() {
-                    if last as usize >= dim {
+                    // `SPARSE_DIM_BOUND` is `u32::MAX + 1` on 64-bit and
+                    // `u32::MAX` on 32-bit/wasm targets, so compare with `>`
+                    // to admit every u32 term id on both pointer widths.
+                    if last as usize > dim {
                         return Err(VectorSearchError::InvalidVectorDimension {
                             expected: dim,
                             actual: last as usize,

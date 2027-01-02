@@ -6,6 +6,7 @@ mod dtype;
 mod index;
 mod memory;
 mod quantization;
+#[cfg(not(target_arch = "wasm32"))]
 mod storage;
 mod vectors;
 
@@ -13,6 +14,7 @@ pub use self::dtype::*;
 pub use self::index::*;
 pub use self::memory::*;
 pub use self::quantization::*;
+#[cfg(not(target_arch = "wasm32"))]
 pub use self::storage::*;
 pub use self::vectors::*;
 

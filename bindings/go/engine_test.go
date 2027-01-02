@@ -14,6 +14,23 @@ func must(t *testing.T, err error) {
 	}
 }
 
+func denseVector(t *testing.T, point map[string]any) []any {
+	t.Helper()
+	vectors, ok := point["vectors"].(map[string]any)
+	if !ok {
+		t.Fatalf("point vectors has unexpected shape: %v", point["vectors"])
+	}
+	defaultSpace, ok := vectors[""].(map[string]any)
+	if !ok {
+		t.Fatalf("default space has unexpected shape: %v", vectors[""])
+	}
+	vector, ok := defaultSpace["Dense"].([]any)
+	if !ok {
+		t.Fatalf("dense vector has unexpected shape: %v", defaultSpace["Dense"])
+	}
+	return vector
+}
+
 func flatConfig() map[string]any {
 	return map[string]any{"vector_size": 4, "distance": "Cosine", "index": "Flat"}
 }
@@ -113,9 +130,9 @@ func TestLifecycle(t *testing.T) {
 
 	point, err := engine.Get("docs", "1")
 	must(t, err)
-	vector, ok := point["vector"].([]any)
-	if !ok || len(vector) != 4 {
-		t.Fatalf("unexpected point vector: %v", point["vector"])
+	vector := denseVector(t, point)
+	if len(vector) != 4 {
+		t.Fatalf("unexpected point vector: %v", vector)
 	}
 
 	must(t, engine.MergePayload("docs", "1", map[string]any{"lang": "en"}))
@@ -214,7 +231,7 @@ func TestLifecycle(t *testing.T) {
 	if quantized {
 		t.Fatal("quantization should not exist before building")
 	}
-	config, err := engine.CollectionConfig("docs")
+	config, err = engine.CollectionConfig("docs")
 	must(t, err)
 	config["index"] = "Flat"
 	must(t, engine.UpdateIndexAndQuantization("docs", config))
@@ -329,7 +346,7 @@ func TestPromoteAndDefaults(t *testing.T) {
 	must(t, engine.PromoteTempCollection("live", "live.rebuild-7", ".old-7"))
 	point, err := engine.Get("live", "2")
 	must(t, err)
-	if len(point["vector"].([]any)) != 2 {
+	if len(denseVector(t, point)) != 2 {
 		t.Fatalf("unexpected promoted point: %v", point)
 	}
 	backups, err := engine.ListOldBackups("live")
@@ -344,7 +361,7 @@ func TestPromoteAndDefaults(t *testing.T) {
 	}
 	point, err = engine.Get("live", "1")
 	must(t, err)
-	if len(point["vector"].([]any)) != 2 {
+	if len(denseVector(t, point)) != 2 {
 		t.Fatalf("unexpected restored point: %v", point)
 	}
 
@@ -461,5 +478,23 @@ func TestConcurrentUse(t *testing.T) {
 	must(t, err)
 	if count != writers*perWriter {
 		t.Fatalf("unexpected count after concurrent writes: %d", count)
+	}
+}
+
+func TestStorageConfig(t *testing.T) {
+	root := t.TempDir()
+	engine, err := NewEngineWithStorage(root, map[string]any{"memory_budget_bytes": 1})
+	must(t, err)
+	must(t, engine.CreateCollection("docs", flatConfig()))
+	if err := engine.Upsert("docs", "1", []float32{1, 0, 0, 0}, nil); err == nil {
+		t.Fatal("expected memory budget to reject growth")
+	}
+	must(t, engine.Close())
+
+	if _, err := NewEngineWithStorage(root, map[string]any{"memory_budget_byte": 5}); err == nil {
+		t.Fatal("expected unknown storage field to be rejected")
+	}
+	if _, err := NewEngineWithStorage(root, `{"max_query_limit": 10}`); err != nil {
+		t.Fatalf("JSON string storage config failed: %v", err)
 	}
 }

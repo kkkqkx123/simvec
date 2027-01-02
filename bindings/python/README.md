@@ -54,6 +54,10 @@ with Engine("./data") as engine:
     engine.create_collection("docs", {"vector_size": 4, "distance": "Cosine"})
     engine.upsert("docs", "1", [1, 0, 0, 0], {"title": "hello"})
     print(engine.search_vector("docs", [1, 0, 0, 0], 5))
+
+# Optional partial StorageConfig as a dict or JSON string; unknown fields are rejected.
+with Engine("./data", storage={"memory_budget_bytes": 1 << 30, "max_query_limit": 100}) as engine:
+    pass
 ```
 
 Type hints ship with the package (`py.typed`, `engine.pyi`).

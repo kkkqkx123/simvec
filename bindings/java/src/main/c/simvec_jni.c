@@ -123,6 +123,23 @@ JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nOpen(JNIEnv *env, jclass cls,
     return rc;
 }
 
+JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nOpenWithStorageJson(
+        JNIEnv *env, jclass cls, jbyteArray path, jbyteArray storage_json,
+        jlongArray handle_out) {
+    (void)cls;
+    ACQUIRE(dir, path);
+    ACQUIRE(storage, storage_json);
+    engine_t *engine = NULL;
+    int rc = simvec_open_with_storage_json(dir, storage, &engine);
+    RELEASE(storage);
+    RELEASE(dir);
+    if (rc == 0 && handle_out != NULL) {
+        jlong h = (jlong)(uintptr_t)engine;
+        (*env)->SetLongArrayRegion(env, handle_out, 0, 1, &h);
+    }
+    return rc;
+}
+
 JNIEXPORT jbyteArray JNICALL Java_io_simvec_NativeLib_nLastErrorText(JNIEnv *env,
                                                                      jclass cls) {
     (void)cls;
