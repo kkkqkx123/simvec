@@ -32,20 +32,26 @@ Function names are snake case and map one-to-one onto the C API:
 | `simvec_upsert` / `simvec_upsert_batch` / `simvec_upsert_batch_raw` / `simvec_delete` / `simvec_delete_batch` / `simvec_delete_by_filter` | `simvec_upsert` et al |
 | `simvec_set_payload` / `simvec_merge_payload` / `simvec_set_payload_field` / `simvec_update_named_vectors` / `simvec_apply_txn` / `simvec_delete_payload_keys` | `simvec_set_payload` et al |
 | `simvec_create_payload_index` / `simvec_delete_payload_index` / `simvec_list_payload_indexes` | `simvec_create_payload_index` et al |
-| `simvec_search` / `simvec_search_vector` / `simvec_search_vector_ex` / `simvec_search_vector_packed` / `simvec_get` / `simvec_count` / `simvec_count_by_filter` / `simvec_scroll` / `simvec_scroll_by_filter` | `simvec_search` et al |
-| `simvec_build_index` / `simvec_build_quantization` / `simvec_has_index` / `simvec_has_quantization` / `simvec_drop_index` / `simvec_drop_published_index` / `simvec_compact` / `simvec_drain_pending` / `simvec_set_bulk_loading` / `simvec_collection_metrics` / `simvec_collection_metrics_openmetrics` / `simvec_process_metrics_openmetrics` / `simvec_run_maintenance_sweep` | `simvec_build_*` et al |
+| `simvec_search` / `simvec_search_named` / `simvec_search_sparse` / `simvec_search_vector` / `simvec_search_vector_ex` / `simvec_search_vector_packed` / `simvec_search_vector_packed_ex` / `simvec_get` / `simvec_count` / `simvec_count_by_filter` / `simvec_scroll` / `simvec_scroll_by_filter` | `simvec_search` et al |
+| `simvec_health` / `simvec_engine_info` | `simvec_health` / `simvec_engine_info` |
+| `simvec_build_index` / `simvec_build_quantization` / `simvec_has_index` / `simvec_has_quantization` / `simvec_drop_index` / `simvec_drop_published_index` / `simvec_compact` / `simvec_drain_pending` / `simvec_set_bulk_loading` / `simvec_collection_metrics` / `simvec_collection_metrics_openmetrics` / `simvec_process_metrics` / `simvec_process_metrics_openmetrics` / `simvec_reset_metrics` / `simvec_search_stats` / `simvec_maintenance_status` / `simvec_run_maintenance_sweep` | `simvec_build_*` et al |
 | `simvec_promote_temp_collection` / `simvec_restore_promote_backup` / `simvec_list_temp_collections` / `simvec_list_old_backups` | `simvec_promote_temp_collection` et al |
 | `simvec_snapshot_collection` / `simvec_snapshot_collection_incremental` / `simvec_verify_snapshot` / `simvec_restore_snapshot` | `simvec_snapshot_collection` et al |
 | `simvec_set_default_hnsw_config` / `simvec_get_default_hnsw_config` / `simvec_set_default_ivf_config` / `simvec_get_default_ivf_config` / `simvec_set_default_quantization_config` / `simvec_get_default_quantization_config` | `simvec_set_default_*` et al |
 
-Error mapping: seven status codes signal typed conditions carrying the
-`simvec_error` base class (`simvec_not_found`, `simvec_already_exists`,
-`simvec_invalid_config`, `simvec_invalid_dimension`, `simvec_misuse`,
-`simvec_capacity_exceeded`, `simvec_filter`). All other non-zero codes
-(generic error, internal error, out of memory, IO error, corrupt data,
-non-finite element) signal the `simvec_error` base with the numeric code
-kept in the message and in the `code` field. Use `simvec_code()` or the
-`is_not_found()` family to branch without parsing message text. The
+Error mapping: all 13 non-zero status codes signal typed conditions carrying the
+`simvec_error` base class (`simvec_generic_error`, `simvec_internal_error`,
+`simvec_no_memory_error`, `simvec_io_error`, `simvec_corrupt_data_error`,
+`simvec_not_found`, `simvec_already_exists`, `simvec_invalid_config`,
+`simvec_invalid_dimension`, `simvec_misuse`, `simvec_non_finite_error`,
+`simvec_capacity_exceeded`, `simvec_filter`), with the numeric code kept in the
+message and in the `code` field. Use `simvec_code()` or the `is_not_found()` /
+`is_corrupt_data()` / `is_io_error()` / `is_non_finite()` family to branch
+without parsing message text. `simvec_search_vector_packed` keeps the legacy
+options; `simvec_search_vector_packed_ex` adds explicit threshold, offset and
+Range cap controls. `simvec_search_named` and `simvec_search_sparse` are
+convenience wrappers over `simvec_search`. File snapshots are dense-only;
+named/kind collections signal `simvec_invalid_config`. The
 `simvec_last_code()` and `simvec_last_message()` accessors expose the
 most recent native status without signalling, useful for logging around
 handled failures.

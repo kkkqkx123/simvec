@@ -37,6 +37,8 @@ expect_true(simvec_collection_exists(engine, "docs") == FALSE, "fresh engine has
 simvec_create_collection(engine, "docs", flat_config(4))
 expect_true(simvec_collection_exists(engine, "docs"), "collection exists after creation")
 expect_equal(simvec_list_collections(engine), "docs", "collection list")
+expect_true(simvec_health(engine)$is_healthy, "engine health")
+expect_equal(simvec_engine_info(engine)$name, "simvec", "engine info name")
 
 simvec_upsert(engine, "docs", "1", c(1, 0, 0, 0), list(title = "hello"))
 simvec_upsert_batch(engine, "docs", list(
@@ -58,6 +60,9 @@ ranged <- simvec_search(engine, "docs", list(vector = c(1, 0, 0, 0), limit = 5,
 expect_equal(length(ranged), 1, "Range hit count")
 ex_hits <- simvec_search_vector_ex(engine, "docs", c(1, 0, 0, 0), limit = 5, max_results = 1)
 expect_equal(length(ex_hits), 1, "search_vector_ex hit count")
+packed_ex <- simvec_search_vector_packed_ex(engine, "docs", c(1, 0, 0, 0),
+  limit = 5, max_results = 1)
+expect_equal(length(packed_ex$ids), 1, "packed ex hit count")
 
 point <- simvec_get(engine, "docs", "1")
 expect_equal(length(point$vectors[[1]]$Dense), 4, "point vector length")

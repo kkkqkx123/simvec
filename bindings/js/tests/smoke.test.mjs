@@ -25,6 +25,8 @@ describe("simvec js binding smoke", () => {
     engine.createCollection("docs", config);
     assert.equal(engine.collectionExists("docs"), true);
     assert.deepEqual(engine.listCollections(), ["docs"]);
+    assert.equal(engine.health().is_healthy, true);
+    assert.equal(engine.engineInfo().name, "simvec");
     assert.throws(() => engine.createCollection("docs", config), AlreadyExistsError);
 
     engine.upsert("docs", "1", [1, 0, 0, 0], { title: "hello" });
@@ -50,6 +52,12 @@ describe("simvec js binding smoke", () => {
     assert.equal(ranged.length, 1);
     const ex = engine.searchVectorEx("docs", [1, 0, 0, 0], { limit: 5, maxResults: 1 });
     assert.equal(ex.length, 1);
+    const packedEx = engine.searchVectorPackedEx("docs", [1, 0, 0, 0], {
+      limit: 5,
+      maxResults: 1,
+    });
+    assert.equal(packedEx.ids.length, 1);
+    assert.equal(String(packedEx.ids[0]), "1");
 
     const point = engine.get("docs", "1");
     assert.deepEqual(point.vector, [1, 0, 0, 0]);

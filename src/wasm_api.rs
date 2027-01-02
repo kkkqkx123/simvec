@@ -9,7 +9,7 @@ use wasm_bindgen::prelude::*;
 use crate::error::VectorSearchError;
 use crate::memory_engine::{MemoryEngine, MemorySnapshotCollection, MemoryTxnOp};
 use crate::types::{
-    CollectionConfig, Payload, PayloadSchemaType, PointId, SearchQuery, VectorPoint,
+    CollectionConfig, HealthStatus, Payload, PayloadSchemaType, PointId, SearchQuery, VectorPoint,
 };
 
 const CODE_INTERNAL: i32 = 2;
@@ -117,6 +117,33 @@ impl WasmEngine {
         WasmEngine {
             inner: MemoryEngine::new(),
         }
+    }
+
+    /// Engine health snapshot. The memory engine has no persisted state to
+    /// poison, so it is always healthy.
+    pub fn health(&self) -> Result<String, JsValue> {
+        let health = HealthStatus::healthy("simvec", env!("CARGO_PKG_VERSION"));
+        serde_json::to_string(&health).map_err(err_to_js)
+    }
+
+    /// Engine identity and the capabilities actually implemented in memory.
+    pub fn engine_info(&self) -> Result<String, JsValue> {
+        let info = serde_json::json!({
+            "name": "simvec",
+            "version": env!("CARGO_PKG_VERSION"),
+            "supported_kinds": ["Dense"],
+            "supports_named_spaces": false,
+        });
+        serde_json::to_string(&info).map_err(err_to_js)
+    }
+
+    /// Bulk-loading is a no-op for the in-memory engine; validate the
+    /// collection so a missing handle still fails like the native path.
+    pub fn set_bulk_loading(&self, collection: &str, _enabled: bool) -> Result<(), JsValue> {
+        self.inner
+            .collection_info(collection)
+            .map(|_| ())
+            .map_err(engine_err_to_js)
     }
 
     /// Create a collection from a JSON-encoded configuration.

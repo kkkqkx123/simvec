@@ -1,0 +1,2892 @@
+diff --git a/README.md b/README.md
+index b2a0c8f..5aeec47 100644
+--- a/README.md
++++ b/README.md
+@@ -118,7 +118,7 @@ The `c_api` cargo feature exposes a stable C ABI over the same engine: every ent
+ 
+ `bindings/js` is the same shape in JavaScript with zero dependencies: it calls the C API through the Node.js built-in `node:ffi` module (Node 22+, run with `--experimental-ffi`), resolves `libsimvec` via `SIMVEC_LIB` with the same `target/debug` / `target/release` fallback, and exposes an `Engine` class with camelCase methods and typed errors. Run the smoke tests with `SIMVEC_LIB=/path/to/libsimvec.so node --experimental-ffi --test tests/` from `bindings/js`.
+ 
+-`bindings/go` is a thin cgo wrapper over the same C API and ships no native code: build the Rust dynamic library first, then build or test the Go module against it (a C toolchain with cgo enabled is required). Configs, filters, payloads and queries are plain maps or serializable values encoded to the JSON shapes the Rust side already understands; vectors are `[]float32` slices crossing the boundary as contiguous arrays, with the `Float32s` helper for `[]float64` callers (narrowing conversion); point ids are strings. Method names follow Go exported camel case and map one-to-one onto the C API; seven status codes return typed errors wrapping `SimvecError`, the rest return the base with the numeric code kept in the message. `Engine` instances are safe for concurrent use except that `Close` must not run concurrently with in-flight calls. Build and test with:
++`bindings/go` is a thin cgo wrapper over the same C API and ships no native code: build the Rust dynamic library first, then build or test the Go module against it (a C toolchain with cgo enabled is required). Configs, filters, payloads and queries are plain maps or serializable values encoded to the JSON shapes the Rust side already understands; vectors are `[]float32` slices crossing the boundary as contiguous arrays, with the `Float32s` helper for `[]float64` callers (narrowing conversion); point ids are strings. Method names follow Go exported camel case and map one-to-one onto the C API; all 13 non-zero status codes return typed errors wrapping `SimvecError` with the numeric code kept. `Engine` instances are safe for concurrent use except that `Close` must not run concurrently with in-flight calls. Build and test with:
+ 
+ ```sh
+ cargo build --features c_api
+@@ -127,7 +127,7 @@ cd bindings/go && go test ./...
+ 
+ Override the library location with `CGO_CFLAGS`, `CGO_LDFLAGS`, or `LD_LIBRARY_PATH` instead of relying on the default search paths.
+ 
+-`bindings/java` is a JNI wrapper over the same C API and ships no native code: build the Rust dynamic library and the JNI bridge first, then build or test the Java package against them (a C toolchain with the JDK headers is required for the bridge). The loader resolves the bridge by checking the `simvec.jni.lib` system property first, then the `SIMVEC_JNI_LIB` environment variable, then the `target/debug` and `target/release` outputs under the workspace root, and finally `java.library.path`; when `SIMVEC_LIB` names an explicit Rust library path, that file is preloaded so the bridge resolves against it. Configs, filters, payloads and queries are plain maps or lists encoded to the JSON shapes the Rust side already understands; vectors are `float[]` slices crossing the boundary as contiguous arrays, with `double[]` overloads copying with narrowing conversion; point ids are strings. Method names follow Java camel case and map one-to-one onto the C API; seven status codes throw typed subclasses of `SimvecError`, the rest throw the base with the numeric code kept in the message and in `getCode()`. `Engine` instances are safe for concurrent use (every method is synchronized). Build and test with:
++`bindings/java` is a JNI wrapper over the same C API and ships no native code: build the Rust dynamic library and the JNI bridge first, then build or test the Java package against them (a C toolchain with the JDK headers is required for the bridge). The loader resolves the bridge by checking the `simvec.jni.lib` system property first, then the `SIMVEC_JNI_LIB` environment variable, then the `target/debug` and `target/release` outputs under the workspace root, and finally `java.library.path`; when `SIMVEC_LIB` names an explicit Rust library path, that file is preloaded so the bridge resolves against it. Configs, filters, payloads and queries are plain maps or lists encoded to the JSON shapes the Rust side already understands; vectors are `float[]` slices crossing the boundary as contiguous arrays, with `double[]` overloads copying with narrowing conversion; point ids are strings. Method names follow Java camel case and map one-to-one onto the C API; all 13 non-zero status codes throw typed subclasses of `SimvecError` with the numeric code kept in the message and in `getCode()`. `Engine` instances are safe for concurrent use (every method is synchronized). Build and test with:
+ 
+ ```sh
+ cargo build --features c_api
+@@ -135,7 +135,7 @@ sh bindings/java/scripts/build-native.sh
+ cd bindings/java && mvn test
+ ```
+ 
+-`bindings/r` is an R package over the same C API and ships no native code: build the Rust dynamic library first, then install the R package against it (a C toolchain is required). `configure` resolves the library by checking the `SIMVEC_LIB` environment variable first (naming the library file explicitly), then the `target/debug` and `target/release` outputs under the workspace root. Configs, filters, payloads and queries are plain lists serialized with jsonlite to the JSON shapes the Rust side already understands; vectors are numeric vectors crossing the boundary as contiguous float32 arrays with narrowing conversion; point ids are strings; counts cross as doubles. Function names are snake case `simvec_*` and map one-to-one onto the C API; seven status codes signal typed conditions carrying the `simvec_error` base class, the rest signal the base with the numeric code kept in the message and in the `code` field. Engines are environments holding one external pointer. Build, install and smoke-test with:
++`bindings/r` is an R package over the same C API and ships no native code: build the Rust dynamic library first, then install the R package against it (a C toolchain is required). `configure` resolves the library by checking the `SIMVEC_LIB` environment variable first (naming the library file explicitly), then the `target/debug` and `target/release` outputs under the workspace root. Configs, filters, payloads and queries are plain lists serialized with jsonlite to the JSON shapes the Rust side already understands; vectors are numeric vectors crossing the boundary as contiguous float32 arrays with narrowing conversion; point ids are strings; counts cross as doubles. Function names are snake case `simvec_*` and map one-to-one onto the C API; all 13 non-zero status codes signal their own typed conditions carrying the `simvec_error` base class and numeric code. Engines are environments holding one external pointer. Build, install and smoke-test with:
+ 
+ ```sh
+ cargo build --features c_api
+@@ -143,7 +143,7 @@ R CMD INSTALL bindings/r
+ Rscript bindings/r/tests/smoke.R
+ ```
+ 
+-`bindings/wasm` is a browser in-memory engine built from the same crate with the `wasm` feature: pure WebAssembly with no native dynamic library and no filesystem, so collections live for the page session and disappear on reload unless the caller persists a snapshot. Search is single-threaded linear exact scan; index building, quantization, compaction and maintenance are compatible no-ops that always report not-effective; publish, backup and engine-default configuration groups are not exposed. Build with `npm run build` inside `bindings/wasm` (the Rust side needs the `wasm32-unknown-unknown` target installed); the npm package ships pure JS only and `pkg/` is built by the caller. Persistence is explicit via `exportSnapshot` / `importSnapshot`, with the optional `persist.js` helper covering OPFS writes (temp file with read-back verification plus move when supported, falling back to verified direct overwrite, retaining the previous good snapshot as `.bak`), existence checks, cleanup, quota, persistence permission and debounced auto-save with page-hide flushing. Run the smoke flow with `node tests/smoke.mjs` after building. Basic usage:
++`bindings/wasm` is a browser in-memory engine built from the same crate with the `wasm` feature: pure WebAssembly with no native dynamic library and no filesystem, so collections live for the page session and disappear on reload unless the caller persists a snapshot. It accepts single-space Dense collections only; named layouts, kind/named collections, sparse vectors, multi vectors and fusion queries are not supported by `MemoryEngine` and are not exposed. Search is single-threaded linear exact scan; index building, quantization, compaction and maintenance are compatible no-ops that always report not-effective; publish, backup, engine-default configuration, `updateIndexAndQuantization` and file snapshots are not exposed. `health()`, `engineInfo()`, `searchVectorEx()`, `searchVectorPacked()`, `upsertBatchRaw()` and `setBulkLoading()` are available. Build with `npm run build` inside `bindings/wasm` (the Rust side needs the `wasm32-unknown-unknown` target installed); the npm package ships pure JS only and `pkg/` is built by the caller. Persistence is explicit via `exportSnapshot` / `importSnapshot`, with the optional `persist.js` helper covering OPFS writes (temp file with read-back verification plus move when supported, falling back to verified direct overwrite, retaining the previous good snapshot as `.bak`), existence checks, cleanup, quota, persistence permission and debounced auto-save with page-hide flushing. Run the smoke flow with `node tests/smoke.mjs` after building. Basic usage:
+ 
+ ```js
+ const engine = await Engine.create();
+diff --git a/bindings/go/README.md b/bindings/go/README.md
+index 452aae1..2f9b84f 100644
+--- a/bindings/go/README.md
++++ b/bindings/go/README.md
+@@ -33,20 +33,23 @@ Method names follow Go exported camel case and map one-to-one onto the C API:
+ | `Upsert` / `UpsertBatch` / `UpsertBatchRaw` / `Delete` / `DeleteBatch` / `DeleteByFilter` | `simvec_upsert` et al |
+ | `SetPayload` / `MergePayload` / `SetPayloadField` / `UpdateNamedVectors` / `ApplyTxn` / `DeletePayloadKeys` | `simvec_set_payload` et al |
+ | `CreatePayloadIndex` / `DeletePayloadIndex` / `ListPayloadIndexes` | `simvec_create_payload_index` et al |
+-| `Search` / `SearchVector` / `SearchVectorEx` / `SearchVectorPacked` / `Get` / `Count` / `CountByFilter` / `Scroll` / `ScrollByFilter` | `simvec_search` et al |
+-| `BuildIndex` / `BuildQuantization` / `HasIndex` / `HasQuantization` / `DropIndex` / `DropPublishedIndex` / `Compact` / `DrainPending` / `SetBulkLoading` / `CollectionMetrics` / `CollectionMetricsOpenMetrics` / `ProcessMetricsOpenMetrics` / `RunMaintenanceSweep` | `simvec_build_*` et al |
++| `Search` / `SearchNamed` / `SearchSparse` / `SearchVector` / `SearchVectorEx` / `SearchVectorPacked` / `SearchVectorPackedEx` / `Get` / `Count` / `CountByFilter` / `Scroll` / `ScrollByFilter` | `simvec_search` et al |
++| `Health` / `EngineInfo` | `simvec_health` / `simvec_engine_info` |
++| `BuildIndex` / `BuildQuantization` / `HasIndex` / `HasQuantization` / `DropIndex` / `DropPublishedIndex` / `Compact` / `DrainPending` / `SetBulkLoading` / `CollectionMetrics` / `CollectionMetricsOpenMetrics` / `ProcessMetrics` / `ProcessMetricsOpenMetrics` / `ResetMetrics` / `SearchStats` / `MaintenanceStatus` / `RunMaintenanceSweep` | `simvec_build_*` et al |
+ | `PromoteTempCollection` / `RestorePromoteBackup` / `ListTempCollections` / `ListOldBackups` | `simvec_promote_temp_collection` et al |
+ | `SnapshotCollection` / `SnapshotCollectionIncremental` / `VerifySnapshot` / `RestoreSnapshot` | `simvec_snapshot_collection` et al |
+ | `SetDefaultHnswConfig` / `GetDefaultHnswConfig` / `SetDefaultIvfConfig` / `GetDefaultIvfConfig` / `SetDefaultQuantizationConfig` / `GetDefaultQuantizationConfig` | `simvec_set_default_*` et al |
+ 
+-Error mapping: seven status codes return typed errors wrapping
+-`SimvecError` (`NotFoundError`, `AlreadyExistsError`,
+-`InvalidConfigError`, `InvalidDimensionError`, `MisuseError`,
+-`CapacityExceededError`, `FilterError`). All other non-zero codes
+-(generic error, internal error, out of memory, IO error, corrupt data,
+-non-finite element) return the `SimvecError` base with the numeric code
+-kept in the message. Use the `IsNotFound` family or `CodeOf` to branch
+-without parsing message text. The `LastCode` and `LastMessage` accessors
++Error mapping: all 13 non-zero status codes return typed errors wrapping
++`SimvecError` (`GenericError`, `InternalError`, `NoMemoryError`, `IoError`,
++`CorruptDataError`, `NotFoundError`, `AlreadyExistsError`, `InvalidConfigError`,
++`InvalidDimensionError`, `MisuseError`, `NonFiniteError`,
++`CapacityExceededError`, `FilterError`), with the numeric code kept in the
++message. Use the `IsNotFound` / `IsCorruptData` / `IsIoError` / `IsNonFinite`
++family or `CodeOf` to branch without parsing message text.
++`SearchVectorPacked` keeps the legacy options; `SearchVectorPackedEx` accepts
++the full `SearchOptions` controls. File snapshots are dense-only; named/kind
++collections return `InvalidConfigError`. The `LastCode` and `LastMessage` accessors
+ expose the most recent native status without returning an error, useful
+ for logging around handled failures.
+ 
+diff --git a/bindings/go/engine.go b/bindings/go/engine.go
+index 41d3354..68e0e9c 100644
+--- a/bindings/go/engine.go
++++ b/bindings/go/engine.go
+@@ -1065,6 +1065,57 @@ func (e *Engine) SearchVectorPacked(collection string, vector []float32, limit u
+ 	return parsePacked(buf)
+ }
+ 
++// SearchVectorPackedEx runs the packed binary search channel with the full
++// SearchOptions controls (offset, explicit threshold and Range cap). A nil
++// options pointer falls back to defaults. Payload echo is rejected by the C
++// API when WithPayload is set.
++func (e *Engine) SearchVectorPackedEx(collection string, vector []float32, opts *SearchOptions, filter any) (*PackedResult, error) {
++	var raw []byte
++	var present bool
++	if filter != nil {
++		body, err := jsonBytes(filter)
++		if err != nil {
++			return nil, err
++		}
++		raw, present = body, true
++	}
++	e.mu.RLock()
++	defer e.mu.RUnlock()
++	if e.closed || e.handle == nil {
++		return nil, newError(CodeMisuse, "engine is closed")
++	}
++	cCollection := cString(collection)
++	defer C.free(unsafe.Pointer(cCollection))
++	cFilter := cJSONOrNull(raw, present)
++	if cFilter != nil {
++		defer C.free(unsafe.Pointer(cFilter))
++	}
++	data, size := vectorParts(vector)
++	var cOpts *C.simvec_search_options_t
++	if opts != nil {
++		cOpts = &C.simvec_search_options_t{
++			struct_size:         C.uint32_t(unsafe.Sizeof(C.simvec_search_options_t{})),
++			abi_version:         C.uint32_t(1),
++			limit:               C.uint64_t(opts.Limit),
++			offset:              C.uint64_t(opts.Offset),
++			has_score_threshold: boolToInt(opts.HasScoreThreshold),
++			score_threshold:     C.float(opts.ScoreThreshold),
++			max_results:         C.uint64_t(opts.MaxResults),
++			with_payload:        boolToInt(opts.WithPayload),
++			with_vector:         boolToInt(opts.WithVector),
++		}
++	}
++	var out *C.uint8_t
++	var outLen C.uintptr_t
++	code := C.simvec_search_packed(e.handle, cCollection, data, size, cOpts, cFilter, &out, &outLen)
++	if err := e.fail(code); err != nil {
++		return nil, err
++	}
++	defer C.simvec_free_buffer(out, outLen)
++	buf := C.GoBytes(unsafe.Pointer(out), C.int(outLen))
++	return parsePacked(buf)
++}
++
+ // Get fetches one point by id.
+ func (e *Engine) Get(collection, id string) (map[string]any, error) {
+ 	e.mu.RLock()
+@@ -1347,6 +1398,42 @@ func (e *Engine) MaintenanceStatus(collection string) (map[string]any, error) {
+ 	return status, nil
+ }
+ 
++// Health returns the engine health snapshot.
++func (e *Engine) Health() (map[string]any, error) {
++	e.mu.RLock()
++	defer e.mu.RUnlock()
++	if e.closed || e.handle == nil {
++		return nil, newError(CodeMisuse, "engine is closed")
++	}
++	var out *C.char
++	if err := e.fail(C.simvec_health(e.handle, &out)); err != nil {
++		return nil, err
++	}
++	var health map[string]any
++	if err := decodeText(out, &health); err != nil {
++		return nil, err
++	}
++	return health, nil
++}
++
++// EngineInfo returns engine identity and capability information.
++func (e *Engine) EngineInfo() (map[string]any, error) {
++	e.mu.RLock()
++	defer e.mu.RUnlock()
++	if e.closed || e.handle == nil {
++		return nil, newError(CodeMisuse, "engine is closed")
++	}
++	var out *C.char
++	if err := e.fail(C.simvec_engine_info(e.handle, &out)); err != nil {
++		return nil, err
++	}
++	var info map[string]any
++	if err := decodeText(out, &info); err != nil {
++		return nil, err
++	}
++	return info, nil
++}
++
+ // ProcessMetrics returns the engine-level process gauges: stats-window
+ // anchor, maintenance queue depth, page faults and root-filesystem disk
+ // usage (unix only).
+diff --git a/bindings/go/engine_test.go b/bindings/go/engine_test.go
+index 7c98949..eef83bd 100644
+--- a/bindings/go/engine_test.go
++++ b/bindings/go/engine_test.go
+@@ -42,6 +42,16 @@ func TestLifecycle(t *testing.T) {
+ 	defer func() { must(t, engine.Close()) }()
+ 
+ 	must(t, engine.CreateCollection("docs", flatConfig()))
++	health, err := engine.Health()
++	must(t, err)
++	if healthy, _ := health["is_healthy"].(bool); !healthy {
++		t.Fatalf("engine should be healthy: %v", health)
++	}
++	engineInfo, err := engine.EngineInfo()
++	must(t, err)
++	if engineInfo["name"] != "simvec" {
++		t.Fatalf("unexpected engine info: %v", engineInfo)
++	}
+ 	exists, err := engine.CollectionExists("docs")
+ 	must(t, err)
+ 	if !exists {
+diff --git a/bindings/go/errors.go b/bindings/go/errors.go
+index dc83650..db3202c 100644
+--- a/bindings/go/errors.go
++++ b/bindings/go/errors.go
+@@ -39,6 +39,21 @@ func (e *SimvecError) Error() string {
+ // StatusCode reports the raw C API status code.
+ func (e *SimvecError) StatusCode() int { return e.Code }
+ 
++// GenericError reports a generic engine failure.
++type GenericError struct{ SimvecError }
++
++// InternalError reports an internal engine failure.
++type InternalError struct{ SimvecError }
++
++// NoMemoryError reports memory exhaustion.
++type NoMemoryError struct{ SimvecError }
++
++// IoError reports an I/O failure.
++type IoError struct{ SimvecError }
++
++// CorruptDataError reports corrupt persisted data.
++type CorruptDataError struct{ SimvecError }
++
+ // NotFoundError reports a missing collection or point.
+ type NotFoundError struct{ SimvecError }
+ 
+@@ -55,17 +70,26 @@ type InvalidDimensionError struct{ SimvecError }
+ // or use of a closed engine.
+ type MisuseError struct{ SimvecError }
+ 
++// NonFiniteError reports a non-finite vector element.
++type NonFiniteError struct{ SimvecError }
++
+ // CapacityExceededError reports capacity exhaustion.
+ type CapacityExceededError struct{ SimvecError }
+ 
+ // FilterError reports a rejected filter expression.
+ type FilterError struct{ SimvecError }
+ 
++func (e *GenericError) Unwrap() error          { return &e.SimvecError }
++func (e *InternalError) Unwrap() error         { return &e.SimvecError }
++func (e *NoMemoryError) Unwrap() error         { return &e.SimvecError }
++func (e *IoError) Unwrap() error               { return &e.SimvecError }
++func (e *CorruptDataError) Unwrap() error      { return &e.SimvecError }
+ func (e *NotFoundError) Unwrap() error         { return &e.SimvecError }
+ func (e *AlreadyExistsError) Unwrap() error    { return &e.SimvecError }
+ func (e *InvalidConfigError) Unwrap() error    { return &e.SimvecError }
+ func (e *InvalidDimensionError) Unwrap() error { return &e.SimvecError }
+ func (e *MisuseError) Unwrap() error           { return &e.SimvecError }
++func (e *NonFiniteError) Unwrap() error        { return &e.SimvecError }
+ func (e *CapacityExceededError) Unwrap() error { return &e.SimvecError }
+ func (e *FilterError) Unwrap() error           { return &e.SimvecError }
+ 
+@@ -74,6 +98,16 @@ func newError(code int, message string) error {
+ 		message = "unknown error"
+ 	}
+ 	switch code {
++	case CodeError:
++		return &GenericError{SimvecError{Code: code, Message: message}}
++	case CodeInternal:
++		return &InternalError{SimvecError{Code: code, Message: message}}
++	case CodeNoMem:
++		return &NoMemoryError{SimvecError{Code: code, Message: message}}
++	case CodeIO:
++		return &IoError{SimvecError{Code: code, Message: message}}
++	case CodeCorrupt:
++		return &CorruptDataError{SimvecError{Code: code, Message: message}}
+ 	case CodeNotFound:
+ 		return &NotFoundError{SimvecError{Code: code, Message: message}}
+ 	case CodeAlreadyExists:
+@@ -84,6 +118,8 @@ func newError(code int, message string) error {
+ 		return &InvalidDimensionError{SimvecError{Code: code, Message: message}}
+ 	case CodeMisuse:
+ 		return &MisuseError{SimvecError{Code: code, Message: message}}
++	case CodeNonFinite:
++		return &NonFiniteError{SimvecError{Code: code, Message: message}}
+ 	case CodeCapacityExceeded:
+ 		return &CapacityExceededError{SimvecError{Code: code, Message: message}}
+ 	case CodeFilter:
+@@ -103,6 +139,21 @@ func CodeOf(err error) int {
+ 	return -1
+ }
+ 
++// IsGenericError reports whether err is a generic engine failure.
++func IsGenericError(err error) bool { return CodeOf(err) == CodeError }
++
++// IsInternalError reports whether err is an internal engine failure.
++func IsInternalError(err error) bool { return CodeOf(err) == CodeInternal }
++
++// IsNoMemory reports whether err is a memory-exhaustion failure.
++func IsNoMemory(err error) bool { return CodeOf(err) == CodeNoMem }
++
++// IsIoError reports whether err is an I/O failure.
++func IsIoError(err error) bool { return CodeOf(err) == CodeIO }
++
++// IsCorruptData reports whether err is a corrupted-data failure.
++func IsCorruptData(err error) bool { return CodeOf(err) == CodeCorrupt }
++
+ // IsNotFound reports whether err is a not-found failure.
+ func IsNotFound(err error) bool { return CodeOf(err) == CodeNotFound }
+ 
+@@ -118,6 +169,9 @@ func IsInvalidDimension(err error) bool { return CodeOf(err) == CodeInvalidDim }
+ // IsMisuse reports whether err is a caller-misuse failure.
+ func IsMisuse(err error) bool { return CodeOf(err) == CodeMisuse }
+ 
++// IsNonFinite reports whether err is a non-finite-element failure.
++func IsNonFinite(err error) bool { return CodeOf(err) == CodeNonFinite }
++
+ // IsCapacityExceeded reports whether err is a capacity-exhaustion failure.
+ func IsCapacityExceeded(err error) bool { return CodeOf(err) == CodeCapacityExceeded }
+ 
+diff --git a/bindings/java/README.md b/bindings/java/README.md
+index ee83fb6..e1bec09 100644
+--- a/bindings/java/README.md
++++ b/bindings/java/README.md
+@@ -32,20 +32,24 @@ Method names follow Java camel case and map one-to-one onto the C API:
+ | `upsert` / `upsertBatch` / `upsertBatchRaw` / `delete` / `deleteBatch` / `deleteByFilter` | `simvec_upsert` et al |
+ | `setPayload` / `mergePayload` / `setPayloadField` / `updateNamedVectors` / `applyTxn` / `deletePayloadKeys` | `simvec_set_payload` et al |
+ | `createPayloadIndex` / `deletePayloadIndex` / `listPayloadIndexes` | `simvec_create_payload_index` et al |
+-| `search` / `searchVector` / `searchVectorEx` / `searchVectorPacked` / `get` / `count` / `countByFilter` / `scroll` / `scrollByFilter` | `simvec_search` et al |
+-| `buildIndex` / `buildQuantization` / `hasIndex` / `hasQuantization` / `dropIndex` / `dropPublishedIndex` / `compact` / `drainPending` / `setBulkLoading` / `collectionMetrics` / `collectionMetricsOpenMetrics` / `processMetricsOpenMetrics` / `runMaintenanceSweep` | `simvec_build_*` et al |
++| `search` / `searchNamed` / `searchSparse` / `searchVector` / `searchVectorEx` / `searchVectorPacked` / `searchVectorPackedEx` / `get` / `count` / `countByFilter` / `scroll` / `scrollByFilter` | `simvec_search` et al |
++| `health` / `engineInfo` | `simvec_health` / `simvec_engine_info` |
++| `buildIndex` / `buildQuantization` / `hasIndex` / `hasQuantization` / `dropIndex` / `dropPublishedIndex` / `compact` / `drainPending` / `setBulkLoading` / `collectionMetrics` / `collectionMetricsOpenMetrics` / `processMetrics` / `processMetricsOpenMetrics` / `resetMetrics` / `searchStats` / `maintenanceStatus` / `runMaintenanceSweep` | `simvec_build_*` et al |
+ | `promoteTempCollection` / `restorePromoteBackup` / `listTempCollections` / `listOldBackups` | `simvec_promote_temp_collection` et al |
+ | `snapshotCollection` / `snapshotCollectionIncremental` / `verifySnapshot` / `restoreSnapshot` | `simvec_snapshot_collection` et al |
+ | `setDefaultHnswConfig` / `getDefaultHnswConfig` / `setDefaultIvfConfig` / `getDefaultIvfConfig` / `setDefaultQuantizationConfig` / `getDefaultQuantizationConfig` | `simvec_set_default_*` et al |
+ 
+-Error mapping: seven status codes throw typed subclasses of
+-`SimvecError` (`NotFoundError`, `AlreadyExistsError`,
+-`InvalidConfigError`, `InvalidDimensionError`, `MisuseError`,
+-`CapacityExceededError`, `FilterError`). All other non-zero codes
+-(generic error, internal error, out of memory, IO error, corrupt data,
+-non-finite element) throw the `SimvecError` base with the numeric code
+-kept in the message and in `getCode()`. Use the `isNotFound` family or
+-`codeOf` to branch without parsing message text. The `lastCode` and
++Error mapping: all 13 non-zero status codes throw typed subclasses of
++`SimvecError` (`GenericError`, `InternalError`, `NoMemoryError`, `IoError`,
++`CorruptDataError`, `NotFoundError`, `AlreadyExistsError`, `InvalidConfigError`,
++`InvalidDimensionError`, `MisuseError`, `NonFiniteError`,
++`CapacityExceededError`, `FilterError`), with the numeric code kept in the
++message and in `getCode()`. Use the `isNotFound` / `isCorruptData` / `isIoError` /
++`isNonFinite` family or `codeOf` to branch without parsing message text.
++`searchVectorPacked` keeps the legacy options; `searchVectorPackedEx` adds
++explicit threshold, offset and Range cap controls. `searchNamed` and
++`searchSparse` are convenience wrappers over `search`. File snapshots are
++dense-only; named/kind collections throw `InvalidConfigError`. The `lastCode` and
+ `lastMessage` accessors expose the most recent native status without
+ throwing, useful for logging around handled failures.
+ 
+diff --git a/bindings/java/src/main/c/simvec_jni.c b/bindings/java/src/main/c/simvec_jni.c
+index a85669c..1767f36 100644
+--- a/bindings/java/src/main/c/simvec_jni.c
++++ b/bindings/java/src/main/c/simvec_jni.c
+@@ -507,8 +507,8 @@ JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nSearchVectorEx(
+ 
+ JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nSearchPacked(
+         JNIEnv *env, jclass cls, jlong handle, jbyteArray collection, jfloatArray vector,
+-        jlong limit, jbyteArray filter, jfloat score_threshold, jboolean with_vector,
+-        jobjectArray out) {
++        jlong limit, jlong offset, jboolean has_score_threshold, jfloat score_threshold,
++        jlong max_results, jboolean with_vector, jbyteArray filter, jobjectArray out) {
+     (void)cls;
+     ACQUIRE(c_collection, collection);
+     ACQUIRE(c_filter, filter);
+@@ -517,10 +517,10 @@ JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nSearchPacked(
+         .struct_size = sizeof(simvec_search_options_t),
+         .abi_version = 1,
+         .limit = (uint64_t)limit,
+-        .offset = 0,
+-        .has_score_threshold = score_threshold >= 0.0f ? 1 : 0,
++        .offset = (uint64_t)offset,
++        .has_score_threshold = has_score_threshold ? 1 : 0,
+         .score_threshold = (float)score_threshold,
+-        .max_results = 0,
++        .max_results = (uint64_t)max_results,
+         .with_payload = 0,
+         .with_vector = with_vector ? 1 : 0,
+     };
+@@ -742,6 +742,24 @@ JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nMaintenanceStatus(JNIEnv *env,
+     return rc;
+ }
+ 
++JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nHealth(JNIEnv *env, jclass cls,
++                                                         jlong handle, jobjectArray out) {
++    (void)cls;
++    char *s = NULL;
++    int rc = simvec_health(to_engine(handle), &s);
++    emit_bytes(env, out, s);
++    return rc;
++}
++
++JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nEngineInfo(JNIEnv *env, jclass cls,
++                                                             jlong handle, jobjectArray out) {
++    (void)cls;
++    char *s = NULL;
++    int rc = simvec_engine_info(to_engine(handle), &s);
++    emit_bytes(env, out, s);
++    return rc;
++}
++
+ JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nProcessMetrics(JNIEnv *env, jclass cls,
+                                                                  jlong handle,
+                                                                  jobjectArray out) {
+diff --git a/bindings/java/src/main/java/io/simvec/CorruptDataError.java b/bindings/java/src/main/java/io/simvec/CorruptDataError.java
+new file mode 100644
+index 0000000..868c788
+--- /dev/null
++++ b/bindings/java/src/main/java/io/simvec/CorruptDataError.java
+@@ -0,0 +1,8 @@
++package io.simvec;
++
++/** Corrupt persisted data was encountered. */
++public class CorruptDataError extends SimvecError {
++    public CorruptDataError(int code, String message) {
++        super(code, message);
++    }
++}
+diff --git a/bindings/java/src/main/java/io/simvec/Engine.java b/bindings/java/src/main/java/io/simvec/Engine.java
+index d904075..4f65474 100644
+--- a/bindings/java/src/main/java/io/simvec/Engine.java
++++ b/bindings/java/src/main/java/io/simvec/Engine.java
+@@ -9,6 +9,7 @@ import java.nio.ByteBuffer;
+ import java.nio.ByteOrder;
+ import java.nio.charset.StandardCharsets;
+ import java.util.ArrayList;
++import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.zip.CRC32C;
+@@ -114,6 +115,22 @@ public final class Engine implements AutoCloseable {
+         return text(NativeLib.nLastError(handle));
+     }
+ 
++    /** Engine health snapshot. */
++    public synchronized Map<String, Object> health() {
++        long h = requireOpen();
++        byte[][] out = new byte[1][];
++        check(NativeLib.nHealth(h, out), h);
++        return readMap(out[0]);
++    }
++
++    /** Engine identity and capability information. */
++    public synchronized Map<String, Object> engineInfo() {
++        long h = requireOpen();
++        byte[][] out = new byte[1][];
++        check(NativeLib.nEngineInfo(h, out), h);
++        return readMap(out[0]);
++    }
++
+     // -- collections --
+ 
+     public synchronized void createCollection(String name, Object config) {
+@@ -383,13 +400,49 @@ public final class Engine implements AutoCloseable {
+                 scoreThreshold, maxResults, withPayload, withVector, filter);
+     }
+ 
++    /** Named-space data search. Options are merged into the query document. */
++    public synchronized List<Map<String, Object>> searchNamed(String collection, String space,
++            Object data, long limit, Map<String, Object> options) {
++        Map<String, Object> vector = new LinkedHashMap<>();
++        vector.put("space", space);
++        vector.put("data", data);
++        Map<String, Object> query = new LinkedHashMap<>();
++        query.put("vectors", List.of(vector));
++        query.put("limit", limit);
++        if (options != null) {
++            query.putAll(options);
++        }
++        return search(collection, query);
++    }
++
++    /** Sparse single-space search convenience wrapper. */
++    public synchronized List<Map<String, Object>> searchSparse(String collection, long[] indices,
++            float[] values, long limit, Map<String, Object> options) {
++        List<Long> indexList = new ArrayList<>(indices.length);
++        for (long index : indices) {
++            indexList.add(index);
++        }
++        Map<String, Object> sparse = new LinkedHashMap<>();
++        sparse.put("indices", indexList);
++        sparse.put("values", values);
++        Map<String, Object> data = new LinkedHashMap<>();
++        data.put("Sparse", sparse);
++        Map<String, Object> vector = new LinkedHashMap<>();
++        vector.put("space", "");
++        vector.put("data", data);
++        Map<String, Object> query = new LinkedHashMap<>();
++        query.put("vectors", List.of(vector));
++        query.put("limit", limit);
++        if (options != null) {
++            query.putAll(options);
++        }
++        return search(collection, query);
++    }
++
+     public synchronized PackedResult searchVectorPacked(String collection, float[] vector,
+             long limit, Object filter, float scoreThreshold, boolean withVector) {
+-        long h = requireOpen();
+-        byte[][] out = new byte[1][];
+-        check(NativeLib.nSearchPacked(h, utf8(collection), vector, limit, json(filter),
+-                scoreThreshold, withVector, out), h);
+-        return parsePacked(out[0]);
++        return searchVectorPackedEx(collection, vector, limit, 0, scoreThreshold >= 0,
++                scoreThreshold, 0, withVector, filter);
+     }
+ 
+     public synchronized PackedResult searchVectorPacked(String collection, double[] vector,
+@@ -397,6 +450,27 @@ public final class Engine implements AutoCloseable {
+         return searchVectorPacked(collection, toFloat32(vector), limit, filter, scoreThreshold, withVector);
+     }
+ 
++    /**
++     * Packed binary search with full extended controls. Payloads are not
++     * returned by the packed channel regardless of options.
++     */
++    public synchronized PackedResult searchVectorPackedEx(String collection, float[] vector,
++            long limit, long offset, boolean hasScoreThreshold, float scoreThreshold,
++            long maxResults, boolean withVector, Object filter) {
++        long h = requireOpen();
++        byte[][] out = new byte[1][];
++        check(NativeLib.nSearchPacked(h, utf8(collection), vector, limit, offset,
++                hasScoreThreshold, scoreThreshold, maxResults, withVector, json(filter), out), h);
++        return parsePacked(out[0]);
++    }
++
++    public synchronized PackedResult searchVectorPackedEx(String collection, double[] vector,
++            long limit, long offset, boolean hasScoreThreshold, float scoreThreshold,
++            long maxResults, boolean withVector, Object filter) {
++        return searchVectorPackedEx(collection, toFloat32(vector), limit, offset,
++                hasScoreThreshold, scoreThreshold, maxResults, withVector, filter);
++    }
++
+     private static PackedResult parsePacked(byte[] raw) {
+         if (raw == null || raw.length < 40) {
+             throw new MisuseError(SimvecError.MISUSE, "packed buffer shorter than header");
+diff --git a/bindings/java/src/main/java/io/simvec/GenericError.java b/bindings/java/src/main/java/io/simvec/GenericError.java
+new file mode 100644
+index 0000000..1d3a7d9
+--- /dev/null
++++ b/bindings/java/src/main/java/io/simvec/GenericError.java
+@@ -0,0 +1,8 @@
++package io.simvec;
++
++/** A generic engine failure. */
++public class GenericError extends SimvecError {
++    public GenericError(int code, String message) {
++        super(code, message);
++    }
++}
+diff --git a/bindings/java/src/main/java/io/simvec/InternalError.java b/bindings/java/src/main/java/io/simvec/InternalError.java
+new file mode 100644
+index 0000000..eeeb041
+--- /dev/null
++++ b/bindings/java/src/main/java/io/simvec/InternalError.java
+@@ -0,0 +1,8 @@
++package io.simvec;
++
++/** An internal engine failure. */
++public class InternalError extends SimvecError {
++    public InternalError(int code, String message) {
++        super(code, message);
++    }
++}
+diff --git a/bindings/java/src/main/java/io/simvec/IoError.java b/bindings/java/src/main/java/io/simvec/IoError.java
+new file mode 100644
+index 0000000..3a8caf9
+--- /dev/null
++++ b/bindings/java/src/main/java/io/simvec/IoError.java
+@@ -0,0 +1,8 @@
++package io.simvec;
++
++/** An I/O failure reported by the engine. */
++public class IoError extends SimvecError {
++    public IoError(int code, String message) {
++        super(code, message);
++    }
++}
+diff --git a/bindings/java/src/main/java/io/simvec/NativeLib.java b/bindings/java/src/main/java/io/simvec/NativeLib.java
+index 58f5afb..e8d182f 100644
+--- a/bindings/java/src/main/java/io/simvec/NativeLib.java
++++ b/bindings/java/src/main/java/io/simvec/NativeLib.java
+@@ -152,7 +152,8 @@ final class NativeLib {
+             boolean withPayload, boolean withVector, byte[] filterJson, byte[][] out);
+ 
+     static native int nSearchPacked(long handle, byte[] collection, float[] vector, long limit,
+-            byte[] filterJson, float scoreThreshold, boolean withVector, byte[][] out);
++            long offset, boolean hasScoreThreshold, float scoreThreshold, long maxResults,
++            boolean withVector, byte[] filterJson, byte[][] out);
+ 
+     static native int nGet(long handle, byte[] collection, byte[] id, byte[][] out);
+ 
+@@ -186,6 +187,10 @@ final class NativeLib {
+ 
+     static native int nMaintenanceStatus(long handle, byte[] collection, byte[][] out);
+ 
++    static native int nHealth(long handle, byte[][] out);
++
++    static native int nEngineInfo(long handle, byte[][] out);
++
+     static native int nProcessMetrics(long handle, byte[][] out);
+ 
+     static native int nCollectionMetricsOpenMetrics(long handle, byte[] collection, byte[][] out);
+diff --git a/bindings/java/src/main/java/io/simvec/NoMemoryError.java b/bindings/java/src/main/java/io/simvec/NoMemoryError.java
+new file mode 100644
+index 0000000..ef236ae
+--- /dev/null
++++ b/bindings/java/src/main/java/io/simvec/NoMemoryError.java
+@@ -0,0 +1,8 @@
++package io.simvec;
++
++/** Memory exhaustion reported by the engine. */
++public class NoMemoryError extends SimvecError {
++    public NoMemoryError(int code, String message) {
++        super(code, message);
++    }
++}
+diff --git a/bindings/java/src/main/java/io/simvec/NonFiniteError.java b/bindings/java/src/main/java/io/simvec/NonFiniteError.java
+new file mode 100644
+index 0000000..ed8def4
+--- /dev/null
++++ b/bindings/java/src/main/java/io/simvec/NonFiniteError.java
+@@ -0,0 +1,8 @@
++package io.simvec;
++
++/** A vector contained a non-finite element. */
++public class NonFiniteError extends SimvecError {
++    public NonFiniteError(int code, String message) {
++        super(code, message);
++    }
++}
+diff --git a/bindings/java/src/main/java/io/simvec/SimvecError.java b/bindings/java/src/main/java/io/simvec/SimvecError.java
+index 58f023d..81eecbc 100644
+--- a/bindings/java/src/main/java/io/simvec/SimvecError.java
++++ b/bindings/java/src/main/java/io/simvec/SimvecError.java
+@@ -37,6 +37,16 @@ public class SimvecError extends RuntimeException {
+     /** Raise the typed exception matching a non-zero status code. */
+     public static SimvecError raiseForCode(int code, String message) {
+         switch (code) {
++            case ERROR:
++                return new GenericError(code, message);
++            case INTERNAL:
++                return new InternalError(code, message);
++            case NOMEM:
++                return new NoMemoryError(code, message);
++            case IOERR:
++                return new IoError(code, message);
++            case CORRUPT:
++                return new CorruptDataError(code, message);
+             case NOTFOUND:
+                 return new NotFoundError(code, message);
+             case ALREADY_EXISTS:
+@@ -47,6 +57,8 @@ public class SimvecError extends RuntimeException {
+                 return new InvalidDimensionError(code, message);
+             case MISUSE:
+                 return new MisuseError(code, message);
++            case NON_FINITE:
++                return new NonFiniteError(code, message);
+             case CAPACITY_EXCEEDED:
+                 return new CapacityExceededError(code, message);
+             case FILTER:
+@@ -64,6 +76,26 @@ public class SimvecError extends RuntimeException {
+         return -1;
+     }
+ 
++    public static boolean isGenericError(Throwable err) {
++        return codeOf(err) == ERROR;
++    }
++
++    public static boolean isInternalError(Throwable err) {
++        return codeOf(err) == INTERNAL;
++    }
++
++    public static boolean isNoMemory(Throwable err) {
++        return codeOf(err) == NOMEM;
++    }
++
++    public static boolean isIoError(Throwable err) {
++        return codeOf(err) == IOERR;
++    }
++
++    public static boolean isCorruptData(Throwable err) {
++        return codeOf(err) == CORRUPT;
++    }
++
+     public static boolean isNotFound(Throwable err) {
+         return codeOf(err) == NOTFOUND;
+     }
+@@ -84,6 +116,10 @@ public class SimvecError extends RuntimeException {
+         return codeOf(err) == MISUSE;
+     }
+ 
++    public static boolean isNonFinite(Throwable err) {
++        return codeOf(err) == NON_FINITE;
++    }
++
+     public static boolean isCapacityExceeded(Throwable err) {
+         return codeOf(err) == CAPACITY_EXCEEDED;
+     }
+diff --git a/bindings/java/src/test/java/io/simvec/EngineSmokeTest.java b/bindings/java/src/test/java/io/simvec/EngineSmokeTest.java
+index c7d3107..67bdc8f 100644
+--- a/bindings/java/src/test/java/io/simvec/EngineSmokeTest.java
++++ b/bindings/java/src/test/java/io/simvec/EngineSmokeTest.java
+@@ -45,6 +45,8 @@ class EngineSmokeTest {
+             engine.createCollection("docs", flatConfig(4));
+             assertTrue(engine.collectionExists("docs"));
+             assertEquals(List.of("docs"), engine.listCollections());
++            assertEquals(Boolean.TRUE, engine.health().get("is_healthy"));
++            assertEquals("simvec", engine.engineInfo().get("name"));
+ 
+             engine.upsert("docs", "1", new float[]{1, 0, 0, 0}, Map.of("title", "hello"));
+             engine.upsertBatch("docs", List.of(
+diff --git a/bindings/js/README.md b/bindings/js/README.md
+index 143bf75..dfc9de7 100644
+--- a/bindings/js/README.md
++++ b/bindings/js/README.md
+@@ -29,18 +29,21 @@ Method names follow JavaScript camelCase and map one-to-one onto the C API:
+ | `upsert` / `upsertBatch` / `upsertBatchRaw` / `delete` / `deleteBatch` / `deleteByFilter` | `simvec_upsert` et al |
+ | `setPayload` / `mergePayload` / `setPayloadField` / `updateNamedVectors` / `applyTxn` / `deletePayloadKeys` | `simvec_set_payload` et al |
+ | `createPayloadIndex` / `deletePayloadIndex` / `listPayloadIndexes` | `simvec_create_payload_index` et al |
+-| `search` / `searchVector` / `searchVectorEx` / `searchVectorPacked` / `get` / `count` / `countByFilter` / `scroll` / `scrollByFilter` | `simvec_search` et al |
+-| `buildIndex` / `buildQuantization` / `hasIndex` / `hasQuantization` / `dropIndex` / `dropPublishedIndex` / `compact` / `drainPending` / `setBulkLoading` / `collectionMetrics` / `collectionMetricsOpenMetrics` / `processMetricsOpenMetrics` / `runMaintenanceSweep` | `simvec_build_index` et al |
++| `search` / `searchNamed` / `searchSparse` / `searchVector` / `searchVectorEx` / `searchVectorPacked` / `searchVectorPackedEx` / `get` / `count` / `countByFilter` / `scroll` / `scrollByFilter` | `simvec_search` et al |
++| `health` / `engineInfo` | `simvec_health` / `simvec_engine_info` |
++| `buildIndex` / `buildQuantization` / `hasIndex` / `hasQuantization` / `dropIndex` / `dropPublishedIndex` / `compact` / `drainPending` / `setBulkLoading` / `collectionMetrics` / `collectionMetricsOpenMetrics` / `processMetrics` / `processMetricsOpenMetrics` / `resetMetrics` / `searchStats` / `maintenanceStatus` / `runMaintenanceSweep` | `simvec_build_index` et al |
+ | `promoteTempCollection` / `restorePromoteBackup` / `listTempCollections` / `listOldBackups` | `simvec_promote_temp_collection` et al |
+ | `snapshotCollection` / `snapshotCollectionIncremental` / `verifySnapshot` / `restoreSnapshot` | `simvec_snapshot_collection` et al |
+ | `setDefaultHnswConfig` / `getDefaultHnswConfig` / `setDefaultIvfConfig` / `getDefaultIvfConfig` / `setDefaultQuantizationConfig` / `getDefaultQuantizationConfig` | `simvec_set_default_*` et al |
+ 
+-Error mapping: seven status codes throw typed subclasses of `SimvecError`
+-(`NotFoundError`, `AlreadyExistsError`, `InvalidConfigError`,
+-`InvalidDimensionError`, `MisuseError`, `CapacityExceededError`,
+-`FilterError`). All other non-zero codes (generic error, internal error,
+-out of memory, IO error, corrupt data, non-finite element) throw the
+-`SimvecError` base with the numeric code kept in the message.
++Error mapping: all 13 non-zero status codes throw typed subclasses of
++`SimvecError` (`GenericError`, `InternalError`, `NoMemoryError`, `IoError`,
++`CorruptDataError`, `NotFoundError`, `AlreadyExistsError`, `InvalidConfigError`,
++`InvalidDimensionError`, `MisuseError`, `NonFiniteError`,
++`CapacityExceededError`, `FilterError`), with the numeric code kept in the
++message. `searchVectorPacked` keeps the legacy options; `searchVectorPackedEx`
++adds explicit threshold, offset and Range cap controls. File snapshots are
++dense-only; named/kind collections throw `InvalidConfigError`.
+ The `lastCode` and `lastMessage` getters expose the most recent native
+ status without throwing, useful for logging around caught errors.
+ 
+diff --git a/bindings/js/src/engine.d.ts b/bindings/js/src/engine.d.ts
+index fda8cee..0c304a6 100644
+--- a/bindings/js/src/engine.d.ts
++++ b/bindings/js/src/engine.d.ts
+@@ -22,6 +22,8 @@ export declare class Engine {
+   readonly closed: boolean;
+   readonly lastCode: number;
+   readonly lastMessage: string;
++  health(): JsonObject;
++  engineInfo(): JsonObject;
+   close(): void;
+   [Symbol.dispose](): void;
+   createCollection(name: string, config?: CollectionConfig | null): void;
+@@ -83,6 +85,19 @@ export declare class Engine {
+       filter?: JsonObject | null;
+     },
+   ): { ids: string[]; scores: number[]; vectors: number[][] | null; dim: number };
++  searchVectorPackedEx(
++    collection: string,
++    vector: number[] | Float32Array,
++    options?: {
++      limit?: number;
++      offset?: number;
++      hasScoreThreshold?: boolean;
++      scoreThreshold?: number;
++      maxResults?: number;
++      withVector?: boolean;
++      filter?: JsonObject | null;
++    },
++  ): { ids: string[]; scores: number[]; vectors: number[][] | null; dim: number };
+   get(collection: string, id: string | number): JsonObject;
+   count(collection: string): number;
+   countByFilter(collection: string, filter: JsonObject): number;
+@@ -100,6 +115,8 @@ export declare class Engine {
+   collectionMetricsOpenMetrics(collection: string): string;
+   processMetrics(): JsonObject;
+   processMetricsOpenMetrics(): string;
++  resetMetrics(collection: string): void;
++  searchStats(collection: string, query: SearchQuery | JsonObject): JsonObject;
+   maintenanceStatus(collection: string): JsonObject;
+   runMaintenanceSweep(): void;
+   promoteTempCollection(live: string, temp: string, backupSuffix: string): void;
+diff --git a/bindings/js/src/engine.js b/bindings/js/src/engine.js
+index 6c0f6af..6376a83 100644
+--- a/bindings/js/src/engine.js
++++ b/bindings/js/src/engine.js
+@@ -209,6 +209,20 @@ export class Engine {
+     return takeString(readPointer(out));
+   }
+ 
++  health() {
++    const handle = this._requireOpen();
++    const out = outPointer();
++    check(functions.simvec_health(handle, out), handle);
++    return takeJson(readPointer(out));
++  }
++
++  engineInfo() {
++    const handle = this._requireOpen();
++    const out = outPointer();
++    check(functions.simvec_engine_info(handle, out), handle);
++    return takeJson(readPointer(out));
++  }
++
+   [Symbol.dispose]() {
+     this.close();
+   }
+@@ -600,6 +614,55 @@ export class Engine {
+     return parsePacked(raw);
+   }
+ 
++  searchVectorPackedEx(collection, vector, options = {}) {
++    const handle = this._requireOpen();
++    const data = toFloat32(vector);
++    const {
++      limit = 10,
++      offset = 0,
++      hasScoreThreshold = false,
++      scoreThreshold = 0,
++      maxResults = 0,
++      withVector = false,
++      filter = null,
++    } = options;
++    const buf = Buffer.alloc(48);
++    assertSearchOptionsSize(buf);
++    buf.writeUInt32LE(buf.length, 0);
++    buf.writeUInt32LE(1, 4);
++    buf.writeBigUInt64LE(BigInt(limit), 8);
++    buf.writeBigUInt64LE(BigInt(offset), 16);
++    buf.writeInt32LE(hasScoreThreshold ? 1 : 0, 24);
++    buf.writeFloatLE(Number(scoreThreshold), 28);
++    buf.writeBigUInt64LE(BigInt(maxResults), 32);
++    buf.writeInt32LE(0, 40);
++    buf.writeInt32LE(withVector ? 1 : 0, 44);
++    const out = outPointer();
++    const outLen = outPointer();
++    check(
++      functions.simvec_search_packed(
++        handle,
++        String(collection),
++        data,
++        BigInt(data.length),
++        buf,
++        encodeJson(filter),
++        out,
++        outLen,
++      ),
++      handle,
++    );
++    const addr = readPointer(out);
++    const length = Number(outLen.readBigUInt64LE(0));
++    let raw;
++    try {
++      raw = Buffer.from(ffi.toBuffer(addr, length));
++    } finally {
++      functions.simvec_free_buffer(addr, BigInt(length));
++    }
++    return parsePacked(raw);
++  }
++
+   get(collection, id) {
+     const handle = this._requireOpen();
+     const out = outPointer();
+diff --git a/bindings/js/src/errors.d.ts b/bindings/js/src/errors.d.ts
+index 5d37eb4..c6cc3b7 100644
+--- a/bindings/js/src/errors.d.ts
++++ b/bindings/js/src/errors.d.ts
+@@ -17,11 +17,17 @@ export class SimvecError extends Error {
+   code: number;
+   constructor(message: string, code: number);
+ }
++export class GenericError extends SimvecError {}
++export class InternalError extends SimvecError {}
++export class NoMemoryError extends SimvecError {}
++export class IoError extends SimvecError {}
++export class CorruptDataError extends SimvecError {}
+ export class NotFoundError extends SimvecError {}
+ export class AlreadyExistsError extends SimvecError {}
+ export class InvalidConfigError extends SimvecError {}
+ export class InvalidDimensionError extends SimvecError {}
+ export class MisuseError extends SimvecError {}
++export class NonFiniteError extends SimvecError {}
+ export class CapacityExceededError extends SimvecError {}
+ export class FilterError extends SimvecError {}
+ 
+diff --git a/bindings/js/src/errors.js b/bindings/js/src/errors.js
+index d6c484f..985d923 100644
+--- a/bindings/js/src/errors.js
++++ b/bindings/js/src/errors.js
+@@ -21,6 +21,41 @@ export class SimvecError extends Error {
+   }
+ }
+ 
++export class GenericError extends SimvecError {
++  constructor(message, code) {
++    super(message, code);
++    this.name = "GenericError";
++  }
++}
++
++export class InternalError extends SimvecError {
++  constructor(message, code) {
++    super(message, code);
++    this.name = "InternalError";
++  }
++}
++
++export class NoMemoryError extends SimvecError {
++  constructor(message, code) {
++    super(message, code);
++    this.name = "NoMemoryError";
++  }
++}
++
++export class IoError extends SimvecError {
++  constructor(message, code) {
++    super(message, code);
++    this.name = "IoError";
++  }
++}
++
++export class CorruptDataError extends SimvecError {
++  constructor(message, code) {
++    super(message, code);
++    this.name = "CorruptDataError";
++  }
++}
++
+ export class NotFoundError extends SimvecError {
+   constructor(message, code) {
+     super(message, code);
+@@ -56,6 +91,13 @@ export class MisuseError extends SimvecError {
+   }
+ }
+ 
++export class NonFiniteError extends SimvecError {
++  constructor(message, code) {
++    super(message, code);
++    this.name = "NonFiniteError";
++  }
++}
++
+ export class CapacityExceededError extends SimvecError {
+   constructor(message, code) {
+     super(message, code);
+@@ -71,11 +113,17 @@ export class FilterError extends SimvecError {
+ }
+ 
+ const CODE_TO_ERROR = new Map([
++  [SIMVEC_ERROR, GenericError],
++  [SIMVEC_INTERNAL, InternalError],
++  [SIMVEC_NOMEM, NoMemoryError],
++  [SIMVEC_IOERR, IoError],
++  [SIMVEC_CORRUPT, CorruptDataError],
+   [SIMVEC_NOTFOUND, NotFoundError],
+   [SIMVEC_ALREADY_EXISTS, AlreadyExistsError],
+   [SIMVEC_INVALID_CONFIG, InvalidConfigError],
+   [SIMVEC_INVALID_DIM, InvalidDimensionError],
+   [SIMVEC_MISUSE, MisuseError],
++  [SIMVEC_NON_FINITE, NonFiniteError],
+   [SIMVEC_CAPACITY_EXCEEDED, CapacityExceededError],
+   [SIMVEC_FILTER, FilterError],
+ ]);
+diff --git a/bindings/js/src/index.d.ts b/bindings/js/src/index.d.ts
+index 1f8e43a..35f92f7 100644
+--- a/bindings/js/src/index.d.ts
++++ b/bindings/js/src/index.d.ts
+@@ -2,10 +2,16 @@ export { Engine } from "./engine.js";
+ export {
+   AlreadyExistsError,
+   CapacityExceededError,
++  CorruptDataError,
+   FilterError,
++  GenericError,
++  InternalError,
+   InvalidConfigError,
+   InvalidDimensionError,
++  IoError,
+   MisuseError,
++  NoMemoryError,
++  NonFiniteError,
+   NotFoundError,
+   SimvecError,
+ } from "./errors.js";
+diff --git a/bindings/js/src/index.js b/bindings/js/src/index.js
+index 1f8e43a..35f92f7 100644
+--- a/bindings/js/src/index.js
++++ b/bindings/js/src/index.js
+@@ -2,10 +2,16 @@ export { Engine } from "./engine.js";
+ export {
+   AlreadyExistsError,
+   CapacityExceededError,
++  CorruptDataError,
+   FilterError,
++  GenericError,
++  InternalError,
+   InvalidConfigError,
+   InvalidDimensionError,
++  IoError,
+   MisuseError,
++  NoMemoryError,
++  NonFiniteError,
+   NotFoundError,
+   SimvecError,
+ } from "./errors.js";
+diff --git a/bindings/js/src/native.js b/bindings/js/src/native.js
+index 3551687..251f362 100644
+--- a/bindings/js/src/native.js
++++ b/bindings/js/src/native.js
+@@ -26,6 +26,8 @@ const DEFINITIONS = {
+   simvec_errcode: { arguments: ["pointer"], return: "int32" },
+   simvec_last_error: { arguments: ["pointer", "pointer"], return: "int32" },
+   simvec_last_error_text: { arguments: [], return: "pointer" },
++  simvec_health: { arguments: ["pointer", "pointer"], return: "int32" },
++  simvec_engine_info: { arguments: ["pointer", "pointer"], return: "int32" },
+   simvec_create_collection: { arguments: ["pointer", "string", "string"], return: "int32" },
+   simvec_delete_collection: { arguments: ["pointer", "string"], return: "int32" },
+   simvec_collection_exists: { arguments: ["pointer", "string", "pointer"], return: "int32" },
+diff --git a/bindings/js/tests/smoke.test.mjs b/bindings/js/tests/smoke.test.mjs
+index f110c82..16c96d7 100644
+--- a/bindings/js/tests/smoke.test.mjs
++++ b/bindings/js/tests/smoke.test.mjs
+@@ -25,6 +25,8 @@ describe("simvec js binding smoke", () => {
+     engine.createCollection("docs", config);
+     assert.equal(engine.collectionExists("docs"), true);
+     assert.deepEqual(engine.listCollections(), ["docs"]);
++    assert.equal(engine.health().is_healthy, true);
++    assert.equal(engine.engineInfo().name, "simvec");
+     assert.throws(() => engine.createCollection("docs", config), AlreadyExistsError);
+ 
+     engine.upsert("docs", "1", [1, 0, 0, 0], { title: "hello" });
+@@ -50,6 +52,12 @@ describe("simvec js binding smoke", () => {
+     assert.equal(ranged.length, 1);
+     const ex = engine.searchVectorEx("docs", [1, 0, 0, 0], { limit: 5, maxResults: 1 });
+     assert.equal(ex.length, 1);
++    const packedEx = engine.searchVectorPackedEx("docs", [1, 0, 0, 0], {
++      limit: 5,
++      maxResults: 1,
++    });
++    assert.equal(packedEx.ids.length, 1);
++    assert.equal(String(packedEx.ids[0]), "1");
+ 
+     const point = engine.get("docs", "1");
+     assert.deepEqual(point.vector, [1, 0, 0, 0]);
+diff --git a/bindings/python/README.md b/bindings/python/README.md
+index 0551491..0986586 100644
+--- a/bindings/python/README.md
++++ b/bindings/python/README.md
+@@ -26,18 +26,22 @@ Method names map one-to-one onto the C API:
+ | `upsert` / `upsert_batch` / `upsert_batch_raw` / `delete` / `delete_batch` / `delete_by_filter` | `simvec_upsert` et al |
+ | `set_payload` / `merge_payload` / `set_payload_field` / `update_named_vectors` / `apply_txn` / `delete_payload_keys` | `simvec_set_payload` et al |
+ | `create_payload_index` / `delete_payload_index` / `list_payload_indexes` | `simvec_create_payload_index` et al |
+-| `search` / `search_vector` / `search_vector_ex` / `search_vector_packed` / `get` / `count` / `count_by_filter` / `scroll` / `scroll_by_filter` | `simvec_search` et al |
+-| `build_index` / `build_quantization` / `has_index` / `has_quantization` / `drop_index` / `drop_published_index` / `compact` / `drain_pending` / `set_bulk_loading` / `collection_metrics` / `collection_metrics_openmetrics` / `process_metrics_openmetrics` / `run_maintenance_sweep` | `simvec_build_index` et al |
++| `search` / `search_named` / `search_sparse` / `search_vector` / `search_vector_ex` / `search_vector_packed` / `search_vector_packed_ex` / `get` / `count` / `count_by_filter` / `scroll` / `scroll_by_filter` | `simvec_search` et al |
++| `health` / `engine_info` | `simvec_health` / `simvec_engine_info` |
++| `build_index` / `build_quantization` / `has_index` / `has_quantization` / `drop_index` / `drop_published_index` / `compact` / `drain_pending` / `set_bulk_loading` / `collection_metrics` / `collection_metrics_openmetrics` / `process_metrics` / `process_metrics_openmetrics` / `reset_metrics` / `search_stats` / `maintenance_status` / `run_maintenance_sweep` | `simvec_build_index` et al |
+ | `promote_temp_collection` / `restore_promote_backup` / `list_temp_collections` / `list_old_backups` | `simvec_promote_temp_collection` et al |
+ | `snapshot_collection` / `snapshot_collection_incremental` / `verify_snapshot` / `restore_snapshot` | `simvec_snapshot_collection` et al |
+ | `set_default_hnsw_config` / `get_default_hnsw_config` / `set_default_ivf_config` / `get_default_ivf_config` / `set_default_quantization_config` / `get_default_quantization_config` | `simvec_set_default_*` et al |
+ 
+-Error mapping: seven status codes raise typed subclasses of `SimvecError`
+-(`NotFoundError`, `AlreadyExistsError`, `InvalidConfigError`,
+-`InvalidDimensionError`, `MisuseError`, `CapacityExceededError`,
+-`FilterError`). All other non-zero codes (generic error, internal error,
+-out of memory, IO error, corrupt data, non-finite element) raise the
+-`SimvecError` base with the numeric code kept in the message.
++Error mapping: all 13 non-zero status codes raise typed subclasses of
++`SimvecError` (`GenericError`, `InternalError`, `NoMemoryError`, `IoError`,
++`CorruptDataError`, `NotFoundError`, `AlreadyExistsError`, `InvalidConfigError`,
++`InvalidDimensionError`, `MisuseError`, `NonFiniteError`,
++`CapacityExceededError`, `FilterError`), with the numeric code kept in the
++message. `search_vector_packed` keeps the legacy non-negative threshold
++options; `search_vector_packed_ex` adds explicit threshold, offset and
++Range cap controls. File snapshots are dense-only; named/kind collections
++raise `InvalidConfigError`.
+ The `last_code` and `last_message` properties expose the most recent
+ native status without raising, useful for logging around caught errors.
+ 
+diff --git a/bindings/python/simvec/__init__.py b/bindings/python/simvec/__init__.py
+index 750b32e..9a0d7a7 100644
+--- a/bindings/python/simvec/__init__.py
++++ b/bindings/python/simvec/__init__.py
+@@ -4,10 +4,16 @@ from .engine import Engine
+ from .errors import (
+     AlreadyExistsError,
+     CapacityExceededError,
++    CorruptDataError,
+     FilterError,
++    GenericError,
++    InternalError,
+     InvalidConfigError,
+     InvalidDimensionError,
++    IoError,
+     MisuseError,
++    NoMemoryError,
++    NonFiniteError,
+     NotFoundError,
+     SimvecError,
+ )
+@@ -15,11 +21,17 @@ from .errors import (
+ __all__ = [
+     "Engine",
+     "SimvecError",
++    "GenericError",
++    "InternalError",
++    "NoMemoryError",
++    "IoError",
++    "CorruptDataError",
+     "NotFoundError",
+     "AlreadyExistsError",
+     "InvalidConfigError",
+     "InvalidDimensionError",
+     "MisuseError",
++    "NonFiniteError",
+     "CapacityExceededError",
+     "FilterError",
+ ]
+diff --git a/bindings/python/simvec/__init__.pyi b/bindings/python/simvec/__init__.pyi
+index ea0a61d..8c092a1 100644
+--- a/bindings/python/simvec/__init__.pyi
++++ b/bindings/python/simvec/__init__.pyi
+@@ -2,10 +2,16 @@ from .engine import Engine as Engine
+ from .errors import (
+     AlreadyExistsError as AlreadyExistsError,
+     CapacityExceededError as CapacityExceededError,
++    CorruptDataError as CorruptDataError,
+     FilterError as FilterError,
++    GenericError as GenericError,
++    InternalError as InternalError,
+     InvalidConfigError as InvalidConfigError,
+     InvalidDimensionError as InvalidDimensionError,
++    IoError as IoError,
+     MisuseError as MisuseError,
++    NoMemoryError as NoMemoryError,
++    NonFiniteError as NonFiniteError,
+     NotFoundError as NotFoundError,
+     SimvecError as SimvecError,
+ )
+diff --git a/bindings/python/simvec/_native.py b/bindings/python/simvec/_native.py
+index 48624df..7902ad1 100644
+--- a/bindings/python/simvec/_native.py
++++ b/bindings/python/simvec/_native.py
+@@ -49,6 +49,10 @@ _lib.simvec_last_error.argtypes = [_engine_p, _c_out_str]
+ _lib.simvec_last_error.restype = ctypes.c_int
+ _lib.simvec_last_error_text.argtypes = []
+ _lib.simvec_last_error_text.restype = ctypes.c_void_p
++_lib.simvec_health.argtypes = [_engine_p, _c_out_str]
++_lib.simvec_health.restype = ctypes.c_int
++_lib.simvec_engine_info.argtypes = [_engine_p, _c_out_str]
++_lib.simvec_engine_info.restype = ctypes.c_int
+ 
+ _lib.simvec_create_collection.argtypes = [_engine_p, _c_str, _c_str]
+ _lib.simvec_create_collection.restype = ctypes.c_int
+diff --git a/bindings/python/simvec/engine.py b/bindings/python/simvec/engine.py
+index 1515ff5..6a566f2 100644
+--- a/bindings/python/simvec/engine.py
++++ b/bindings/python/simvec/engine.py
+@@ -166,6 +166,18 @@ class Engine:
+         except Exception:
+             pass
+ 
++    def health(self):
++        """Return the engine health snapshot as a dict."""
++        out = ctypes.c_void_p()
++        _check(_lib.simvec_health(self._handle, ctypes.byref(out)), self._handle)
++        return _take_json(out)
++
++    def engine_info(self):
++        """Return engine identity and capability information as a dict."""
++        out = ctypes.c_void_p()
++        _check(_lib.simvec_engine_info(self._handle, ctypes.byref(out)), self._handle)
++        return _take_json(out)
++
+     # -- collections --
+ 
+     def create_collection(self, name, config=None):
+@@ -493,9 +505,10 @@ class Engine:
+                                score_threshold=-1.0, with_vector=False):
+         """Nearest-neighbor search returning the packed binary channel.
+ 
+-        Same query semantics as `search_vector_ex` but ids, scores and (when
+-        requested) dense vectors arrive in one binary buffer instead of JSON.
+-        Payload echo is rejected: callers needing payloads use `search`.
++        Legacy parameter set: a non-negative ``score_threshold`` enables the
++        threshold and ``offset`` / ``max_results`` stay at zero. Use
++        ``search_vector_packed_ex`` for explicit thresholds, offsets and Range
++        caps. Payload echo is rejected: callers needing payloads use `search`.
+         Returns a dict with `ids`, `scores`, `vectors` (or None) and `dim`.
+         """
+         data, size = _vector_array(vector)
+@@ -528,6 +541,46 @@ class Engine:
+             _require_fn("simvec_free_buffer")(addr, length)
+         return _parse_packed(raw)
+ 
++    def search_vector_packed_ex(self, collection, vector, limit=10, offset=0,
++                                has_score_threshold=False, score_threshold=0.0,
++                                max_results=0, with_vector=False,
++                                query_filter=None):
++        """Packed binary search with the same controls as search_vector_ex.
++
++        ``has_score_threshold`` is authoritative, so negative bounds in
++        Dot/Manhattan collections are expressible. Payloads are never echoed
++        by the packed channel.
++        """
++        data, size = _vector_array(vector)
++        opts = _native.SearchOptions(
++            ctypes.sizeof(_native.SearchOptions),
++            1,
++            int(limit), int(offset),
++            int(bool(has_score_threshold)), float(score_threshold),
++            int(max_results), 0, int(bool(with_vector)),
++        )
++        out = ctypes.c_void_p()
++        out_len = ctypes.c_size_t()
++        _check(
++            _require_fn("simvec_search_packed")(
++                self._handle,
++                _encode_str(collection),
++                data,
++                size,
++                ctypes.byref(opts),
++                _encode_json(query_filter),
++                ctypes.byref(out),
++                ctypes.byref(out_len),
++            ),
++            self._handle,
++        )
++        addr, length = out.value, out_len.value
++        try:
++            raw = ctypes.string_at(addr, length)
++        finally:
++            _require_fn("simvec_free_buffer")(addr, length)
++        return _parse_packed(raw)
++
+     def get(self, collection, point_id):
+         out = ctypes.c_void_p()
+         _check(
+diff --git a/bindings/python/simvec/engine.pyi b/bindings/python/simvec/engine.pyi
+index 790481e..8cb3c66 100644
+--- a/bindings/python/simvec/engine.pyi
++++ b/bindings/python/simvec/engine.pyi
+@@ -9,6 +9,8 @@ class Engine:
+     def close(self) -> None: ...
+     def __enter__(self) -> Engine: ...
+     def __exit__(self, *exc: Any) -> None: ...
++    def health(self) -> dict[str, Any]: ...
++    def engine_info(self) -> dict[str, Any]: ...
+     def create_collection(self, name: str, config: dict[str, Any] | None = ...) -> None: ...
+     def delete_collection(self, name: str) -> None: ...
+     def collection_exists(self, name: str) -> bool: ...
+@@ -68,6 +70,18 @@ class Engine:
+         score_threshold: float = ...,
+         with_vector: bool = ...,
+     ) -> dict[str, Any]: ...
++    def search_vector_packed_ex(
++        self,
++        collection: str,
++        vector: Sequence[float],
++        limit: int = ...,
++        offset: int = ...,
++        has_score_threshold: bool = ...,
++        score_threshold: float = ...,
++        max_results: int = ...,
++        with_vector: bool = ...,
++        query_filter: dict[str, Any] | None = ...,
++    ) -> dict[str, Any]: ...
+     def get(self, collection: str, point_id: str | int) -> dict[str, Any]: ...
+     def count(self, collection: str) -> int: ...
+     def count_by_filter(self, collection: str, query_filter: dict[str, Any]) -> int: ...
+@@ -99,7 +113,10 @@ class Engine:
+     def compact(self, collection: str) -> int: ...
+     def collection_metrics(self, collection: str) -> dict[str, Any]: ...
+     def collection_metrics_openmetrics(self, collection: str) -> str: ...
++    def process_metrics(self) -> dict[str, Any]: ...
+     def process_metrics_openmetrics(self) -> str: ...
++    def reset_metrics(self, collection: str) -> None: ...
++    def search_stats(self, collection: str, query: dict[str, Any]) -> dict[str, Any]: ...
+     def maintenance_status(self, collection: str) -> dict[str, Any]: ...
+     def run_maintenance_sweep(self) -> None: ...
+     def promote_temp_collection(self, live: str, temp: str, backup_suffix: str) -> None: ...
+diff --git a/bindings/python/simvec/errors.py b/bindings/python/simvec/errors.py
+index 9b2a733..66fac26 100644
+--- a/bindings/python/simvec/errors.py
++++ b/bindings/python/simvec/errors.py
+@@ -20,6 +20,26 @@ class SimvecError(Exception):
+     """Base error carrying the raw status code."""
+ 
+ 
++class GenericError(SimvecError):
++    pass
++
++
++class InternalError(SimvecError):
++    pass
++
++
++class NoMemoryError(SimvecError):
++    pass
++
++
++class IoError(SimvecError):
++    pass
++
++
++class CorruptDataError(SimvecError):
++    pass
++
++
+ class NotFoundError(SimvecError):
+     pass
+ 
+@@ -40,6 +60,10 @@ class MisuseError(SimvecError):
+     pass
+ 
+ 
++class NonFiniteError(SimvecError):
++    pass
++
++
+ class CapacityExceededError(SimvecError):
+     pass
+ 
+@@ -49,11 +73,17 @@ class FilterError(SimvecError):
+ 
+ 
+ _CODE_TO_ERROR = {
++    SIMVEC_ERROR: GenericError,
++    SIMVEC_INTERNAL: InternalError,
++    SIMVEC_NOMEM: NoMemoryError,
++    SIMVEC_IOERR: IoError,
++    SIMVEC_CORRUPT: CorruptDataError,
+     SIMVEC_NOTFOUND: NotFoundError,
+     SIMVEC_ALREADY_EXISTS: AlreadyExistsError,
+     SIMVEC_INVALID_CONFIG: InvalidConfigError,
+     SIMVEC_INVALID_DIM: InvalidDimensionError,
+     SIMVEC_MISUSE: MisuseError,
++    SIMVEC_NON_FINITE: NonFiniteError,
+     SIMVEC_CAPACITY_EXCEEDED: CapacityExceededError,
+     SIMVEC_FILTER: FilterError,
+ }
+diff --git a/bindings/python/tests/test_smoke.py b/bindings/python/tests/test_smoke.py
+index 3faaa36..7585000 100644
+--- a/bindings/python/tests/test_smoke.py
++++ b/bindings/python/tests/test_smoke.py
+@@ -14,6 +14,8 @@ class BindingSmokeTest(unittest.TestCase):
+                 engine.create_collection("docs", config)
+                 self.assertTrue(engine.collection_exists("docs"))
+                 self.assertEqual(engine.list_collections(), ["docs"])
++                self.assertTrue(engine.health()["is_healthy"])
++                self.assertEqual(engine.engine_info()["name"], "simvec")
+ 
+                 engine.upsert("docs", "1", [1.0, 0.0, 0.0, 0.0], {"title": "hello"})
+                 engine.upsert_batch(
+@@ -57,6 +59,11 @@ class BindingSmokeTest(unittest.TestCase):
+                     score_threshold=0.0,
+                 )
+                 self.assertEqual(len(ex_off), 2)
++                packed = engine.search_vector_packed_ex(
++                    "docs", [1.0, 0.0, 0.0, 0.0], limit=5, max_results=1
++                )
++                self.assertEqual(len(packed["ids"]), 1)
++                self.assertEqual(str(packed["ids"][0]), "1")
+ 
+                 point = engine.get("docs", "1")
+                 self.assertEqual(point["vectors"][""]["Dense"], [1.0, 0.0, 0.0, 0.0])
+diff --git a/bindings/r/NAMESPACE b/bindings/r/NAMESPACE
+index 5d6174e..6182607 100644
+--- a/bindings/r/NAMESPACE
++++ b/bindings/r/NAMESPACE
+@@ -7,12 +7,15 @@ export(simvec_close)
+ export(simvec_closed)
+ export(simvec_last_code)
+ export(simvec_last_message)
++export(simvec_health)
++export(simvec_engine_info)
+ export(simvec_create_collection)
+ export(simvec_delete_collection)
+ export(simvec_collection_exists)
+ export(simvec_list_collections)
+ export(simvec_collection_info)
+ export(simvec_collection_config)
++export(simvec_update_index_and_quantization)
+ export(simvec_upsert)
+ export(simvec_upsert_batch)
+ export(simvec_upsert_batch_raw)
+@@ -29,7 +32,10 @@ export(simvec_list_payload_indexes)
+ export(simvec_search)
+ export(simvec_search_vector)
+ export(simvec_search_vector_ex)
+-export(simvec_search_packed)
++export(simvec_search_vector_packed)
++export(simvec_search_vector_packed_ex)
++export(simvec_search_named)
++export(simvec_search_sparse)
+ export(simvec_get)
+ export(simvec_count)
+ export(simvec_count_by_filter)
+@@ -70,10 +76,16 @@ export(simvec_set_default_quantization_config)
+ export(simvec_get_default_quantization_config)
+ export(simvec_code)
+ export(is_simvec_error)
++export(is_generic_error)
++export(is_internal_error)
++export(is_no_memory)
++export(is_io_error)
++export(is_corrupt_data)
+ export(is_not_found)
+ export(is_already_exists)
+ export(is_invalid_config)
+ export(is_invalid_dimension)
+ export(is_misuse)
++export(is_non_finite)
+ export(is_capacity_exceeded)
+ export(is_filter)
+diff --git a/bindings/r/R/errors.R b/bindings/r/R/errors.R
+index d67f331..0fd498d 100644
+--- a/bindings/r/R/errors.R
++++ b/bindings/r/R/errors.R
+@@ -9,11 +9,17 @@ stop_simvec <- function(code, message) {
+   }
+   text <- sprintf("[simvec:%d] %s", code, message)
+   cls <- switch(as.character(code),
++    "1" = "simvec_generic_error",
++    "2" = "simvec_internal_error",
++    "7" = "simvec_no_memory_error",
++    "10" = "simvec_io_error",
++    "11" = "simvec_corrupt_data_error",
+     "12" = "simvec_not_found",
+     "13" = "simvec_already_exists",
+     "16" = "simvec_invalid_config",
+     "19" = "simvec_invalid_dimension",
+     "20" = "simvec_misuse",
++    "21" = "simvec_non_finite_error",
+     "22" = "simvec_capacity_exceeded",
+     "23" = "simvec_filter",
+     "simvec_error"
+@@ -61,6 +67,31 @@ is_code <- function(err, code) {
+   is_simvec_error(err) && identical(simvec_code(err), as.integer(code))
+ }
+ 
++#' @export
++is_generic_error <- function(err) {
++  is_code(err, 1L)
++}
++
++#' @export
++is_internal_error <- function(err) {
++  is_code(err, 2L)
++}
++
++#' @export
++is_no_memory <- function(err) {
++  is_code(err, 7L)
++}
++
++#' @export
++is_io_error <- function(err) {
++  is_code(err, 10L)
++}
++
++#' @export
++is_corrupt_data <- function(err) {
++  is_code(err, 11L)
++}
++
+ #' @export
+ is_not_found <- function(err) {
+   is_code(err, 12L)
+@@ -86,6 +117,11 @@ is_misuse <- function(err) {
+   is_code(err, 20L)
+ }
+ 
++#' @export
++is_non_finite <- function(err) {
++  is_code(err, 21L)
++}
++
+ #' @export
+ is_capacity_exceeded <- function(err) {
+   is_code(err, 22L)
+diff --git a/bindings/r/R/simvec.R b/bindings/r/R/simvec.R
+index 77c39d4..3a6a032 100644
+--- a/bindings/r/R/simvec.R
++++ b/bindings/r/R/simvec.R
+@@ -87,6 +87,22 @@ simvec_last_message <- function(engine) {
+   .Call(C_simvec_last_message, engine$ptr)$payload
+ }
+ 
++#' Engine health snapshot.
++#' @export
++simvec_health <- function(engine) {
++  check_engine(engine)
++  res <- .Call(C_simvec_health, engine$ptr)
++  from_json(payload_or_raise(res))
++}
++
++#' Engine identity and capability information.
++#' @export
++simvec_engine_info <- function(engine) {
++  check_engine(engine)
++  res <- .Call(C_simvec_engine_info, engine$ptr)
++  from_json(payload_or_raise(res))
++}
++
+ #' @export
+ simvec_create_collection <- function(engine, name, config = NULL) {
+   check_engine(engine)
+@@ -332,15 +348,59 @@ simvec_search_vector_ex <- function(engine, collection, vector, limit = 10, offs
+ simvec_search_vector_packed <- function(engine, collection, vector, limit = 10,
+                                       filter = NULL, score_threshold = -1,
+                                       with_vector = FALSE) {
++  simvec_search_vector_packed_ex(engine, collection, vector, limit = limit,
++    offset = 0, has_score_threshold = score_threshold >= 0,
++    score_threshold = score_threshold, max_results = 0,
++    with_vector = with_vector, filter = filter)
++}
++
++#' @export
++simvec_search_vector_packed_ex <- function(engine, collection, vector, limit = 10,
++                                           offset = 0, has_score_threshold = FALSE,
++                                           score_threshold = 0, max_results = 0,
++                                           with_vector = FALSE, filter = NULL) {
+   check_engine(engine)
+   res <- .Call(C_simvec_search_packed, engine$ptr,
+     tostring(collection, "collection"), as.numeric(vector),
+-    as.numeric(limit), to_json_or_null(filter), as.numeric(score_threshold),
+-    isTRUE(with_vector))
++    as.numeric(limit), as.numeric(offset), isTRUE(has_score_threshold),
++    as.numeric(score_threshold), as.numeric(max_results),
++    to_json_or_null(filter), isTRUE(with_vector))
+   raw <- payload_or_raise(res)
+   parse_packed_buffer(raw)
+ }
+ 
++#' Named-space data search convenience wrapper.
++#' @export
++simvec_search_named <- function(engine, collection, space, data, limit = 10, ...) {
++  query <- list(
++    vectors = list(list(space = tostring(space, "space"), data = data)),
++    limit = limit
++  )
++  extra <- list(...)
++  if (length(extra) > 0L) {
++    query <- c(query, extra)
++  }
++  simvec_search(engine, collection, query)
++}
++
++#' Sparse single-space search convenience wrapper.
++#' @export
++simvec_search_sparse <- function(engine, collection, indices, values, limit = 10, ...) {
++  data <- list(Sparse = list(
++    indices = I(as.integer(indices)),
++    values = I(as.numeric(values))
++  ))
++  query <- list(
++    vectors = list(list(space = "", data = data)),
++    limit = limit
++  )
++  extra <- list(...)
++  if (length(extra) > 0L) {
++    query <- c(query, extra)
++  }
++  simvec_search(engine, collection, query)
++}
++
+ parse_packed_buffer <- function(raw) {
+   if (length(raw) < 40L) {
+     stop_simvec(20L, "packed buffer shorter than header")
+diff --git a/bindings/r/README.md b/bindings/r/README.md
+index c07eb46..ba2e1f7 100644
+--- a/bindings/r/README.md
++++ b/bindings/r/README.md
+@@ -32,20 +32,26 @@ Function names are snake case and map one-to-one onto the C API:
+ | `simvec_upsert` / `simvec_upsert_batch` / `simvec_upsert_batch_raw` / `simvec_delete` / `simvec_delete_batch` / `simvec_delete_by_filter` | `simvec_upsert` et al |
+ | `simvec_set_payload` / `simvec_merge_payload` / `simvec_set_payload_field` / `simvec_update_named_vectors` / `simvec_apply_txn` / `simvec_delete_payload_keys` | `simvec_set_payload` et al |
+ | `simvec_create_payload_index` / `simvec_delete_payload_index` / `simvec_list_payload_indexes` | `simvec_create_payload_index` et al |
+-| `simvec_search` / `simvec_search_vector` / `simvec_search_vector_ex` / `simvec_search_vector_packed` / `simvec_get` / `simvec_count` / `simvec_count_by_filter` / `simvec_scroll` / `simvec_scroll_by_filter` | `simvec_search` et al |
+-| `simvec_build_index` / `simvec_build_quantization` / `simvec_has_index` / `simvec_has_quantization` / `simvec_drop_index` / `simvec_drop_published_index` / `simvec_compact` / `simvec_drain_pending` / `simvec_set_bulk_loading` / `simvec_collection_metrics` / `simvec_collection_metrics_openmetrics` / `simvec_process_metrics_openmetrics` / `simvec_run_maintenance_sweep` | `simvec_build_*` et al |
++| `simvec_search` / `simvec_search_named` / `simvec_search_sparse` / `simvec_search_vector` / `simvec_search_vector_ex` / `simvec_search_vector_packed` / `simvec_search_vector_packed_ex` / `simvec_get` / `simvec_count` / `simvec_count_by_filter` / `simvec_scroll` / `simvec_scroll_by_filter` | `simvec_search` et al |
++| `simvec_health` / `simvec_engine_info` | `simvec_health` / `simvec_engine_info` |
++| `simvec_build_index` / `simvec_build_quantization` / `simvec_has_index` / `simvec_has_quantization` / `simvec_drop_index` / `simvec_drop_published_index` / `simvec_compact` / `simvec_drain_pending` / `simvec_set_bulk_loading` / `simvec_collection_metrics` / `simvec_collection_metrics_openmetrics` / `simvec_process_metrics` / `simvec_process_metrics_openmetrics` / `simvec_reset_metrics` / `simvec_search_stats` / `simvec_maintenance_status` / `simvec_run_maintenance_sweep` | `simvec_build_*` et al |
+ | `simvec_promote_temp_collection` / `simvec_restore_promote_backup` / `simvec_list_temp_collections` / `simvec_list_old_backups` | `simvec_promote_temp_collection` et al |
+ | `simvec_snapshot_collection` / `simvec_snapshot_collection_incremental` / `simvec_verify_snapshot` / `simvec_restore_snapshot` | `simvec_snapshot_collection` et al |
+ | `simvec_set_default_hnsw_config` / `simvec_get_default_hnsw_config` / `simvec_set_default_ivf_config` / `simvec_get_default_ivf_config` / `simvec_set_default_quantization_config` / `simvec_get_default_quantization_config` | `simvec_set_default_*` et al |
+ 
+-Error mapping: seven status codes signal typed conditions carrying the
+-`simvec_error` base class (`simvec_not_found`, `simvec_already_exists`,
+-`simvec_invalid_config`, `simvec_invalid_dimension`, `simvec_misuse`,
+-`simvec_capacity_exceeded`, `simvec_filter`). All other non-zero codes
+-(generic error, internal error, out of memory, IO error, corrupt data,
+-non-finite element) signal the `simvec_error` base with the numeric code
+-kept in the message and in the `code` field. Use `simvec_code()` or the
+-`is_not_found()` family to branch without parsing message text. The
++Error mapping: all 13 non-zero status codes signal typed conditions carrying the
++`simvec_error` base class (`simvec_generic_error`, `simvec_internal_error`,
++`simvec_no_memory_error`, `simvec_io_error`, `simvec_corrupt_data_error`,
++`simvec_not_found`, `simvec_already_exists`, `simvec_invalid_config`,
++`simvec_invalid_dimension`, `simvec_misuse`, `simvec_non_finite_error`,
++`simvec_capacity_exceeded`, `simvec_filter`), with the numeric code kept in the
++message and in the `code` field. Use `simvec_code()` or the `is_not_found()` /
++`is_corrupt_data()` / `is_io_error()` / `is_non_finite()` family to branch
++without parsing message text. `simvec_search_vector_packed` keeps the legacy
++options; `simvec_search_vector_packed_ex` adds explicit threshold, offset and
++Range cap controls. `simvec_search_named` and `simvec_search_sparse` are
++convenience wrappers over `simvec_search`. File snapshots are dense-only;
++named/kind collections signal `simvec_invalid_config`. The
+ `simvec_last_code()` and `simvec_last_message()` accessors expose the
+ most recent native status without signalling, useful for logging around
+ handled failures.
+diff --git a/bindings/r/src/init.c b/bindings/r/src/init.c
+index 18e93e6..d4732ec 100644
+--- a/bindings/r/src/init.c
++++ b/bindings/r/src/init.c
+@@ -55,6 +55,8 @@ SEXP C_simvec_compact(SEXP r_handle, SEXP r_collection);
+ SEXP C_simvec_drain_pending(SEXP r_handle, SEXP r_collection);
+ SEXP C_simvec_collection_metrics(SEXP r_handle, SEXP r_collection);
+ SEXP C_simvec_maintenance_status(SEXP r_handle, SEXP r_collection);
++SEXP C_simvec_health(SEXP r_handle);
++SEXP C_simvec_engine_info(SEXP r_handle);
+ SEXP C_simvec_process_metrics(SEXP r_handle);
+ SEXP C_simvec_collection_metrics_openmetrics(SEXP r_handle, SEXP r_collection);
+ SEXP C_simvec_process_metrics_openmetrics(SEXP r_handle);
+@@ -86,7 +88,8 @@ SEXP C_simvec_upsert_batch_raw(SEXP r_handle, SEXP r_collection, SEXP r_ids,
+                                SEXP r_vector, SEXP r_dim);
+ SEXP C_simvec_set_bulk_loading(SEXP r_handle, SEXP r_collection, SEXP r_enabled);
+ SEXP C_simvec_search_packed(SEXP r_handle, SEXP r_collection, SEXP r_vector,
+-                             SEXP r_limit, SEXP r_filter, SEXP r_threshold,
++                             SEXP r_limit, SEXP r_offset, SEXP r_has_threshold,
++                             SEXP r_threshold, SEXP r_max_results, SEXP r_filter,
+                              SEXP r_with_vector);
+ 
+ static const R_CallMethodDef call_defs[] = {
+@@ -131,6 +134,8 @@ static const R_CallMethodDef call_defs[] = {
+     {"C_simvec_drain_pending", (DL_FUNC)&C_simvec_drain_pending, 2},
+     {"C_simvec_collection_metrics", (DL_FUNC)&C_simvec_collection_metrics, 2},
+     {"C_simvec_maintenance_status", (DL_FUNC)&C_simvec_maintenance_status, 2},
++    {"C_simvec_health", (DL_FUNC)&C_simvec_health, 1},
++    {"C_simvec_engine_info", (DL_FUNC)&C_simvec_engine_info, 1},
+     {"C_simvec_process_metrics", (DL_FUNC)&C_simvec_process_metrics, 1},
+     {"C_simvec_collection_metrics_openmetrics", (DL_FUNC)&C_simvec_collection_metrics_openmetrics, 2},
+     {"C_simvec_process_metrics_openmetrics", (DL_FUNC)&C_simvec_process_metrics_openmetrics, 1},
+@@ -158,7 +163,7 @@ static const R_CallMethodDef call_defs[] = {
+      (DL_FUNC)&C_simvec_get_default_quantization_config, 1},
+     {"C_simvec_upsert_batch_raw", (DL_FUNC)&C_simvec_upsert_batch_raw, 5},
+     {"C_simvec_set_bulk_loading", (DL_FUNC)&C_simvec_set_bulk_loading, 3},
+-    {"C_simvec_search_packed", (DL_FUNC)&C_simvec_search_packed, 7},
++    {"C_simvec_search_packed", (DL_FUNC)&C_simvec_search_packed, 10},
+     {NULL, NULL, 0},
+ };
+ 
+diff --git a/bindings/r/src/simvecr.c b/bindings/r/src/simvecr.c
+index 0e9cd7c..b23be6f 100644
+--- a/bindings/r/src/simvecr.c
++++ b/bindings/r/src/simvecr.c
+@@ -831,6 +831,38 @@ SEXP C_simvec_maintenance_status(SEXP r_handle, SEXP r_collection) {
+     RETURN3(0, json_payload(text), NULL);
+ }
+ 
++SEXP C_simvec_health(SEXP r_handle) {
++    engine_t *handle = engine_ptr(r_handle);
++    if (!handle) {
++        RETURN3(20, R_NilValue, "engine is closed");
++    }
++    char *text = NULL;
++    int rc = simvec_health(handle, &text);
++    if (rc) {
++        if (text) {
++            simvec_free_string(text);
++        }
++        FAIL_WITH_MESSAGE(handle, rc);
++    }
++    RETURN3(0, json_payload(text), NULL);
++}
++
++SEXP C_simvec_engine_info(SEXP r_handle) {
++    engine_t *handle = engine_ptr(r_handle);
++    if (!handle) {
++        RETURN3(20, R_NilValue, "engine is closed");
++    }
++    char *text = NULL;
++    int rc = simvec_engine_info(handle, &text);
++    if (rc) {
++        if (text) {
++            simvec_free_string(text);
++        }
++        FAIL_WITH_MESSAGE(handle, rc);
++    }
++    RETURN3(0, json_payload(text), NULL);
++}
++
+ SEXP C_simvec_process_metrics(SEXP r_handle) {
+     engine_t *handle = engine_ptr(r_handle);
+     if (!handle) {
+@@ -1225,7 +1257,8 @@ SEXP C_simvec_set_bulk_loading(SEXP r_handle, SEXP r_collection, SEXP r_enabled)
+ }
+ 
+ SEXP C_simvec_search_packed(SEXP r_handle, SEXP r_collection, SEXP r_vector,
+-                             SEXP r_limit, SEXP r_filter, SEXP r_threshold,
++                             SEXP r_limit, SEXP r_offset, SEXP r_has_threshold,
++                             SEXP r_threshold, SEXP r_max_results, SEXP r_filter,
+                              SEXP r_with_vector) {
+     engine_t *handle = engine_ptr(r_handle);
+     if (!handle) {
+@@ -1238,10 +1271,10 @@ SEXP C_simvec_search_packed(SEXP r_handle, SEXP r_collection, SEXP r_vector,
+         .struct_size = sizeof(simvec_search_options_t),
+         .abi_version = 1,
+         .limit = (uint64_t)asReal(r_limit),
+-        .offset = 0,
+-        .has_score_threshold = asReal(r_threshold) >= 0.0 ? 1 : 0,
++        .offset = (uint64_t)asReal(r_offset),
++        .has_score_threshold = asLogical(r_has_threshold) ? 1 : 0,
+         .score_threshold = (float)asReal(r_threshold),
+-        .max_results = 0,
++        .max_results = (uint64_t)asReal(r_max_results),
+         .with_payload = 0,
+         .with_vector = asLogical(r_with_vector) ? 1 : 0,
+     };
+diff --git a/bindings/r/tests/smoke.R b/bindings/r/tests/smoke.R
+index 95ec8e1..2d32992 100644
+--- a/bindings/r/tests/smoke.R
++++ b/bindings/r/tests/smoke.R
+@@ -37,6 +37,8 @@ expect_true(simvec_collection_exists(engine, "docs") == FALSE, "fresh engine has
+ simvec_create_collection(engine, "docs", flat_config(4))
+ expect_true(simvec_collection_exists(engine, "docs"), "collection exists after creation")
+ expect_equal(simvec_list_collections(engine), "docs", "collection list")
++expect_true(simvec_health(engine)$is_healthy, "engine health")
++expect_equal(simvec_engine_info(engine)$name, "simvec", "engine info name")
+ 
+ simvec_upsert(engine, "docs", "1", c(1, 0, 0, 0), list(title = "hello"))
+ simvec_upsert_batch(engine, "docs", list(
+@@ -58,6 +60,9 @@ ranged <- simvec_search(engine, "docs", list(vector = c(1, 0, 0, 0), limit = 5,
+ expect_equal(length(ranged), 1, "Range hit count")
+ ex_hits <- simvec_search_vector_ex(engine, "docs", c(1, 0, 0, 0), limit = 5, max_results = 1)
+ expect_equal(length(ex_hits), 1, "search_vector_ex hit count")
++packed_ex <- simvec_search_vector_packed_ex(engine, "docs", c(1, 0, 0, 0),
++  limit = 5, max_results = 1)
++expect_equal(length(packed_ex$ids), 1, "packed ex hit count")
+ 
+ point <- simvec_get(engine, "docs", "1")
+ expect_equal(length(point$vectors[[1]]$Dense), 4, "point vector length")
+diff --git a/bindings/wasm/README.md b/bindings/wasm/README.md
+index d35c0cb..9010ce0 100644
+--- a/bindings/wasm/README.md
++++ b/bindings/wasm/README.md
+@@ -12,7 +12,7 @@ Built from the same crate with the `wasm` feature. Complex values cross
+ as JSON text reusing the Rust serde shapes, vectors cross as
+ single-precision arrays. Scores follow the crate-wide higher-is-better
+ contract on every metric. Errors carry the same numeric codes as the
+-native bindings with matching typed classes.
++native bindings with matching typed classes for all 13 non-zero status codes.
+ 
+ ## Build
+ 
+@@ -39,14 +39,23 @@ const hits = engine.searchVector("docs", [1, 0], 10);
+ engine.close();
+ ```
+ 
+-Full chain coverage mirrors the native bindings: collection management,
+-writes, deletes, filter deletes, transactions, payload merge, indexes,
+-search, scroll, maintenance no-ops, metrics, and snapshot roundtrip.
+-See `tests/smoke.mjs` for the reference flow.
++The in-memory engine accepts single-space Dense collections only. Named
++layouts, kind/named collections, sparse vectors, multi vectors, multi-target
++queries and fusion are not supported; `engineInfo()` reports
++`supported_kinds: ["Dense"]` and `supports_named_spaces: false`. This is an
++engine-level boundary, not a JS wrapper omission.
++
++The JS surface covers collection management, writes (including
++`upsertBatchRaw`), deletes, filter deletes, transactions, payload merge,
++indexes, `search`, `searchVector`, `searchVectorEx`, `searchVectorPacked`,
++scroll, maintenance no-ops, metrics, `health`/`engineInfo`, and snapshot
++roundtrip. See `tests/smoke.mjs` for the reference flow.
+ 
+ Index building, quantization, compaction, and maintenance are compatible
+-no-ops in this form and always report not-effective. Publish, backup,
+-and engine-default configuration groups are not exposed here.
++no-ops in this form and always report not-effective; `setBulkLoading` is a
++validated no-op. Publish, backup, `updateIndexAndQuantization`,
++`updateNamedVectors`, and engine-default configuration groups are not
++exposed here.
+ 
+ ## Persistence
+ 
+diff --git a/bindings/wasm/src/errors.d.ts b/bindings/wasm/src/errors.d.ts
+index c603080..c88a78b 100644
+--- a/bindings/wasm/src/errors.d.ts
++++ b/bindings/wasm/src/errors.d.ts
+@@ -17,11 +17,17 @@ export class SimvecError extends Error {
+   code: number;
+   constructor(message: string, code: number);
+ }
++export class GenericError extends SimvecError {}
++export class InternalError extends SimvecError {}
++export class NoMemoryError extends SimvecError {}
++export class IoError extends SimvecError {}
++export class CorruptDataError extends SimvecError {}
+ export class NotFoundError extends SimvecError {}
+ export class AlreadyExistsError extends SimvecError {}
+ export class InvalidConfigError extends SimvecError {}
+ export class InvalidDimensionError extends SimvecError {}
+ export class MisuseError extends SimvecError {}
++export class NonFiniteError extends SimvecError {}
+ export class CapacityExceededError extends SimvecError {}
+ export class FilterError extends SimvecError {}
+ 
+diff --git a/bindings/wasm/src/errors.js b/bindings/wasm/src/errors.js
+index d7d591a..6fc651a 100644
+--- a/bindings/wasm/src/errors.js
++++ b/bindings/wasm/src/errors.js
+@@ -21,6 +21,41 @@ export class SimvecError extends Error {
+   }
+ }
+ 
++export class GenericError extends SimvecError {
++  constructor(message, code) {
++    super(message, code);
++    this.name = "GenericError";
++  }
++}
++
++export class InternalError extends SimvecError {
++  constructor(message, code) {
++    super(message, code);
++    this.name = "InternalError";
++  }
++}
++
++export class NoMemoryError extends SimvecError {
++  constructor(message, code) {
++    super(message, code);
++    this.name = "NoMemoryError";
++  }
++}
++
++export class IoError extends SimvecError {
++  constructor(message, code) {
++    super(message, code);
++    this.name = "IoError";
++  }
++}
++
++export class CorruptDataError extends SimvecError {
++  constructor(message, code) {
++    super(message, code);
++    this.name = "CorruptDataError";
++  }
++}
++
+ export class NotFoundError extends SimvecError {
+   constructor(message, code) {
+     super(message, code);
+@@ -56,6 +91,13 @@ export class MisuseError extends SimvecError {
+   }
+ }
+ 
++export class NonFiniteError extends SimvecError {
++  constructor(message, code) {
++    super(message, code);
++    this.name = "NonFiniteError";
++  }
++}
++
+ export class CapacityExceededError extends SimvecError {
+   constructor(message, code) {
+     super(message, code);
+@@ -71,11 +113,17 @@ export class FilterError extends SimvecError {
+ }
+ 
+ const CODE_TO_ERROR = new Map([
++  [SIMVEC_ERROR, GenericError],
++  [SIMVEC_INTERNAL, InternalError],
++  [SIMVEC_NOMEM, NoMemoryError],
++  [SIMVEC_IOERR, IoError],
++  [SIMVEC_CORRUPT, CorruptDataError],
+   [SIMVEC_NOTFOUND, NotFoundError],
+   [SIMVEC_ALREADY_EXISTS, AlreadyExistsError],
+   [SIMVEC_INVALID_CONFIG, InvalidConfigError],
+   [SIMVEC_INVALID_DIM, InvalidDimensionError],
+   [SIMVEC_MISUSE, MisuseError],
++  [SIMVEC_NON_FINITE, NonFiniteError],
+   [SIMVEC_CAPACITY_EXCEEDED, CapacityExceededError],
+   [SIMVEC_FILTER, FilterError],
+ ]);
+diff --git a/bindings/wasm/src/index.d.ts b/bindings/wasm/src/index.d.ts
+index 8b6155d..15f1be6 100644
+--- a/bindings/wasm/src/index.d.ts
++++ b/bindings/wasm/src/index.d.ts
+@@ -12,6 +12,8 @@ export declare class Engine {
+   readonly closed: boolean;
+   close(): void;
+   [Symbol.dispose](): void;
++  health(): JsonObject;
++  engineInfo(): JsonObject;
+   createCollection(name: string, config?: unknown): void;
+   deleteCollection(name: string): void;
+   collectionExists(name: string): boolean;
+@@ -20,6 +22,12 @@ export declare class Engine {
+   collectionConfig(name: string): unknown;
+   upsert(collection: string, id: string | number, vector: number[] | Float32Array, payload?: unknown): void;
+   upsertBatch(collection: string, points: unknown[]): void;
++  upsertBatchRaw(
++    collection: string,
++    ids: Array<string | number>,
++    vectors: number[] | Float32Array,
++    dim: number,
++  ): void;
+   delete(collection: string, id: string | number): void;
+   deleteBatch(collection: string, ids: Array<string | number>): void;
+   deleteByFilter(collection: string, filter: unknown): number;
+@@ -41,6 +49,33 @@ export declare class Engine {
+     withPayload?: boolean,
+     withVector?: boolean,
+   ): unknown[];
++  searchVectorEx(
++    collection: string,
++    vector: number[] | Float32Array,
++    options?: {
++      limit?: number;
++      offset?: number;
++      hasScoreThreshold?: boolean;
++      scoreThreshold?: number;
++      maxResults?: number;
++      withPayload?: boolean;
++      withVector?: boolean;
++      filter?: unknown;
++    },
++  ): unknown[];
++  searchVectorPacked(
++    collection: string,
++    vector: number[] | Float32Array,
++    options?: {
++      limit?: number;
++      offset?: number;
++      hasScoreThreshold?: boolean;
++      scoreThreshold?: number;
++      maxResults?: number;
++      withVector?: boolean;
++      filter?: unknown;
++    },
++  ): { ids: string[]; scores: number[]; vectors: number[][] | null; dim: number };
+   get(collection: string, id: string | number): unknown;
+   count(collection: string): number;
+   countByFilter(collection: string, filter: unknown): number;
+@@ -54,6 +89,7 @@ export declare class Engine {
+   dropPublishedIndex(collection: string): void;
+   compact(collection: string): number;
+   drainPending(collection: string): void;
++  setBulkLoading(collection: string, enabled: boolean): void;
+   collectionMetrics(collection: string): unknown;
+   collectionMetricsOpenMetrics(collection: string): string;
+   processMetrics(): unknown;
+diff --git a/bindings/wasm/src/index.js b/bindings/wasm/src/index.js
+index 9264b75..9e85d78 100644
+--- a/bindings/wasm/src/index.js
++++ b/bindings/wasm/src/index.js
+@@ -74,6 +74,16 @@ export class Engine {
+     this.close();
+   }
+ 
++  health() {
++    const handle = this._requireOpen();
++    return parseWasmJson(() => handle.health());
++  }
++
++  engineInfo() {
++    const handle = this._requireOpen();
++    return parseWasmJson(() => handle.engine_info());
++  }
++
+   createCollection(name, config = null) {
+     const handle = this._requireOpen();
+     callWasm(() => handle.create_collection(String(name), encodeJson(config)));
+@@ -116,6 +126,24 @@ export class Engine {
+     callWasm(() => handle.upsert_batch(String(collection), JSON.stringify(points)));
+   }
+ 
++  upsertBatchRaw(collection, ids, vectors, dim) {
++    const handle = this._requireOpen();
++    const idList = Array.from(ids, (id) => String(id));
++    const flat = toArray(vectors);
++    const width = Number(dim);
++    if (!Number.isInteger(width) || width <= 0) {
++      throw new MisuseError("[simvec:20] dim must be a positive integer", 20);
++    }
++    if (flat.length !== idList.length * width) {
++      throw new MisuseError("[simvec:20] vector buffer length does not match ids * dim", 20);
++    }
++    const points = idList.map((id, index) => ({
++      id,
++      vector: flat.slice(index * width, (index + 1) * width),
++    }));
++    callWasm(() => handle.upsert_batch(String(collection), JSON.stringify(points)));
++  }
++
+   delete(collection, id) {
+     const handle = this._requireOpen();
+     callWasm(() => handle.delete(String(collection), String(id)));
+@@ -218,6 +246,72 @@ export class Engine {
+     return this.search(collection, query);
+   }
+ 
++  searchVectorEx(collection, vector, options = {}) {
++    const {
++      limit = 10,
++      offset = 0,
++      hasScoreThreshold = false,
++      scoreThreshold = 0,
++      maxResults = 0,
++      withPayload = true,
++      withVector = false,
++      filter = null,
++    } = options;
++    const query = {
++      vector: toArray(vector),
++      limit: Number(limit),
++      with_payload: Boolean(withPayload),
++      with_vector: Boolean(withVector),
++    };
++    if (Number(offset) > 0) {
++      query.offset = Number(offset);
++    }
++    if (filter !== null && filter !== undefined) {
++      query.filter = filter;
++    }
++    if (hasScoreThreshold) {
++      query.score_threshold = Number(scoreThreshold);
++    }
++    if (Number(maxResults) > 0) {
++      query.search_mode = hasScoreThreshold
++        ? { Range: { radius: Number(scoreThreshold), max_results: Number(maxResults) } }
++        : { TopK: Number(maxResults) };
++    }
++    return this.search(collection, query);
++  }
++
++  /** In-memory packed-shape search compatibility. Emits the same envelope as
++   *  the native packed channel without manufacturing a binary buffer. */
++  searchVectorPacked(collection, vector, options = {}) {
++    const {
++      limit = 10,
++      offset = 0,
++      hasScoreThreshold = false,
++      scoreThreshold = 0,
++      maxResults = 0,
++      withVector = false,
++      filter = null,
++    } = options;
++    const hits = this.searchVectorEx(collection, vector, {
++      limit,
++      offset,
++      hasScoreThreshold,
++      scoreThreshold,
++      maxResults,
++      withPayload: false,
++      withVector: Boolean(withVector),
++      filter,
++    });
++    const ids = hits.map((hit) => String(hit.id));
++    const scores = hits.map((hit) => Number(hit.score));
++    if (!withVector) {
++      return { ids, scores, vectors: null, dim: 0 };
++    }
++    const rows = hits.map((hit) => (hit.vector === undefined ? null : hit.vector));
++    const first = rows.find((row) => Array.isArray(row));
++    return { ids, scores, vectors: rows, dim: first ? first.length : 0 };
++  }
++
+   get(collection, id) {
+     const handle = this._requireOpen();
+     return parseWasmJson(() => handle.get(String(collection), String(id)));
+@@ -300,6 +394,12 @@ export class Engine {
+     callWasm(() => handle.drain_pending(String(collection)));
+   }
+ 
++  /** No-op in memory form; still validates that the collection exists. */
++  setBulkLoading(collection, enabled) {
++    const handle = this._requireOpen();
++    callWasm(() => handle.set_bulk_loading(String(collection), Boolean(enabled)));
++  }
++
+   collectionMetrics(collection) {
+     const handle = this._requireOpen();
+     return parseWasmJson(() => handle.collection_metrics(String(collection)));
+diff --git a/bindings/wasm/tests/smoke.mjs b/bindings/wasm/tests/smoke.mjs
+index e792f90..b0b92be 100644
+--- a/bindings/wasm/tests/smoke.mjs
++++ b/bindings/wasm/tests/smoke.mjs
+@@ -17,13 +17,22 @@ test("wasm binding requires a wasm-pack build", async () => {
+   engine.createCollection("docs", { vector_size: 2, distance: "Dot" });
+   engine.upsert("docs", "a", [1, 0], { color: "red" });
+   engine.upsertBatch("docs", [{ id: "b", vector: [0, 1], payload: { color: "blue" } }]);
++  engine.upsertBatchRaw("docs", ["a"], [1, 0], 2);
+   assert.equal(engine.count("docs"), 2);
+   assert.equal(engine.collectionConfig("docs").vector_size, 2);
++  assert.equal(engine.health().is_healthy, true);
++  assert.deepEqual(engine.engineInfo().supported_kinds, ["Dense"]);
+ 
+   const results = engine.search("docs", { vector: [1, 0], limit: 10 });
+   assert.equal(results[0].id, "a");
+   const shortcut = engine.searchVector("docs", [1, 0], 10);
+   assert.equal(shortcut[0].id, "a");
++  const ex = engine.searchVectorEx("docs", [1, 0], { limit: 10, maxResults: 1 });
++  assert.equal(ex.length, 1);
++  const packed = engine.searchVectorPacked("docs", [1, 0], { limit: 10, withVector: true });
++  assert.equal(packed.ids[0], "a");
++  assert.equal(packed.dim, 2);
++  engine.setBulkLoading("docs", true);
+ 
+   engine.mergePayload("docs", "a", { size: "large" });
+   engine.setPayloadField("docs", "b", "size", "small");
+diff --git a/docs/binding-matrix.md b/docs/binding-matrix.md
+index 6b5e6a5..01a5d24 100644
+--- a/docs/binding-matrix.md
++++ b/docs/binding-matrix.md
+@@ -1,8 +1,10 @@
+ # 绑定功能矩阵：C API / Python / JavaScript / Go / Java / R / WASM
+ 
+-统计口径：C 侧以 `include/simvec.h` 与 `src/c_api` 对照为准，两者一致，共 69 个导出函数
+-（`grep -oE "simvec_[a-z_]+" include/simvec.h | sort -u` 得到 72 个标识符，其中 `simvec_engine_t`、
+-`simvec_error_code_t` 与 `simvec_search_options_t` 是类型名，不计入函数数）。新增的
++统计口径：C 侧以 `include/simvec.h` 与 `src/c_api` 对照为准，两者一致，共 71 个导出函数
++（`grep -oE "simvec_[a-z_]+\(" include/simvec.h | tr -d '(' | sort -u` 得到 71 个函数名；
++`simvec_engine_t`、`simvec_error_code_t` 与 `simvec_search_options_t` 是类型名）。
++`simvec_health` 与 `simvec_engine_info` 返回 JSON 文本，分别暴露引擎健康快照与
++名称/版本/支持类型/是否支持命名空间。新增的
+ `simvec_search_vector_ex` 与旧 `simvec_search_vector` 并存（后者委托前者，行为不变）。
+ 新增的 `simvec_upsert_batch_raw` 与旧 `simvec_upsert_batch` 并存（前者走连续浮点缓冲加标识数组，
+ 后者走 JSON 数组；无载荷批量走前者，需要载荷时走后者）。
+@@ -32,6 +34,8 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
+ | 查询最近错误码 | `simvec_errcode` | `last_code` 只读属性 | `lastCode` 只读属性 | `LastCode` 只读访问 | `lastCode` 只读访问 | `simvec_last_code` | 异常之外可主动查询 |
+ | 查询最近错误文本 | `simvec_last_error` | `last_message` 只读属性 | `lastMessage` 只读属性 | `LastMessage` 只读访问 | `lastMessage` 只读访问 | `simvec_last_message` | 同上 |
+ | 无句柄错误文本 | `simvec_last_error_text` | 打开失败时内部读取 | 打开失败时内部读取 | 打开失败时内部读取 | 打开失败时内部读取 | 打开失败时内部读取 | 同上 |
++| 引擎健康快照 | `simvec_health` | `health`，返回字典 | `health`，返回对象 | `Health`，返回映射 | `health`，返回映射 | `simvec_health`，返回列表 | 字段 `is_healthy`、`engine_name`、`engine_version`、`message` |
++| 引擎身份与能力 | `simvec_engine_info` | `engine_info`，返回字典 | `engineInfo`，返回对象 | `EngineInfo`，返回映射 | `engineInfo`，返回映射 | `simvec_engine_info`，返回列表 | 字段 `name`、`version`、`supported_kinds`、`supports_named_spaces` |
+ 
+ ## 集合管理
+ 
+@@ -93,15 +97,21 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
+ | Range 检索（经 JSON 查询） | `simvec_search`，`search_mode.Range` | `search`，传入 `search_mode` | 同左 | 同左 | 同左 | 同左；五端均可传，无需新符号 |
+ | 向量快捷查询 | `simvec_search_vector` | `search_vector`，含过滤器、分数阈值、载荷与向量开关 | `searchVector`，参数语义相同 | `SearchVector`，参数语义相同 | `searchVector`，参数语义相同 | `simvec_search_vector`，参数语义相同 |
+ | 扩展向量查询 | `simvec_search_vector_ex` | `search_vector_ex`，显式 `has_score_threshold`、负阈值、`offset`、`max_results` | `searchVectorEx`，语义相同 | `SearchVectorEx`，语义相同 | `searchVectorEx`，语义相同 | `simvec_search_vector_ex`，语义相同 |
+-| 二进制打包查询（可选） | `simvec_search_packed` ＋ `simvec_free_buffer`，同扩展查询语义，结果为二进制列式缓冲（id、分数、稠密向量），拒收载荷回包 | `search_vector_packed`，返回 `ids/scores/vectors/dim` 字典 | `searchVectorPacked`，返回 `ids/scores/vectors/dim` 结构 | `SearchVectorPacked`，返回 `PackedResult` 结构 | `searchVectorPacked`，返回 `PackedResult` 记录 | `simvec_search_vector_packed`，返回 `ids/scores/vectors/dim` 列表 |
++| 二进制打包查询（旧版兼容） | `simvec_search_packed` ＋ `simvec_free_buffer`，支持完整查询选项；结果为二进制列式缓冲（id、分数、稠密向量），拒收载荷回包 | `search_vector_packed`，保留旧版非负阈值参数组合 | `searchVectorPacked`，保留旧版参数组合 | `SearchVectorPacked`，保留旧版参数组合 | `searchVectorPacked`，保留旧版参数组合 | `simvec_search_vector_packed`，保留旧版参数组合 |
++| 二进制打包扩展查询 | `simvec_search_packed` | `search_vector_packed_ex`，显式阈值、偏移、Range 上限 | `searchVectorPackedEx`，语义相同 | `SearchVectorPackedEx`，语义相同 | `searchVectorPackedEx`，语义相同 | `simvec_search_vector_packed_ex`，语义相同 |
++| 命名空间检索便捷方法 | `simvec_search` 的 `vectors[].space` | `search_named` | `searchNamed` | `SearchNamed` | `searchNamed`，选项映射覆盖查询顶层 | `simvec_search_named`，点号参数合并到查询顶层 |
++| 稀疏检索便捷方法 | `simvec_search` 的 `Sparse` 数据 | `search_sparse` | `searchSparse` | `SearchSparse` | `searchSparse`，`long[]` 下标加 `float[]` 值 | `simvec_search_sparse`，下标/值使用 `I()` 保持数组形状 |
+ | 单点读取 | `simvec_get` | `get` | `get` | `Get` | `get` | `simvec_get` |
+ | 计数 | `simvec_count` | `count` | `count` | `Count` | `count` | `simvec_count`，以双精度返回 |
+ | 过滤计数 | `simvec_count_by_filter` | `count_by_filter`，返回匹配数 | `countByFilter`，返回匹配数 | `CountByFilter`，返回匹配数 | `countByFilter`，返回匹配数 | `simvec_count_by_filter`，以双精度返回匹配数 |
+ | 分页扫描 | `simvec_scroll` | `scroll`，偏移量可选 | `scroll`，偏移量可选 | `Scroll`，具名 `ScrollPage` 结构，偏移量可选 | `scroll`，具名 `ScrollPage` 记录，偏移量可选 | `simvec_scroll`，具名列表，偏移量可选 |
+ | 过滤分页扫描 | `simvec_scroll_by_filter` | `scroll_by_filter`，`limit` 仅计匹配，短页须翻至空页，游标为最后匹配 | `scrollByFilter`，语义相同 | `ScrollByFilter`，具名 `ScrollPage` 结构，语义相同 | `scrollByFilter`，具名 `ScrollPage` 记录，语义相同 | `simvec_scroll_by_filter`，具名列表，语义相同 |
+ 
+-该分组五端完全对齐。打包通道统一拒绝载荷回带，需要载荷时使用通用检索；
++该分组五端对齐。打包通道统一拒绝载荷回带，需要载荷时使用通用检索；
+ 解析时校验魔数版本总长度与包体校验和，失败时按非法配置类错误上报并指引回退。
++旧打包方法与新增扩展方法并存，扩展方法以 `has_score_threshold` 为准，可表达负阈值、
++`offset` 与 `max_results`。Python / JS / Go 原有 named/sparse 便捷方法，Java 与 R
++本次补齐 `searchNamed` / `searchSparse` 与 `simvec_search_named` / `simvec_search_sparse`。
+ 
+ 该分组五端完全对齐，无缺口。
+ 
+@@ -139,6 +149,8 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
+ | 恢复快照 | `simvec_restore_snapshot` | `restore_snapshot` | `restoreSnapshot` | `RestoreSnapshot` | `restoreSnapshot` | `simvec_restore_snapshot` |
+ 
+ 快照元数据以 JSON 字符串返回，WASM 侧不暴露文件快照。
++文件快照仅支持 dense 集合；named / kind 集合返回 `InvalidConfig`（错误文本包含
++`snapshot is supported for dense collections only`），不存在的集合仍返回 `NotFound`。
+ 
+ ## 引擎级默认配置
+ 
+@@ -155,27 +167,34 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
+ 
+ ## 错误码映射
+ 
+-C 侧共 14 个状态码。五个绑定的类型化异常只覆盖其中 7 个，
+-其余统一降级为基类异常，原始数字码保留在消息与属性中。
+-划分已写入各份自述，不再需要阅读源码确认。
+-
+-已具名映射的状态码：未找到、已存在、非法配置、非法维度、误用、
+-容量超限、过滤器错误。基类兜底的状态码：通用错误、内部错误、
+-内存不足、输入输出错误、数据损坏、非有限数值。
+-
+-五个绑定在该行为上完全一致，基类名称分别为
+-`SimvecError`（Python、JavaScript、Go、Java）与 `simvec_error` 条件
+-（R），子类集合一一对应。Java 另提供 `codeOf` 与 `isNotFound`
+-系列辅助判断，Go 另提供 `CodeOf` 与 `IsNotFound` 系列辅助判断，
+-R 另提供 `simvec_code()` 与 `is_not_found()` 系列辅助判断。
++C 侧共 14 个状态码（含 `OK`），其余 13 个非零状态码在六端全部有具名类型/条件，
++基类 `SimvecError` / `simvec_error` 仍保留原始数字码。
++
++已具名映射的全部 13 个非零码：通用错误 `GenericError`、内部错误 `InternalError`、
++内存不足 `NoMemoryError`、输入输出错误 `IoError`、数据损坏 `CorruptDataError`、
++未找到 `NotFoundError`、已存在 `AlreadyExistsError`、非法配置 `InvalidConfigError`、
++非法维度 `InvalidDimensionError`、误用 `MisuseError`、非有限数值 `NonFiniteError`、
++容量超限 `CapacityExceededError`、过滤器错误 `FilterError`。
++
++R 对应条件类为 `simvec_generic_error`、`simvec_internal_error`、
++`simvec_no_memory_error`、`simvec_io_error`、`simvec_corrupt_data_error`、
++`simvec_not_found`、`simvec_already_exists`、`simvec_invalid_config`、
++`simvec_invalid_dimension`、`simvec_misuse`、`simvec_non_finite_error`、
++`simvec_capacity_exceeded`、`simvec_filter`。
++Java 另提供 `codeOf`、`isNotFound`、`isCorruptData` 等辅助判断，
++Go 另提供 `CodeOf`、`IsNotFound`、`IsCorruptData` 等辅助判断，
++R 另提供 `simvec_code()`、`is_not_found()`、`is_corrupt_data()` 等辅助判断。
++WASM 的异常类与映射集合与五端一致。
+ 
+ ## Rust 原生能力对照
+ 
+-`LocalVectorEngine` 公开方法均已进入 C API，
+-五个绑定同步可用。早期缺口中的跨集合事务、单字段载荷直写、
+-已发布索引独立丢弃、临时集合提升与备份恢复及相关列表、
++`LocalVectorEngine` 的健康与身份方法已通过 `simvec_health` 与
++`simvec_engine_info` 进入 C API，五端与 WASM 均可用。跨集合事务、
++单字段载荷直写、已发布索引独立丢弃、临时集合提升与备份恢复及相关列表、
+ 引擎级默认配置读写均已补齐。`collection_names` 对应集合列表查询，
+ `root_dir` 由绑定构造参数保存路径覆盖，无需单独暴露。
++存储调优仍仅经原生引擎入口可达，不经绑定暴露。
++文件快照仅支持 dense 集合，named / kind 集合明确返回 `InvalidConfig`。
+ 
+ ## 绑定基础设施对比
+ 
+@@ -218,8 +237,10 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
+ |---|---|---|
+ | 创建引擎 | 有，`new` 无路径 | 会话级内存 |
+ | 关闭引擎 | 有，`close` 可重复调用加 `closed` 查询 | 与 JS 一致 |
++| 引擎健康快照 | 有，`health` | 恒健康，`engine_name=simvec`，版本取 crate 版本 |
++| 引擎身份与能力 | 有，`engineInfo` | `supported_kinds=["Dense"]`，`supports_named_spaces=false` |
+ | 错误查询 | 缺席 | 调用直接抛类型化异常 |
+-| 类型化异常 | 有，与本机五端同码 | 七个具名加基类兜底 |
++| 类型化异常 | 有，与本机五端同码 | 13 个非零状态码全部具名 |
+ 
+ ### 集合管理
+ 
+@@ -231,6 +252,7 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
+ | 列出集合 | 有 | 数组 |
+ | 集合信息 | 有 | 解析后结构 |
+ | 集合配置 | 有 | 解析后结构 |
++| 图与量化在线更新 | 缺席 | 内存形态不支持配置切换 |
+ | 提升临时集合 | 缺席 | 无文件语义 |
+ | 恢复提升备份 | 缺席 | 无文件语义 |
+ | 列出临时集合 | 缺席 | 无文件语义 |
+@@ -242,6 +264,8 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
+ |---|---|---|
+ | 单点写入 | 有 | 同形 |
+ | 批量写入 | 有 | 同形 |
++| 原生批量写入（连续缓冲） | 有，`upsertBatchRaw` | JS 侧校验长度后组装批量点 |
++| 命名向量部分更新 | 缺席 | 仅单空间 Dense |
+ | 按标识删除 | 有 | 同形 |
+ | 批量删除 | 有 | 同形 |
+ | 按过滤器删除 | 有，返回计数 | 同形 |
+@@ -265,6 +289,9 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
+ |---|---|---|
+ | 通用查询 | 有 | 同形 |
+ | 向量快捷查询 | 有，`JS` 侧组装通用查询 | 单一检索入口 |
++| 扩展向量查询 | 有，`searchVectorEx` | 支持显式阈值、偏移、`Range`/`TopK` 上限 |
++| 打包形状查询 | 有，`searchVectorPacked` | 由通用查询组装 `{ids,scores,vectors,dim}`，非二进制缓冲 |
++| 命名空间/稀疏/多向量查询 | 缺席 | `MemoryEngine` 仅单空间 Dense，见限制说明 |
+ | 单点读取 | 有，缺失抛未找到 | 与本机一致 |
+ | 计数 | 有，宿主数字 | 同形 |
+ | 过滤计数 | 有，宿主数字 | 纯只读，与本机同语义 |
+@@ -283,6 +310,7 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
+ | 丢弃已发布索引 | 空操作，缺失集合抛未找到 | 同上 |
+ | 压缩回收 | 有，返回存活数 | 点位即时删除 |
+ | 排空待处理队列 | 空操作 | 无后台队列 |
++| 批量装载窗口 | 空操作，仍校验集合存在 | 无批量装载窗口 |
+ | 集合指标快照 | 有（内存引擎真实计数） | 同形，含 `search_window`/`apply_txn_window` |
+ | 集合指标 OpenMetrics 文本 | 有 | 复用 Rust 侧纯文本渲染 |
+ | 进程级指标（队列/缺页/磁盘） | 有，OS 字段为 null | wasm 无进程文件系统 |
+@@ -294,16 +322,11 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
+ 
+ ### 文件快照
+ 
+-| 能力 | C API | Python Engine | JS Engine | Go Engine | Java Engine | R |
+-|---|---|---|---|---|---|---|
+-| 创建快照 | `simvec_snapshot_collection` | `snapshot_collection` | `snapshotCollection` | `SnapshotCollection` | `snapshotCollection` | `simvec_snapshot_collection` |
+-| 增量快照 | `simvec_snapshot_collection_incremental` | `snapshot_collection_incremental` | `snapshotCollectionIncremental` | `SnapshotCollectionIncremental` | `snapshotCollectionIncremental` | `simvec_snapshot_collection_incremental` |
+-| 校验快照 | `simvec_verify_snapshot` | `verify_snapshot` | `verifySnapshot` | `VerifySnapshot` | `verifySnapshot` | `simvec_verify_snapshot` |
+-| 恢复快照 | `simvec_restore_snapshot` | `restore_snapshot` | `restoreSnapshot` | `RestoreSnapshot` | `restoreSnapshot` | `simvec_restore_snapshot` |
++| 能力 | WASM | 备注 |
++|---|---|---|
++| 创建/增量/校验/恢复文件快照 | 缺席 | 内存形态无文件段与 WAL；改用 JSON 快照导出/导入 |
+ 
+-快照元数据以 JSON 字符串返回，WASM 侧不暴露文件快照。
+-
+-## 引擎级默认配置
++### 引擎级默认配置
+ 
+ | 能力 | WASM | 备注 |
+ |---|---|---|
+@@ -311,6 +334,13 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
+ | 默认 IVF 读写 | 缺席 | 按设计不提供 |
+ | 默认量化读写 | 缺席 | 按设计不提供 |
+ 
++### 多空间能力边界
++
++WASM 的 `MemoryEngine` 仅接受单空间 Dense 集合：named layout、kind/named 集合、
++sparse 向量、multi 向量、多目标查询与融合排序均不支持；`engineInfo()` 会如实报告
++`supported_kinds=["Dense"]` 与 `supports_named_spaces=false`。完整多空间支持属于
++独立引擎任务，本次不夹带实现。
++
+ ### 持久化
+ 
+ | 能力 | WASM | 备注 |
+@@ -327,7 +357,7 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
+ 
+ ## Go 绑定对照
+ 
+-Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 62 个导出函数，逐一映射，
++Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 71 个导出函数，逐一映射，
+ 方法命名按 Go 首字母大写驼峰改写，语义与 Python 和 JavaScript 两绑定一致：
+ 存在性查询返回布尔值，删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
+ 过滤删除与压缩返回计数，查询与读取返回解析后的通用结构，默认配置未设置时返回空。
+@@ -338,8 +368,9 @@ Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 62 个导出函数，
+ 输出的 JSON 文本解析为通用结构返回，其中分页扫描为具名 `ScrollPage` 结构，
+ 载荷索引列表为具名 `PayloadIndex` 结构。
+ 
+-错误映射与现有绑定完全一致：七个状态码返回具名包装错误，
+-其余统一降级为 `SimvecError` 基类并保留数字码，另提供 `IsNotFound` 系列与 `CodeOf` 辅助判断。
++错误映射与现有绑定完全一致：13 个非零状态码返回具名包装错误并保留数字码，
++另提供 `IsNotFound`、`IsCorruptData`、`IsIoError`、`IsNonFinite` 等辅助判断与 `CodeOf`。
++本次新增 `Health`、`EngineInfo` 与 `SearchVectorPackedEx`。
+ 资源管理为可重复调用的关闭加是否关闭查询与终结器兜底，另有只读的最近状态码与错误文本访问。
+ 动态库定位走编译期搜索路径与运行期搜索路径，默认指向工作区构建产物，
+ 调用者保持绑定与动态库来自同一检出；启用 cgo 与 C 工具链为前置要求。
+@@ -347,7 +378,7 @@ Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 62 个导出函数，
+ 
+ ## Java 绑定对照
+ 
+-Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 62 个导出函数，
++Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 71 个导出函数，
+ 方法命名按 Java 首字母小写驼峰改写，语义与 Python、JavaScript、Go 绑定一致：
+ 存在性查询返回布尔值，删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
+ 过滤删除与压缩返回计数，查询与读取返回解析后的通用结构，默认配置未设置时返回空。
+@@ -359,9 +390,9 @@ Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 62 个导出函数
+ 载荷索引列表为具名 `PayloadIndex` 记录。文本穿越统一走标准 UTF-8 字节形态，
+ 桥接层按字节长度构造结果，不经过改写版 UTF-8。
+ 
+-错误映射与现有绑定完全一致：七个状态码抛出具名异常，
+-其余统一降级为 `SimvecError` 基类并保留数字码与 `getCode()` 访问，
+-另提供 `isNotFound` 系列与 `codeOf` 辅助判断。
++错误映射与现有绑定完全一致：13 个非零状态码抛出具名异常并保留数字码与 `getCode()` 访问，
++另提供 `isNotFound`、`isCorruptData`、`isIoError`、`isNonFinite` 等辅助判断与 `codeOf`。
++本次新增 `health`、`engineInfo`、`searchVectorPackedEx` 以及 `searchNamed` / `searchSparse`。
+ 资源管理为互斥执行下的可重复调用关闭加是否关闭查询、资源块写法与回收器兜底，
+ 另有只读的最近状态码与错误文本访问。动态库定位由桥接加载器按系统属性、
+ 环境变量、工作区构建产物、系统库路径的顺序完成，调用者保持绑定、
+@@ -370,7 +401,7 @@ Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 62 个导出函数
+ 
+ ## R 绑定对照
+ 
+-R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖全部 62 个导出函数，
++R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖全部 71 个导出函数，
+ 函数命名按 R 小写下划线风格改写为 `simvec_*`，
+ 语义与 Python、JavaScript、Go、Java 绑定一致：存在性查询返回逻辑值，
+ 删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
+@@ -383,9 +414,12 @@ R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖全部 62 
+ 统一经 jsonlite 序列化为 JSON 后透传；输出的 JSON 文本解析为列表返回，
+ 其中分页扫描为含点位与下一页标记的具名列表，载荷索引列表为列表。
+ 
+-错误映射与现有绑定完全一致：七个状态码发出具名条件，
+-其余统一降级为 `simvec_error` 基类条件并保留数字码，另提供
+-`simvec_code()` 与 `is_not_found()` 系列辅助判断。
++错误映射与现有绑定完全一致：13 个非零状态码发出具名条件并保留数字码，另提供
++`simvec_code()` 与 `is_not_found()`、`is_corrupt_data()`、`is_io_error()` 等辅助判断。
++本次修复 NAMESPACE 中错误的 `simvec_search_packed` 导出，补齐
++`simvec_update_index_and_quantization`、`simvec_search_vector_packed` 与新方法导出；
++新增 `simvec_health`、`simvec_engine_info`、`simvec_search_vector_packed_ex`、
++`simvec_search_named`、`simvec_search_sparse`。
+ 资源管理为可重复调用的关闭加是否关闭查询与终结器兜底，
+ 另有只读的最近状态码与错误文本访问。动态库定位由 `configure`
+ 在安装期解析显式路径或工作区构建产物并写入构建变量，
+diff --git a/docs/plan/binding-parity-and-gaps.md b/docs/plan/binding-parity-and-gaps.md
+new file mode 100644
+index 0000000..0b17d17
+--- /dev/null
++++ b/docs/plan/binding-parity-and-gaps.md
+@@ -0,0 +1,201 @@
++# 绑定补齐与一致性细化方案
++
++本方案根据当前 C API 与 Python / JavaScript / Go / Java / R / WASM 六端绑定的差异制定。所有决策点均给出最终结论；“暂缓”表示本次不实现，但必须用明确错误或文档说明，不能留下模糊行为。安装/分发问题（把动态库打入 wheel、npm、Go 模块、Java 制品、R 包）本次不修改。
++
++## 总体原则
++
++1. **C API 是唯一契约源**：本机五端只做薄封装，不各自发明语义。
++2. **保持向后兼容**：旧方法签名与行为不变；新能力通过新增方法或可选参数提供，不删除已有导出。
++3. **错误必须可编程区分**：C API 的全部非零状态码在六端都有对应的类型化错误。
++4. **无法支持的能力必须明确报错或文档化**：不使用“看起来成功”的静默降级。
++5. **安装/打包暂缓**：不修改 wheel/npm/模块/制品打包方式，不内嵌动态库。
++
++## 决策点与最终结论
++
++### D1. 引擎健康与身份信息
++
++**结论：新增两个 C API，并在六端全部暴露。**
++
++- `simvec_health(engine, out)`：返回 `HealthStatus` 的 JSON，字段为
++  `is_healthy`、`engine_name`、`engine_version`、`message`。
++- `simvec_engine_info(engine, out)`：返回 JSON 对象：
++  `{"name", "version", "supported_kinds", "supports_named_spaces"}`。
++- 命名：Python `health()` / `engine_info()`；JS `health()` / `engineInfo()`；
++  Go `Health()` / `EngineInfo()`；Java `health()` / `engineInfo()`；
++  R `simvec_health()` / `simvec_engine_info()`；WASM `health()` / `engineInfo()`。
++- WASM 的 `MemoryEngine` 没有文件和 poison 状态，恒返回健康；
++  `supported_kinds` 只声明 `["Dense"]`，`supports_named_spaces` 为 `false`，
++  与当前真实能力保持一致。
++- `include/simvec.h` 同步手工补齐声明（当前环境无 cbindgen）。
++
++### D2. 快照只支持 dense 集合
++
++**结论：本次不实现 named/kind 快照，改为明确报错并文档化。**
++
++- `LocalVectorEngine::snapshot_collection` 与
++  `snapshot_collection_incremental` 在集合存在但不是 dense 时返回
++  `InvalidConfig`，错误文本包含
++  `snapshot is supported for dense collections only`。
++- 集合不存在仍返回 `CollectionNotFound`。
++- 不改变 C API 函数签名；五端自动继承新的明确错误。
++- 更新 binding matrix 与相关 README，注明快照仅限 dense 集合。
++
++### D3. 打包查询扩展选项
++
++**结论：新增显式扩展接口，旧打包接口保持原行为。**
++
++C API 的 `simvec_search_packed` 已支持完整的 `simvec_search_options_t`。绑定层新增：
++
++- Python：`search_vector_packed_ex(collection, vector, limit=10, offset=0,
++  has_score_threshold=False, score_threshold=0.0, max_results=0,
++  with_vector=False, query_filter=None)`。
++- JavaScript：`searchVectorPackedEx(collection, vector, options)`；
++  `options` 字段与 `searchVectorEx` 对齐：`limit`、`offset`、
++  `hasScoreThreshold`、`scoreThreshold`、`maxResults`、`withVector`、`filter`。
++- Go：`SearchVectorPackedEx(collection string, vector []float32,
++  opts *SearchOptions, filter any)`；复用现有 `SearchOptions`。
++- Java：`searchVectorPackedEx(...)`，参数顺序与 `searchVectorEx` 对齐，
++  并提供 `float[]` / `double[]` 重载。
++- R：`simvec_search_vector_packed_ex(engine, collection, vector, limit = 10,
++  offset = 0, has_score_threshold = FALSE, score_threshold = 0,
++  max_results = 0, with_vector = FALSE, filter = NULL)`。
++- 打包通道不返回 payload；`with_payload` 始终为 0。Go/Java/JS 若调用方
++  显式传入 `withPayload/WithPayload` 为真，C API 仍会以
++  `InvalidConfig` 拒绝，不静默吞掉。
++- 旧 `search_vector_packed` / `searchVectorPacked` / `SearchVectorPacked` /
++  `simvec_search_vector_packed` 保持原签名和语义，内部可委托新实现。
++
++### D4. 错误类型补全
++
++**结论：全部 13 个非零状态码都有具名类型；旧有类型名称不变。**
++
++新增类型（语言内命名）：
++
++| 状态码 | 通用名称 | R 条件类 | Go 类型 |
++|---|---|---|---|
++| 1 `SIMVEC_ERROR` | `GenericError` | `simvec_generic_error` | `GenericError` |
++| 2 `SIMVEC_INTERNAL` | `InternalError` | `simvec_internal_error` | `InternalError` |
++| 7 `SIMVEC_NOMEM` | `NoMemoryError` | `simvec_no_memory_error` | `NoMemoryError` |
++| 10 `SIMVEC_IOERR` | `IoError` | `simvec_io_error` | `IoError` |
++| 11 `SIMVEC_CORRUPT` | `CorruptDataError` | `simvec_corrupt_data_error` | `CorruptDataError` |
++| 21 `SIMVEC_NON_FINITE` | `NonFiniteError` | `simvec_non_finite_error` | `NonFiniteError` |
++
++- Python / JS / WASM：导出新异常类并加入 code→class 映射。
++- Java：新增对应 `.java` 类；`SimvecError.raiseForCode` 映射，并补充
++  `isGenericError`、`isInternalError`、`isNoMemory`、`isIoError`、
++  `isCorruptData`、`isNonFinite` 静态辅助。
++- Go：新增类型、`newError` 映射，并补充 `IsGenericError`、`IsInternalError`、
++  `IsNoMemory`、`IsIoError`、`IsCorruptData`、`IsNonFinite`。
++- R：新增条件类，并补充 `is_generic_error`、`is_internal_error`、
++  `is_no_memory`、`is_io_error`、`is_corrupt_data`、`is_non_finite`。
++- 更新各绑定 README 的错误章节：13 个非零状态码全部具名，不再写“7 个具名 + 6 个降级”。
++
++### D5. R 导出与类型声明缺口
++
++**结论：修复导出表，补齐类型声明。**
++
++- `bindings/r/NAMESPACE`：
++  - 移除不存在的 `export(simvec_search_packed)`；
++  - 增加 `simvec_update_index_and_quantization`、`simvec_search_vector_packed`；
++  - 增加本次新增的 `simvec_health`、`simvec_engine_info`、
++    `simvec_search_vector_packed_ex`、`simvec_search_named`、
++    `simvec_search_sparse` 及新错误条件辅助函数。
++- Python `engine.pyi` 补齐 `process_metrics`、`reset_metrics`、`search_stats`
++  以及本次新增方法。
++- JS `engine.d.ts` 补齐 `resetMetrics`、`searchStats` 以及本次新增方法；
++  `errors.d.ts` 补齐新异常类。
++- WASM `index.d.ts` / `errors.d.ts` 随新增方法同步。
++
++### D6. Java / R 检索便捷封装
++
++**结论：补齐 named / sparse 单空间便捷方法，语义与 Python/JS/Go 对齐。**
++
++- Java：
++  - `searchNamed(String collection, String space, Object data, long limit,
++    Map<String, Object> options)`；
++  - `searchSparse(String collection, long[] indices, float[] values,
++    long limit, Map<String, Object> options)`。
++  - `options` 为 `null` 时按空映射处理，其余字段覆盖到查询文档顶层。
++- R：
++  - `simvec_search_named(engine, collection, space, data, limit, ...)`；
++  - `simvec_search_sparse(engine, collection, indices, values, limit, ...)`。
++  - 点号参数以命名列表合并到查询文档；稀疏 indices/values 使用 `I()`
++    避免 `jsonlite(auto_unbox = TRUE)` 在单元素时退化为标量。
++- 五端均支持通过通用 `search` 访问 named/sparse/multi-space；本次只补 Java/R
++  缺少的便捷入口，不新增 C API。
++
++### D7. WASM 能力边界与方法补齐
++
++**结论：本次不在 `MemoryEngine` 中实现多空间/稀疏/多向量；补齐纯 JS/边界层可提供的方法，并明确文档限制。**
++
++本次实现：
++
++- `health()`、`engineInfo()`；
++- `searchVectorEx(collection, vector, options)`：在 JS 层组装通用查询
++  （支持 `limit`、`offset`、`hasScoreThreshold`、`scoreThreshold`、
++  `maxResults`、`withPayload`、`withVector`、`filter`），由现有
++  `MemoryEngine::search` 执行；
++- `searchVectorPacked(collection, vector, options)`：基于通用查询结果组装
++  `{ids, scores, vectors, dim}`，不伪造二进制缓冲；`withVector` 为假时
++  `vectors` 为 `null`；
++- `upsertBatchRaw(collection, ids, vectors, dim)`：在 JS 层校验长度后组装
++  批量 points 调用现有批量写入；
++- `setBulkLoading(collection, enabled)`：当前无批量装载窗口，方法验证集合存在
++  后执行空操作；
++- 其余 named/sparse/multi/kind、`updateNamedVectors`、
++  `updateIndexAndQuantization`、`maintenanceStatus`、提升/备份、引擎默认配置
++  仍不在 WASM 暴露。
++
++暂缓但明确记录：
++
++- `MemoryEngine` 完整多空间模型（named/sparse/multi/kind、融合查询）作为
++  独立引擎任务，不在本绑定补齐中夹带实现。
++- WASM README 与 binding matrix 必须明确“仅支持单空间 Dense 集合”，
++  避免与“与本机五端一致”的表述混淆。
++
++### D8. 文档同步
++
++**结论：更新以下文档，保持与实现一致。**
++
++- `docs/binding-matrix.md`：
++  - 导出函数数从 69 更新为 71（新增 health / engine info）；
++  - 更新错误章节为全量具名；
++  - 增加 health / engine info、打包扩展查询、Java/R 便捷检索说明；
++  - 明确 WASM 仅单空间 Dense 与本次新增方法。
++- 六份绑定 README：更新方法表、错误说明、类型声明/限制说明。
++- 根 README 中涉及导出数量、错误类型、WASM 能力边界的段落同步。
++- 新增本方案文档。
++
++### D9. 测试策略
++
++**结论：优先跑可在本机执行的检查，无法在本机运行的绑定做静态核对并补测试代码。**
++
++- Rust：`cargo test -p simvec` 覆盖 C API 新增 health/engine info、快照错误语义。
++- 绑定：
++  - Python smoke test 补 health/engine_info/新错误/打包扩展；
++  - JS smoke test 补同样内容；
++  - Go 测试补充新方法/错误类型，并运行 `go test ./...`；
++  - Java 测试补充新方法/错误类型，并运行 `mvn test`；
++  - R 环境不可用时至少做 NAMESPACE/函数/桥接符号静态核对，并在 smoke test
++    中补新增调用；
++  - WASM 环境不可用时至少做 JS 语法检查与 d.ts 对齐检查。
++- 最后生成包含新增文件的 git patch。
++
++### D10. 安装/分发
++
++**结论：本次不修改。**
++
++- 不添加内嵌动态库、wheel/npm/Go/Java/R 分发打包逻辑，不调整 `configure`。
++- 保留现有 `SIMVEC_LIB`、cgo、JNI、R `configure` 行为。
++- 仅修复 R `NAMESPACE` 导出错误；它属于绑定导出定义缺陷，不改变安装方式和产物形态。
++
++## 实施顺序
++
++1. C API：health / engine info + 头文件 + 测试。
++2. 引擎：快照对非 dense 集合返回明确错误 + 测试。
++3. 错误类型与导出/类型声明修复：R NAMESPACE、Python pyi、JS d.ts、六端错误类。
++4. 打包扩展查询与 Java/R 便捷检索。
++5. WASM 方法与限制文档。
++6. 文档矩阵与各 README 同步。
++7. 构建、测试、静态核对。
++8. 生成 patch 文件。
+diff --git a/include/simvec.h b/include/simvec.h
+index 6e0ea7d..c99614a 100644
+--- a/include/simvec.h
++++ b/include/simvec.h
+@@ -316,6 +316,24 @@ int simvec_errcode(struct simvec_engine_t *engine);
+  */
+ int simvec_last_error(struct simvec_engine_t *engine, char **out);
+ 
++/**
++ * Engine health snapshot as JSON (`HealthStatus`).
++ *
++ * # Safety
++ * - `engine` must be a valid handle.
++ * - `out` must be a valid out pointer freed with `simvec_free_string`.
++ */
++int simvec_health(struct simvec_engine_t *engine, char **out);
++
++/**
++ * Engine identity and capability report as JSON.
++ *
++ * # Safety
++ * - `engine` must be a valid handle.
++ * - `out` must be a valid out pointer freed with `simvec_free_string`.
++ */
++int simvec_engine_info(struct simvec_engine_t *engine, char **out);
++
+ /**
+  * Set the engine-wide default HNSW config from JSON.
+  *
+diff --git a/src/c_api/engine.rs b/src/c_api/engine.rs
+index 87dcb0b..5caec3c 100644
+--- a/src/c_api/engine.rs
++++ b/src/c_api/engine.rs
+@@ -128,6 +128,68 @@ pub unsafe extern "C" fn simvec_last_error(
+     })
+ }
+ 
++/// Engine health snapshot as JSON (`HealthStatus`).
++///
++/// # Safety
++/// - `engine` must be a valid handle.
++/// - `out` must be a valid out pointer freed with `simvec_free_string`.
++#[no_mangle]
++pub unsafe extern "C" fn simvec_health(
++    engine: *mut simvec_engine_t,
++    out: *mut *mut c_char,
++) -> c_int {
++    guard(engine, |handle| {
++        match serde_json::to_string(&handle.engine.health()) {
++            Ok(body) => {
++                let emit = emit_json(out, &body);
++                if emit == simvec_error_code_t::SIMVEC_OK as c_int {
++                    handle.ok()
++                } else {
++                    emit
++                }
++            }
++            Err(err) => handle.fail_code(
++                simvec_error_code_t::SIMVEC_INTERNAL,
++                format!("failed to serialize health: {err}"),
++            ),
++        }
++    })
++}
++
++/// Engine identity and capability report as JSON.
++///
++/// # Safety
++/// - `engine` must be a valid handle.
++/// - `out` must be a valid out pointer freed with `simvec_free_string`.
++#[no_mangle]
++pub unsafe extern "C" fn simvec_engine_info(
++    engine: *mut simvec_engine_t,
++    out: *mut *mut c_char,
++) -> c_int {
++    guard(engine, |handle| {
++        let info = serde_json::json!({
++            "name": handle.engine.engine_name(),
++            "version": handle.engine.engine_version(),
++            "supported_kinds": handle.engine.supported_kinds(),
++            "supports_named_spaces": handle.engine.supports_named_spaces(),
++        });
++        match serde_json::to_string(&info) {
++            Ok(body) => {
++                let emit = emit_json(out, &body);
++                if emit == simvec_error_code_t::SIMVEC_OK as c_int {
++                    handle.ok()
++                } else {
++                    emit
++                }
++            }
++            Err(err) => handle.fail_code(
++                simvec_error_code_t::SIMVEC_INTERNAL,
++                format!("failed to serialize engine info: {err}"),
++            ),
++        }
++    })
++}
++
+ /// Set the engine-wide default HNSW config from JSON.
+ ///
+ /// # Safety
+diff --git a/src/c_api/tests/lifecycle.rs b/src/c_api/tests/lifecycle.rs
+index 354c4e9..b7d6b7a 100644
+--- a/src/c_api/tests/lifecycle.rs
++++ b/src/c_api/tests/lifecycle.rs
+@@ -64,6 +64,50 @@ fn lifecycle_round_trip() {
+     }
+ }
+ 
++#[test]
++fn health_and_engine_info_round_trip() {
++    unsafe {
++        let handle = open_engine();
++
++        let mut out: *mut c_char = ptr::null_mut();
++        assert_eq!(engine::simvec_health(handle, &mut out), OK);
++        let health: serde_json::Value =
++            serde_json::from_str(&take_string(out)).expect("health json");
++        assert_eq!(
++            health.get("is_healthy").and_then(|v| v.as_bool()),
++            Some(true)
++        );
++        assert!(health.get("engine_name").and_then(|v| v.as_str()).is_some());
++        assert!(health
++            .get("engine_version")
++            .and_then(|v| v.as_str())
++            .is_some());
++
++        let mut info_out: *mut c_char = ptr::null_mut();
++        assert_eq!(engine::simvec_engine_info(handle, &mut info_out), OK);
++        let info: serde_json::Value =
++            serde_json::from_str(&take_string(info_out)).expect("engine info json");
++        assert!(info.get("name").and_then(|v| v.as_str()).is_some());
++        assert!(info.get("version").and_then(|v| v.as_str()).is_some());
++        let kinds = info
++            .get("supported_kinds")
++            .and_then(|v| v.as_array())
++            .expect("supported_kinds array");
++        assert_eq!(kinds.len(), 3);
++        assert_eq!(
++            info.get("supports_named_spaces").and_then(|v| v.as_bool()),
++            Some(true)
++        );
++
++        assert_eq!(engine::simvec_health(handle, ptr::null_mut()), MISUSE);
++        assert_eq!(
++            engine::simvec_engine_info(handle, ptr::null_mut()),
++            MISUSE
++        );
++        close_engine(handle);
++    }
++}
++
+ #[test]
+ fn advanced_paths_round_trip() {
+     unsafe {
+diff --git a/src/c_api/tests/snapshot.rs b/src/c_api/tests/snapshot.rs
+index ce005cb..1ea492e 100644
+--- a/src/c_api/tests/snapshot.rs
++++ b/src/c_api/tests/snapshot.rs
+@@ -1,5 +1,52 @@
+ use super::*;
+ 
++#[test]
++fn snapshot_rejects_non_dense_collection_clearly() {
++    unsafe {
++        let handle = open_engine();
++        let name = cstr("named");
++        let config = cstr(
++            r#"{"vector_size":2,"distance":"Cosine","kind":"Dense","vectors":{"text":{"kind":"Dense","vector_size":2,"distance":"Cosine"}},"index":"Flat"}"#,
++        );
++        assert_eq!(
++            collections::simvec_create_collection(handle, name.as_ptr(), config.as_ptr()),
++            OK
++        );
++        let dest = cstr("/tmp/simvec-c-named-snapshot-should-not-exist");
++        let mut out: *mut c_char = ptr::null_mut();
++        assert_eq!(
++            crate::c_api::snapshots::simvec_snapshot_collection(
++                handle,
++                name.as_ptr(),
++                dest.as_ptr(),
++                &mut out,
++            ),
++            INVALID_CONFIG
++        );
++        assert_eq!(
++            crate::c_api::snapshots::simvec_snapshot_collection_incremental(
++                handle,
++                name.as_ptr(),
++                dest.as_ptr(),
++                dest.as_ptr(),
++                &mut out,
++            ),
++            INVALID_CONFIG
++        );
++        let missing = cstr("absent");
++        assert_eq!(
++            crate::c_api::snapshots::simvec_snapshot_collection(
++                handle,
++                missing.as_ptr(),
++                dest.as_ptr(),
++                &mut out,
++            ),
++            NOTFOUND
++        );
++        close_engine(handle);
++    }
++}
++
+ #[test]
+ fn snapshot_c_abi_roundtrip() {
+     unsafe {
+diff --git a/src/engine/core.rs b/src/engine/core.rs
+index 1369437..a1ddbba 100644
+--- a/src/engine/core.rs
++++ b/src/engine/core.rs
+@@ -780,6 +780,17 @@ impl LocalVectorEngine {
+             .ok_or_else(|| VectorSearchError::CollectionNotFound(collection.to_string()))
+     }
+ 
++    fn snapshot_store(&self, collection: &str) -> Result<Arc<CollectionStore>> {
++        let handle = self
++            .handle(collection)
++            .ok_or_else(|| VectorSearchError::CollectionNotFound(collection.to_string()))?;
++        handle.as_dense().cloned().ok_or_else(|| {
++            VectorSearchError::InvalidConfig(
++                "snapshot is supported for dense collections only".to_string(),
++            )
++        })
++    }
++
+     /// Take a point-in-time dense collection snapshot.
+     ///
+     /// Exact-scan stores have their own generation format and are not mixed
+@@ -789,7 +800,7 @@ impl LocalVectorEngine {
+         collection: &str,
+         dest: impl AsRef<Path>,
+     ) -> Result<SnapshotInfo> {
+-        self.store(collection)?.snapshot_to(dest)
++        self.snapshot_store(collection)?.snapshot_to(dest)
+     }
+ 
+     /// Take a dense snapshot that reuses unchanged files from `base`.
+@@ -799,7 +810,8 @@ impl LocalVectorEngine {
+         base: impl AsRef<Path>,
+         dest: impl AsRef<Path>,
+     ) -> Result<SnapshotInfo> {
+-        self.store(collection)?.snapshot_to_incremental(base, dest)
++        self.snapshot_store(collection)?
++            .snapshot_to_incremental(base, dest)
+     }
+ }
+ 
+diff --git a/src/wasm_api.rs b/src/wasm_api.rs
+index 5cd80a2..f38b632 100644
+--- a/src/wasm_api.rs
++++ b/src/wasm_api.rs
+@@ -9,7 +9,7 @@ use wasm_bindgen::prelude::*;
+ use crate::error::VectorSearchError;
+ use crate::memory_engine::{MemoryEngine, MemorySnapshotCollection, MemoryTxnOp};
+ use crate::types::{
+-    CollectionConfig, Payload, PayloadSchemaType, PointId, SearchQuery, VectorPoint,
++    CollectionConfig, HealthStatus, Payload, PayloadSchemaType, PointId, SearchQuery, VectorPoint,
+ };
+ 
+ const CODE_INTERNAL: i32 = 2;
+@@ -119,6 +119,33 @@ impl WasmEngine {
+         }
+     }
+ 
++    /// Engine health snapshot. The memory engine has no persisted state to
++    /// poison, so it is always healthy.
++    pub fn health(&self) -> Result<String, JsValue> {
++        let health = HealthStatus::healthy("simvec", env!("CARGO_PKG_VERSION"));
++        serde_json::to_string(&health).map_err(err_to_js)
++    }
++
++    /// Engine identity and the capabilities actually implemented in memory.
++    pub fn engine_info(&self) -> Result<String, JsValue> {
++        let info = serde_json::json!({
++            "name": "simvec",
++            "version": env!("CARGO_PKG_VERSION"),
++            "supported_kinds": ["Dense"],
++            "supports_named_spaces": false,
++        });
++        serde_json::to_string(&info).map_err(err_to_js)
++    }
++
++    /// Bulk-loading is a no-op for the in-memory engine; validate the
++    /// collection so a missing handle still fails like the native path.
++    pub fn set_bulk_loading(&self, collection: &str, _enabled: bool) -> Result<(), JsValue> {
++        self.inner
++            .collection_info(collection)
++            .map(|_| ())
++            .map_err(engine_err_to_js)
++    }
++
+     /// Create a collection from a JSON-encoded configuration.
+     pub fn create_collection(
+         &self,

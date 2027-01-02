@@ -20,6 +20,26 @@ class SimvecError(Exception):
     """Base error carrying the raw status code."""
 
 
+class GenericError(SimvecError):
+    pass
+
+
+class InternalError(SimvecError):
+    pass
+
+
+class NoMemoryError(SimvecError):
+    pass
+
+
+class IoError(SimvecError):
+    pass
+
+
+class CorruptDataError(SimvecError):
+    pass
+
+
 class NotFoundError(SimvecError):
     pass
 
@@ -40,6 +60,10 @@ class MisuseError(SimvecError):
     pass
 
 
+class NonFiniteError(SimvecError):
+    pass
+
+
 class CapacityExceededError(SimvecError):
     pass
 
@@ -49,11 +73,17 @@ class FilterError(SimvecError):
 
 
 _CODE_TO_ERROR = {
+    SIMVEC_ERROR: GenericError,
+    SIMVEC_INTERNAL: InternalError,
+    SIMVEC_NOMEM: NoMemoryError,
+    SIMVEC_IOERR: IoError,
+    SIMVEC_CORRUPT: CorruptDataError,
     SIMVEC_NOTFOUND: NotFoundError,
     SIMVEC_ALREADY_EXISTS: AlreadyExistsError,
     SIMVEC_INVALID_CONFIG: InvalidConfigError,
     SIMVEC_INVALID_DIM: InvalidDimensionError,
     SIMVEC_MISUSE: MisuseError,
+    SIMVEC_NON_FINITE: NonFiniteError,
     SIMVEC_CAPACITY_EXCEEDED: CapacityExceededError,
     SIMVEC_FILTER: FilterError,
 }

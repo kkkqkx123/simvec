@@ -45,6 +45,8 @@ class EngineSmokeTest {
             engine.createCollection("docs", flatConfig(4));
             assertTrue(engine.collectionExists("docs"));
             assertEquals(List.of("docs"), engine.listCollections());
+            assertEquals(Boolean.TRUE, engine.health().get("is_healthy"));
+            assertEquals("simvec", engine.engineInfo().get("name"));
 
             engine.upsert("docs", "1", new float[]{1, 0, 0, 0}, Map.of("title", "hello"));
             engine.upsertBatch("docs", List.of(

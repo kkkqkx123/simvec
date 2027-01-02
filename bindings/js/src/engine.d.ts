@@ -22,6 +22,8 @@ export declare class Engine {
   readonly closed: boolean;
   readonly lastCode: number;
   readonly lastMessage: string;
+  health(): JsonObject;
+  engineInfo(): JsonObject;
   close(): void;
   [Symbol.dispose](): void;
   createCollection(name: string, config?: CollectionConfig | null): void;
@@ -83,6 +85,19 @@ export declare class Engine {
       filter?: JsonObject | null;
     },
   ): { ids: string[]; scores: number[]; vectors: number[][] | null; dim: number };
+  searchVectorPackedEx(
+    collection: string,
+    vector: number[] | Float32Array,
+    options?: {
+      limit?: number;
+      offset?: number;
+      hasScoreThreshold?: boolean;
+      scoreThreshold?: number;
+      maxResults?: number;
+      withVector?: boolean;
+      filter?: JsonObject | null;
+    },
+  ): { ids: string[]; scores: number[]; vectors: number[][] | null; dim: number };
   get(collection: string, id: string | number): JsonObject;
   count(collection: string): number;
   countByFilter(collection: string, filter: JsonObject): number;
@@ -100,6 +115,8 @@ export declare class Engine {
   collectionMetricsOpenMetrics(collection: string): string;
   processMetrics(): JsonObject;
   processMetricsOpenMetrics(): string;
+  resetMetrics(collection: string): void;
+  searchStats(collection: string, query: SearchQuery | JsonObject): JsonObject;
   maintenanceStatus(collection: string): JsonObject;
   runMaintenanceSweep(): void;
   promoteTempCollection(live: string, temp: string, backupSuffix: string): void;

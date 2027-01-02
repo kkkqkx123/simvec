@@ -55,6 +55,8 @@ SEXP C_simvec_compact(SEXP r_handle, SEXP r_collection);
 SEXP C_simvec_drain_pending(SEXP r_handle, SEXP r_collection);
 SEXP C_simvec_collection_metrics(SEXP r_handle, SEXP r_collection);
 SEXP C_simvec_maintenance_status(SEXP r_handle, SEXP r_collection);
+SEXP C_simvec_health(SEXP r_handle);
+SEXP C_simvec_engine_info(SEXP r_handle);
 SEXP C_simvec_process_metrics(SEXP r_handle);
 SEXP C_simvec_collection_metrics_openmetrics(SEXP r_handle, SEXP r_collection);
 SEXP C_simvec_process_metrics_openmetrics(SEXP r_handle);
@@ -86,7 +88,8 @@ SEXP C_simvec_upsert_batch_raw(SEXP r_handle, SEXP r_collection, SEXP r_ids,
                                SEXP r_vector, SEXP r_dim);
 SEXP C_simvec_set_bulk_loading(SEXP r_handle, SEXP r_collection, SEXP r_enabled);
 SEXP C_simvec_search_packed(SEXP r_handle, SEXP r_collection, SEXP r_vector,
-                             SEXP r_limit, SEXP r_filter, SEXP r_threshold,
+                             SEXP r_limit, SEXP r_offset, SEXP r_has_threshold,
+                             SEXP r_threshold, SEXP r_max_results, SEXP r_filter,
                              SEXP r_with_vector);
 
 static const R_CallMethodDef call_defs[] = {
@@ -131,6 +134,8 @@ static const R_CallMethodDef call_defs[] = {
     {"C_simvec_drain_pending", (DL_FUNC)&C_simvec_drain_pending, 2},
     {"C_simvec_collection_metrics", (DL_FUNC)&C_simvec_collection_metrics, 2},
     {"C_simvec_maintenance_status", (DL_FUNC)&C_simvec_maintenance_status, 2},
+    {"C_simvec_health", (DL_FUNC)&C_simvec_health, 1},
+    {"C_simvec_engine_info", (DL_FUNC)&C_simvec_engine_info, 1},
     {"C_simvec_process_metrics", (DL_FUNC)&C_simvec_process_metrics, 1},
     {"C_simvec_collection_metrics_openmetrics", (DL_FUNC)&C_simvec_collection_metrics_openmetrics, 2},
     {"C_simvec_process_metrics_openmetrics", (DL_FUNC)&C_simvec_process_metrics_openmetrics, 1},
@@ -158,7 +163,7 @@ static const R_CallMethodDef call_defs[] = {
      (DL_FUNC)&C_simvec_get_default_quantization_config, 1},
     {"C_simvec_upsert_batch_raw", (DL_FUNC)&C_simvec_upsert_batch_raw, 5},
     {"C_simvec_set_bulk_loading", (DL_FUNC)&C_simvec_set_bulk_loading, 3},
-    {"C_simvec_search_packed", (DL_FUNC)&C_simvec_search_packed, 7},
+    {"C_simvec_search_packed", (DL_FUNC)&C_simvec_search_packed, 10},
     {NULL, NULL, 0},
 };
 

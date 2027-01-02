@@ -42,6 +42,16 @@ func TestLifecycle(t *testing.T) {
 	defer func() { must(t, engine.Close()) }()
 
 	must(t, engine.CreateCollection("docs", flatConfig()))
+	health, err := engine.Health()
+	must(t, err)
+	if healthy, _ := health["is_healthy"].(bool); !healthy {
+		t.Fatalf("engine should be healthy: %v", health)
+	}
+	engineInfo, err := engine.EngineInfo()
+	must(t, err)
+	if engineInfo["name"] != "simvec" {
+		t.Fatalf("unexpected engine info: %v", engineInfo)
+	}
 	exists, err := engine.CollectionExists("docs")
 	must(t, err)
 	if !exists {

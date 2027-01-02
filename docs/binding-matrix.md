@@ -1,8 +1,10 @@
 # 绑定功能矩阵：C API / Python / JavaScript / Go / Java / R / WASM
 
-统计口径：C 侧以 `include/simvec.h` 与 `src/c_api` 对照为准，两者一致，共 69 个导出函数
-（`grep -oE "simvec_[a-z_]+" include/simvec.h | sort -u` 得到 72 个标识符，其中 `simvec_engine_t`、
-`simvec_error_code_t` 与 `simvec_search_options_t` 是类型名，不计入函数数）。新增的
+统计口径：C 侧以 `include/simvec.h` 与 `src/c_api` 对照为准，两者一致，共 71 个导出函数
+（`grep -oE "simvec_[a-z_]+\(" include/simvec.h | tr -d '(' | sort -u` 得到 71 个函数名；
+`simvec_engine_t`、`simvec_error_code_t` 与 `simvec_search_options_t` 是类型名）。
+`simvec_health` 与 `simvec_engine_info` 返回 JSON 文本，分别暴露引擎健康快照与
+名称/版本/支持类型/是否支持命名空间。新增的
 `simvec_search_vector_ex` 与旧 `simvec_search_vector` 并存（后者委托前者，行为不变）。
 新增的 `simvec_upsert_batch_raw` 与旧 `simvec_upsert_batch` 并存（前者走连续浮点缓冲加标识数组，
 后者走 JSON 数组；无载荷批量走前者，需要载荷时走后者）。
@@ -32,6 +34,8 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 | 查询最近错误码 | `simvec_errcode` | `last_code` 只读属性 | `lastCode` 只读属性 | `LastCode` 只读访问 | `lastCode` 只读访问 | `simvec_last_code` | 异常之外可主动查询 |
 | 查询最近错误文本 | `simvec_last_error` | `last_message` 只读属性 | `lastMessage` 只读属性 | `LastMessage` 只读访问 | `lastMessage` 只读访问 | `simvec_last_message` | 同上 |
 | 无句柄错误文本 | `simvec_last_error_text` | 打开失败时内部读取 | 打开失败时内部读取 | 打开失败时内部读取 | 打开失败时内部读取 | 打开失败时内部读取 | 同上 |
+| 引擎健康快照 | `simvec_health` | `health`，返回字典 | `health`，返回对象 | `Health`，返回映射 | `health`，返回映射 | `simvec_health`，返回列表 | 字段 `is_healthy`、`engine_name`、`engine_version`、`message` |
+| 引擎身份与能力 | `simvec_engine_info` | `engine_info`，返回字典 | `engineInfo`，返回对象 | `EngineInfo`，返回映射 | `engineInfo`，返回映射 | `simvec_engine_info`，返回列表 | 字段 `name`、`version`、`supported_kinds`、`supports_named_spaces` |
 
 ## 集合管理
 
@@ -93,15 +97,21 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 | Range 检索（经 JSON 查询） | `simvec_search`，`search_mode.Range` | `search`，传入 `search_mode` | 同左 | 同左 | 同左 | 同左；五端均可传，无需新符号 |
 | 向量快捷查询 | `simvec_search_vector` | `search_vector`，含过滤器、分数阈值、载荷与向量开关 | `searchVector`，参数语义相同 | `SearchVector`，参数语义相同 | `searchVector`，参数语义相同 | `simvec_search_vector`，参数语义相同 |
 | 扩展向量查询 | `simvec_search_vector_ex` | `search_vector_ex`，显式 `has_score_threshold`、负阈值、`offset`、`max_results` | `searchVectorEx`，语义相同 | `SearchVectorEx`，语义相同 | `searchVectorEx`，语义相同 | `simvec_search_vector_ex`，语义相同 |
-| 二进制打包查询（可选） | `simvec_search_packed` ＋ `simvec_free_buffer`，同扩展查询语义，结果为二进制列式缓冲（id、分数、稠密向量），拒收载荷回包 | `search_vector_packed`，返回 `ids/scores/vectors/dim` 字典 | `searchVectorPacked`，返回 `ids/scores/vectors/dim` 结构 | `SearchVectorPacked`，返回 `PackedResult` 结构 | `searchVectorPacked`，返回 `PackedResult` 记录 | `simvec_search_vector_packed`，返回 `ids/scores/vectors/dim` 列表 |
+| 二进制打包查询（旧版兼容） | `simvec_search_packed` ＋ `simvec_free_buffer`，支持完整查询选项；结果为二进制列式缓冲（id、分数、稠密向量），拒收载荷回包 | `search_vector_packed`，保留旧版非负阈值参数组合 | `searchVectorPacked`，保留旧版参数组合 | `SearchVectorPacked`，保留旧版参数组合 | `searchVectorPacked`，保留旧版参数组合 | `simvec_search_vector_packed`，保留旧版参数组合 |
+| 二进制打包扩展查询 | `simvec_search_packed` | `search_vector_packed_ex`，显式阈值、偏移、Range 上限 | `searchVectorPackedEx`，语义相同 | `SearchVectorPackedEx`，语义相同 | `searchVectorPackedEx`，语义相同 | `simvec_search_vector_packed_ex`，语义相同 |
+| 命名空间检索便捷方法 | `simvec_search` 的 `vectors[].space` | `search_named` | `searchNamed` | `SearchNamed` | `searchNamed`，选项映射覆盖查询顶层 | `simvec_search_named`，点号参数合并到查询顶层 |
+| 稀疏检索便捷方法 | `simvec_search` 的 `Sparse` 数据 | `search_sparse` | `searchSparse` | `SearchSparse` | `searchSparse`，`long[]` 下标加 `float[]` 值 | `simvec_search_sparse`，下标/值使用 `I()` 保持数组形状 |
 | 单点读取 | `simvec_get` | `get` | `get` | `Get` | `get` | `simvec_get` |
 | 计数 | `simvec_count` | `count` | `count` | `Count` | `count` | `simvec_count`，以双精度返回 |
 | 过滤计数 | `simvec_count_by_filter` | `count_by_filter`，返回匹配数 | `countByFilter`，返回匹配数 | `CountByFilter`，返回匹配数 | `countByFilter`，返回匹配数 | `simvec_count_by_filter`，以双精度返回匹配数 |
 | 分页扫描 | `simvec_scroll` | `scroll`，偏移量可选 | `scroll`，偏移量可选 | `Scroll`，具名 `ScrollPage` 结构，偏移量可选 | `scroll`，具名 `ScrollPage` 记录，偏移量可选 | `simvec_scroll`，具名列表，偏移量可选 |
 | 过滤分页扫描 | `simvec_scroll_by_filter` | `scroll_by_filter`，`limit` 仅计匹配，短页须翻至空页，游标为最后匹配 | `scrollByFilter`，语义相同 | `ScrollByFilter`，具名 `ScrollPage` 结构，语义相同 | `scrollByFilter`，具名 `ScrollPage` 记录，语义相同 | `simvec_scroll_by_filter`，具名列表，语义相同 |
 
-该分组五端完全对齐。打包通道统一拒绝载荷回带，需要载荷时使用通用检索；
+该分组五端对齐。打包通道统一拒绝载荷回带，需要载荷时使用通用检索；
 解析时校验魔数版本总长度与包体校验和，失败时按非法配置类错误上报并指引回退。
+旧打包方法与新增扩展方法并存，扩展方法以 `has_score_threshold` 为准，可表达负阈值、
+`offset` 与 `max_results`。Python / JS / Go 原有 named/sparse 便捷方法，Java 与 R
+本次补齐 `searchNamed` / `searchSparse` 与 `simvec_search_named` / `simvec_search_sparse`。
 
 该分组五端完全对齐，无缺口。
 
@@ -139,6 +149,8 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 | 恢复快照 | `simvec_restore_snapshot` | `restore_snapshot` | `restoreSnapshot` | `RestoreSnapshot` | `restoreSnapshot` | `simvec_restore_snapshot` |
 
 快照元数据以 JSON 字符串返回，WASM 侧不暴露文件快照。
+文件快照仅支持 dense 集合；named / kind 集合返回 `InvalidConfig`（错误文本包含
+`snapshot is supported for dense collections only`），不存在的集合仍返回 `NotFound`。
 
 ## 引擎级默认配置
 
@@ -155,27 +167,34 @@ WASM 侧看 `bindings/wasm/src/index.js` 的 `Engine` 方法与 `src/wasm_api.rs
 
 ## 错误码映射
 
-C 侧共 14 个状态码。五个绑定的类型化异常只覆盖其中 7 个，
-其余统一降级为基类异常，原始数字码保留在消息与属性中。
-划分已写入各份自述，不再需要阅读源码确认。
+C 侧共 14 个状态码（含 `OK`），其余 13 个非零状态码在六端全部有具名类型/条件，
+基类 `SimvecError` / `simvec_error` 仍保留原始数字码。
 
-已具名映射的状态码：未找到、已存在、非法配置、非法维度、误用、
-容量超限、过滤器错误。基类兜底的状态码：通用错误、内部错误、
-内存不足、输入输出错误、数据损坏、非有限数值。
+已具名映射的全部 13 个非零码：通用错误 `GenericError`、内部错误 `InternalError`、
+内存不足 `NoMemoryError`、输入输出错误 `IoError`、数据损坏 `CorruptDataError`、
+未找到 `NotFoundError`、已存在 `AlreadyExistsError`、非法配置 `InvalidConfigError`、
+非法维度 `InvalidDimensionError`、误用 `MisuseError`、非有限数值 `NonFiniteError`、
+容量超限 `CapacityExceededError`、过滤器错误 `FilterError`。
 
-五个绑定在该行为上完全一致，基类名称分别为
-`SimvecError`（Python、JavaScript、Go、Java）与 `simvec_error` 条件
-（R），子类集合一一对应。Java 另提供 `codeOf` 与 `isNotFound`
-系列辅助判断，Go 另提供 `CodeOf` 与 `IsNotFound` 系列辅助判断，
-R 另提供 `simvec_code()` 与 `is_not_found()` 系列辅助判断。
+R 对应条件类为 `simvec_generic_error`、`simvec_internal_error`、
+`simvec_no_memory_error`、`simvec_io_error`、`simvec_corrupt_data_error`、
+`simvec_not_found`、`simvec_already_exists`、`simvec_invalid_config`、
+`simvec_invalid_dimension`、`simvec_misuse`、`simvec_non_finite_error`、
+`simvec_capacity_exceeded`、`simvec_filter`。
+Java 另提供 `codeOf`、`isNotFound`、`isCorruptData` 等辅助判断，
+Go 另提供 `CodeOf`、`IsNotFound`、`IsCorruptData` 等辅助判断，
+R 另提供 `simvec_code()`、`is_not_found()`、`is_corrupt_data()` 等辅助判断。
+WASM 的异常类与映射集合与五端一致。
 
 ## Rust 原生能力对照
 
-`LocalVectorEngine` 公开方法均已进入 C API，
-五个绑定同步可用。早期缺口中的跨集合事务、单字段载荷直写、
-已发布索引独立丢弃、临时集合提升与备份恢复及相关列表、
+`LocalVectorEngine` 的健康与身份方法已通过 `simvec_health` 与
+`simvec_engine_info` 进入 C API，五端与 WASM 均可用。跨集合事务、
+单字段载荷直写、已发布索引独立丢弃、临时集合提升与备份恢复及相关列表、
 引擎级默认配置读写均已补齐。`collection_names` 对应集合列表查询，
 `root_dir` 由绑定构造参数保存路径覆盖，无需单独暴露。
+存储调优仍仅经原生引擎入口可达，不经绑定暴露。
+文件快照仅支持 dense 集合，named / kind 集合明确返回 `InvalidConfig`。
 
 ## 绑定基础设施对比
 
@@ -218,8 +237,10 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 |---|---|---|
 | 创建引擎 | 有，`new` 无路径 | 会话级内存 |
 | 关闭引擎 | 有，`close` 可重复调用加 `closed` 查询 | 与 JS 一致 |
+| 引擎健康快照 | 有，`health` | 恒健康，`engine_name=simvec`，版本取 crate 版本 |
+| 引擎身份与能力 | 有，`engineInfo` | `supported_kinds=["Dense"]`，`supports_named_spaces=false` |
 | 错误查询 | 缺席 | 调用直接抛类型化异常 |
-| 类型化异常 | 有，与本机五端同码 | 七个具名加基类兜底 |
+| 类型化异常 | 有，与本机五端同码 | 13 个非零状态码全部具名 |
 
 ### 集合管理
 
@@ -231,6 +252,7 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 | 列出集合 | 有 | 数组 |
 | 集合信息 | 有 | 解析后结构 |
 | 集合配置 | 有 | 解析后结构 |
+| 图与量化在线更新 | 缺席 | 内存形态不支持配置切换 |
 | 提升临时集合 | 缺席 | 无文件语义 |
 | 恢复提升备份 | 缺席 | 无文件语义 |
 | 列出临时集合 | 缺席 | 无文件语义 |
@@ -242,6 +264,8 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 |---|---|---|
 | 单点写入 | 有 | 同形 |
 | 批量写入 | 有 | 同形 |
+| 原生批量写入（连续缓冲） | 有，`upsertBatchRaw` | JS 侧校验长度后组装批量点 |
+| 命名向量部分更新 | 缺席 | 仅单空间 Dense |
 | 按标识删除 | 有 | 同形 |
 | 批量删除 | 有 | 同形 |
 | 按过滤器删除 | 有，返回计数 | 同形 |
@@ -265,6 +289,9 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 |---|---|---|
 | 通用查询 | 有 | 同形 |
 | 向量快捷查询 | 有，`JS` 侧组装通用查询 | 单一检索入口 |
+| 扩展向量查询 | 有，`searchVectorEx` | 支持显式阈值、偏移、`Range`/`TopK` 上限 |
+| 打包形状查询 | 有，`searchVectorPacked` | 由通用查询组装 `{ids,scores,vectors,dim}`，非二进制缓冲 |
+| 命名空间/稀疏/多向量查询 | 缺席 | `MemoryEngine` 仅单空间 Dense，见限制说明 |
 | 单点读取 | 有，缺失抛未找到 | 与本机一致 |
 | 计数 | 有，宿主数字 | 同形 |
 | 过滤计数 | 有，宿主数字 | 纯只读，与本机同语义 |
@@ -283,6 +310,7 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 | 丢弃已发布索引 | 空操作，缺失集合抛未找到 | 同上 |
 | 压缩回收 | 有，返回存活数 | 点位即时删除 |
 | 排空待处理队列 | 空操作 | 无后台队列 |
+| 批量装载窗口 | 空操作，仍校验集合存在 | 无批量装载窗口 |
 | 集合指标快照 | 有（内存引擎真实计数） | 同形，含 `search_window`/`apply_txn_window` |
 | 集合指标 OpenMetrics 文本 | 有 | 复用 Rust 侧纯文本渲染 |
 | 进程级指标（队列/缺页/磁盘） | 有，OS 字段为 null | wasm 无进程文件系统 |
@@ -294,22 +322,24 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 
 ### 文件快照
 
-| 能力 | C API | Python Engine | JS Engine | Go Engine | Java Engine | R |
-|---|---|---|---|---|---|---|
-| 创建快照 | `simvec_snapshot_collection` | `snapshot_collection` | `snapshotCollection` | `SnapshotCollection` | `snapshotCollection` | `simvec_snapshot_collection` |
-| 增量快照 | `simvec_snapshot_collection_incremental` | `snapshot_collection_incremental` | `snapshotCollectionIncremental` | `SnapshotCollectionIncremental` | `snapshotCollectionIncremental` | `simvec_snapshot_collection_incremental` |
-| 校验快照 | `simvec_verify_snapshot` | `verify_snapshot` | `verifySnapshot` | `VerifySnapshot` | `verifySnapshot` | `simvec_verify_snapshot` |
-| 恢复快照 | `simvec_restore_snapshot` | `restore_snapshot` | `restoreSnapshot` | `RestoreSnapshot` | `restoreSnapshot` | `simvec_restore_snapshot` |
+| 能力 | WASM | 备注 |
+|---|---|---|
+| 创建/增量/校验/恢复文件快照 | 缺席 | 内存形态无文件段与 WAL；改用 JSON 快照导出/导入 |
 
-快照元数据以 JSON 字符串返回，WASM 侧不暴露文件快照。
-
-## 引擎级默认配置
+### 引擎级默认配置
 
 | 能力 | WASM | 备注 |
 |---|---|---|
 | 默认 HNSW 读写 | 缺席 | 按设计不提供 |
 | 默认 IVF 读写 | 缺席 | 按设计不提供 |
 | 默认量化读写 | 缺席 | 按设计不提供 |
+
+### 多空间能力边界
+
+WASM 的 `MemoryEngine` 仅接受单空间 Dense 集合：named layout、kind/named 集合、
+sparse 向量、multi 向量、多目标查询与融合排序均不支持；`engineInfo()` 会如实报告
+`supported_kinds=["Dense"]` 与 `supports_named_spaces=false`。完整多空间支持属于
+独立引擎任务，本次不夹带实现。
 
 ### 持久化
 
@@ -327,7 +357,7 @@ WASM 为浏览器内存形态，与五端本机形态并存。`Rust` 侧是 `Mem
 
 ## Go 绑定对照
 
-Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 62 个导出函数，逐一映射，
+Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 71 个导出函数，逐一映射，
 方法命名按 Go 首字母大写驼峰改写，语义与 Python 和 JavaScript 两绑定一致：
 存在性查询返回布尔值，删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
 过滤删除与压缩返回计数，查询与读取返回解析后的通用结构，默认配置未设置时返回空。
@@ -338,8 +368,9 @@ Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 62 个导出函数，�
 输出的 JSON 文本解析为通用结构返回，其中分页扫描为具名 `ScrollPage` 结构，
 载荷索引列表为具名 `PayloadIndex` 结构。
 
-错误映射与现有绑定完全一致：七个状态码返回具名包装错误，
-其余统一降级为 `SimvecError` 基类并保留数字码，另提供 `IsNotFound` 系列与 `CodeOf` 辅助判断。
+错误映射与现有绑定完全一致：13 个非零状态码返回具名包装错误并保留数字码，
+另提供 `IsNotFound`、`IsCorruptData`、`IsIoError`、`IsNonFinite` 等辅助判断与 `CodeOf`。
+本次新增 `Health`、`EngineInfo` 与 `SearchVectorPackedEx`。
 资源管理为可重复调用的关闭加是否关闭查询与终结器兜底，另有只读的最近状态码与错误文本访问。
 动态库定位走编译期搜索路径与运行期搜索路径，默认指向工作区构建产物，
 调用者保持绑定与动态库来自同一检出；启用 cgo 与 C 工具链为前置要求。
@@ -347,7 +378,7 @@ Go 绑定（`bindings/go`，cgo 薄封装）覆盖全部 62 个导出函数，�
 
 ## Java 绑定对照
 
-Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 62 个导出函数，
+Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 71 个导出函数，
 方法命名按 Java 首字母小写驼峰改写，语义与 Python、JavaScript、Go 绑定一致：
 存在性查询返回布尔值，删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
 过滤删除与压缩返回计数，查询与读取返回解析后的通用结构，默认配置未设置时返回空。
@@ -359,9 +390,9 @@ Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 62 个导出函数�
 载荷索引列表为具名 `PayloadIndex` 记录。文本穿越统一走标准 UTF-8 字节形态，
 桥接层按字节长度构造结果，不经过改写版 UTF-8。
 
-错误映射与现有绑定完全一致：七个状态码抛出具名异常，
-其余统一降级为 `SimvecError` 基类并保留数字码与 `getCode()` 访问，
-另提供 `isNotFound` 系列与 `codeOf` 辅助判断。
+错误映射与现有绑定完全一致：13 个非零状态码抛出具名异常并保留数字码与 `getCode()` 访问，
+另提供 `isNotFound`、`isCorruptData`、`isIoError`、`isNonFinite` 等辅助判断与 `codeOf`。
+本次新增 `health`、`engineInfo`、`searchVectorPackedEx` 以及 `searchNamed` / `searchSparse`。
 资源管理为互斥执行下的可重复调用关闭加是否关闭查询、资源块写法与回收器兜底，
 另有只读的最近状态码与错误文本访问。动态库定位由桥接加载器按系统属性、
 环境变量、工作区构建产物、系统库路径的顺序完成，调用者保持绑定、
@@ -370,7 +401,7 @@ Java 绑定（`bindings/java`，JNI 薄封装）覆盖全部 62 个导出函数�
 
 ## R 绑定对照
 
-R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖全部 62 个导出函数，
+R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖全部 71 个导出函数，
 函数命名按 R 小写下划线风格改写为 `simvec_*`，
 语义与 Python、JavaScript、Go、Java 绑定一致：存在性查询返回逻辑值，
 删除载荷索引返回是否命中，构建索引与构建量化返回是否生效，
@@ -383,9 +414,12 @@ R 绑定（`bindings/r`，基础 R 外部指针加 C 桥接）覆盖全部 62 �
 统一经 jsonlite 序列化为 JSON 后透传；输出的 JSON 文本解析为列表返回，
 其中分页扫描为含点位与下一页标记的具名列表，载荷索引列表为列表。
 
-错误映射与现有绑定完全一致：七个状态码发出具名条件，
-其余统一降级为 `simvec_error` 基类条件并保留数字码，另提供
-`simvec_code()` 与 `is_not_found()` 系列辅助判断。
+错误映射与现有绑定完全一致：13 个非零状态码发出具名条件并保留数字码，另提供
+`simvec_code()` 与 `is_not_found()`、`is_corrupt_data()`、`is_io_error()` 等辅助判断。
+本次修复 NAMESPACE 中错误的 `simvec_search_packed` 导出，补齐
+`simvec_update_index_and_quantization`、`simvec_search_vector_packed` 与新方法导出；
+新增 `simvec_health`、`simvec_engine_info`、`simvec_search_vector_packed_ex`、
+`simvec_search_named`、`simvec_search_sparse`。
 资源管理为可重复调用的关闭加是否关闭查询与终结器兜底，
 另有只读的最近状态码与错误文本访问。动态库定位由 `configure`
 在安装期解析显式路径或工作区构建产物并写入构建变量，

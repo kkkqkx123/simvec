@@ -128,6 +128,68 @@ pub unsafe extern "C" fn simvec_last_error(
     })
 }
 
+/// Engine health snapshot as JSON (`HealthStatus`).
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `out` must be a valid out pointer freed with `simvec_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_health(
+    engine: *mut simvec_engine_t,
+    out: *mut *mut c_char,
+) -> c_int {
+    guard(engine, |handle| {
+        match serde_json::to_string(&handle.engine.health()) {
+            Ok(body) => {
+                let emit = emit_json(out, &body);
+                if emit == simvec_error_code_t::SIMVEC_OK as c_int {
+                    handle.ok()
+                } else {
+                    emit
+                }
+            }
+            Err(err) => handle.fail_code(
+                simvec_error_code_t::SIMVEC_INTERNAL,
+                format!("failed to serialize health: {err}"),
+            ),
+        }
+    })
+}
+
+/// Engine identity and capability report as JSON.
+///
+/// # Safety
+/// - `engine` must be a valid handle.
+/// - `out` must be a valid out pointer freed with `simvec_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn simvec_engine_info(
+    engine: *mut simvec_engine_t,
+    out: *mut *mut c_char,
+) -> c_int {
+    guard(engine, |handle| {
+        let info = serde_json::json!({
+            "name": handle.engine.engine_name(),
+            "version": handle.engine.engine_version(),
+            "supported_kinds": handle.engine.supported_kinds(),
+            "supports_named_spaces": handle.engine.supports_named_spaces(),
+        });
+        match serde_json::to_string(&info) {
+            Ok(body) => {
+                let emit = emit_json(out, &body);
+                if emit == simvec_error_code_t::SIMVEC_OK as c_int {
+                    handle.ok()
+                } else {
+                    emit
+                }
+            }
+            Err(err) => handle.fail_code(
+                simvec_error_code_t::SIMVEC_INTERNAL,
+                format!("failed to serialize engine info: {err}"),
+            ),
+        }
+    })
+}
+
 /// Set the engine-wide default HNSW config from JSON.
 ///
 /// # Safety

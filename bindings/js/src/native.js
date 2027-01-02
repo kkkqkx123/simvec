@@ -26,6 +26,8 @@ const DEFINITIONS = {
   simvec_errcode: { arguments: ["pointer"], return: "int32" },
   simvec_last_error: { arguments: ["pointer", "pointer"], return: "int32" },
   simvec_last_error_text: { arguments: [], return: "pointer" },
+  simvec_health: { arguments: ["pointer", "pointer"], return: "int32" },
+  simvec_engine_info: { arguments: ["pointer", "pointer"], return: "int32" },
   simvec_create_collection: { arguments: ["pointer", "string", "string"], return: "int32" },
   simvec_delete_collection: { arguments: ["pointer", "string"], return: "int32" },
   simvec_collection_exists: { arguments: ["pointer", "string", "pointer"], return: "int32" },

@@ -831,6 +831,38 @@ SEXP C_simvec_maintenance_status(SEXP r_handle, SEXP r_collection) {
     RETURN3(0, json_payload(text), NULL);
 }
 
+SEXP C_simvec_health(SEXP r_handle) {
+    engine_t *handle = engine_ptr(r_handle);
+    if (!handle) {
+        RETURN3(20, R_NilValue, "engine is closed");
+    }
+    char *text = NULL;
+    int rc = simvec_health(handle, &text);
+    if (rc) {
+        if (text) {
+            simvec_free_string(text);
+        }
+        FAIL_WITH_MESSAGE(handle, rc);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
+SEXP C_simvec_engine_info(SEXP r_handle) {
+    engine_t *handle = engine_ptr(r_handle);
+    if (!handle) {
+        RETURN3(20, R_NilValue, "engine is closed");
+    }
+    char *text = NULL;
+    int rc = simvec_engine_info(handle, &text);
+    if (rc) {
+        if (text) {
+            simvec_free_string(text);
+        }
+        FAIL_WITH_MESSAGE(handle, rc);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
 SEXP C_simvec_process_metrics(SEXP r_handle) {
     engine_t *handle = engine_ptr(r_handle);
     if (!handle) {
@@ -1225,7 +1257,8 @@ SEXP C_simvec_set_bulk_loading(SEXP r_handle, SEXP r_collection, SEXP r_enabled)
 }
 
 SEXP C_simvec_search_packed(SEXP r_handle, SEXP r_collection, SEXP r_vector,
-                             SEXP r_limit, SEXP r_filter, SEXP r_threshold,
+                             SEXP r_limit, SEXP r_offset, SEXP r_has_threshold,
+                             SEXP r_threshold, SEXP r_max_results, SEXP r_filter,
                              SEXP r_with_vector) {
     engine_t *handle = engine_ptr(r_handle);
     if (!handle) {
@@ -1238,10 +1271,10 @@ SEXP C_simvec_search_packed(SEXP r_handle, SEXP r_collection, SEXP r_vector,
         .struct_size = sizeof(simvec_search_options_t),
         .abi_version = 1,
         .limit = (uint64_t)asReal(r_limit),
-        .offset = 0,
-        .has_score_threshold = asReal(r_threshold) >= 0.0 ? 1 : 0,
+        .offset = (uint64_t)asReal(r_offset),
+        .has_score_threshold = asLogical(r_has_threshold) ? 1 : 0,
         .score_threshold = (float)asReal(r_threshold),
-        .max_results = 0,
+        .max_results = (uint64_t)asReal(r_max_results),
         .with_payload = 0,
         .with_vector = asLogical(r_with_vector) ? 1 : 0,
     };

@@ -37,6 +37,16 @@ public class SimvecError extends RuntimeException {
     /** Raise the typed exception matching a non-zero status code. */
     public static SimvecError raiseForCode(int code, String message) {
         switch (code) {
+            case ERROR:
+                return new GenericError(code, message);
+            case INTERNAL:
+                return new InternalError(code, message);
+            case NOMEM:
+                return new NoMemoryError(code, message);
+            case IOERR:
+                return new IoError(code, message);
+            case CORRUPT:
+                return new CorruptDataError(code, message);
             case NOTFOUND:
                 return new NotFoundError(code, message);
             case ALREADY_EXISTS:
@@ -47,6 +57,8 @@ public class SimvecError extends RuntimeException {
                 return new InvalidDimensionError(code, message);
             case MISUSE:
                 return new MisuseError(code, message);
+            case NON_FINITE:
+                return new NonFiniteError(code, message);
             case CAPACITY_EXCEEDED:
                 return new CapacityExceededError(code, message);
             case FILTER:
@@ -62,6 +74,26 @@ public class SimvecError extends RuntimeException {
             return ((SimvecError) err).getCode();
         }
         return -1;
+    }
+
+    public static boolean isGenericError(Throwable err) {
+        return codeOf(err) == ERROR;
+    }
+
+    public static boolean isInternalError(Throwable err) {
+        return codeOf(err) == INTERNAL;
+    }
+
+    public static boolean isNoMemory(Throwable err) {
+        return codeOf(err) == NOMEM;
+    }
+
+    public static boolean isIoError(Throwable err) {
+        return codeOf(err) == IOERR;
+    }
+
+    public static boolean isCorruptData(Throwable err) {
+        return codeOf(err) == CORRUPT;
     }
 
     public static boolean isNotFound(Throwable err) {
@@ -82,6 +114,10 @@ public class SimvecError extends RuntimeException {
 
     public static boolean isMisuse(Throwable err) {
         return codeOf(err) == MISUSE;
+    }
+
+    public static boolean isNonFinite(Throwable err) {
+        return codeOf(err) == NON_FINITE;
     }
 
     public static boolean isCapacityExceeded(Throwable err) {

@@ -166,6 +166,18 @@ class Engine:
         except Exception:
             pass
 
+    def health(self):
+        """Return the engine health snapshot as a dict."""
+        out = ctypes.c_void_p()
+        _check(_lib.simvec_health(self._handle, ctypes.byref(out)), self._handle)
+        return _take_json(out)
+
+    def engine_info(self):
+        """Return engine identity and capability information as a dict."""
+        out = ctypes.c_void_p()
+        _check(_lib.simvec_engine_info(self._handle, ctypes.byref(out)), self._handle)
+        return _take_json(out)
+
     # -- collections --
 
     def create_collection(self, name, config=None):
@@ -493,9 +505,10 @@ class Engine:
                                score_threshold=-1.0, with_vector=False):
         """Nearest-neighbor search returning the packed binary channel.
 
-        Same query semantics as `search_vector_ex` but ids, scores and (when
-        requested) dense vectors arrive in one binary buffer instead of JSON.
-        Payload echo is rejected: callers needing payloads use `search`.
+        Legacy parameter set: a non-negative ``score_threshold`` enables the
+        threshold and ``offset`` / ``max_results`` stay at zero. Use
+        ``search_vector_packed_ex`` for explicit thresholds, offsets and Range
+        caps. Payload echo is rejected: callers needing payloads use `search`.
         Returns a dict with `ids`, `scores`, `vectors` (or None) and `dim`.
         """
         data, size = _vector_array(vector)
@@ -505,6 +518,46 @@ class Engine:
             int(limit), 0,
             int(score_threshold >= 0.0), float(score_threshold),
             0, 0, int(bool(with_vector)),
+        )
+        out = ctypes.c_void_p()
+        out_len = ctypes.c_size_t()
+        _check(
+            _require_fn("simvec_search_packed")(
+                self._handle,
+                _encode_str(collection),
+                data,
+                size,
+                ctypes.byref(opts),
+                _encode_json(query_filter),
+                ctypes.byref(out),
+                ctypes.byref(out_len),
+            ),
+            self._handle,
+        )
+        addr, length = out.value, out_len.value
+        try:
+            raw = ctypes.string_at(addr, length)
+        finally:
+            _require_fn("simvec_free_buffer")(addr, length)
+        return _parse_packed(raw)
+
+    def search_vector_packed_ex(self, collection, vector, limit=10, offset=0,
+                                has_score_threshold=False, score_threshold=0.0,
+                                max_results=0, with_vector=False,
+                                query_filter=None):
+        """Packed binary search with the same controls as search_vector_ex.
+
+        ``has_score_threshold`` is authoritative, so negative bounds in
+        Dot/Manhattan collections are expressible. Payloads are never echoed
+        by the packed channel.
+        """
+        data, size = _vector_array(vector)
+        opts = _native.SearchOptions(
+            ctypes.sizeof(_native.SearchOptions),
+            1,
+            int(limit), int(offset),
+            int(bool(has_score_threshold)), float(score_threshold),
+            int(max_results), 0, int(bool(with_vector)),
         )
         out = ctypes.c_void_p()
         out_len = ctypes.c_size_t()

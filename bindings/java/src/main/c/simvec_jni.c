@@ -507,8 +507,8 @@ JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nSearchVectorEx(
 
 JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nSearchPacked(
         JNIEnv *env, jclass cls, jlong handle, jbyteArray collection, jfloatArray vector,
-        jlong limit, jbyteArray filter, jfloat score_threshold, jboolean with_vector,
-        jobjectArray out) {
+        jlong limit, jlong offset, jboolean has_score_threshold, jfloat score_threshold,
+        jlong max_results, jboolean with_vector, jbyteArray filter, jobjectArray out) {
     (void)cls;
     ACQUIRE(c_collection, collection);
     ACQUIRE(c_filter, filter);
@@ -517,10 +517,10 @@ JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nSearchPacked(
         .struct_size = sizeof(simvec_search_options_t),
         .abi_version = 1,
         .limit = (uint64_t)limit,
-        .offset = 0,
-        .has_score_threshold = score_threshold >= 0.0f ? 1 : 0,
+        .offset = (uint64_t)offset,
+        .has_score_threshold = has_score_threshold ? 1 : 0,
         .score_threshold = (float)score_threshold,
-        .max_results = 0,
+        .max_results = (uint64_t)max_results,
         .with_payload = 0,
         .with_vector = with_vector ? 1 : 0,
     };
@@ -738,6 +738,24 @@ JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nMaintenanceStatus(JNIEnv *env, 
     char *s = NULL;
     int rc = simvec_maintenance_status(to_engine(handle), c_collection, &s);
     RELEASE(c_collection);
+    emit_bytes(env, out, s);
+    return rc;
+}
+
+JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nHealth(JNIEnv *env, jclass cls,
+                                                         jlong handle, jobjectArray out) {
+    (void)cls;
+    char *s = NULL;
+    int rc = simvec_health(to_engine(handle), &s);
+    emit_bytes(env, out, s);
+    return rc;
+}
+
+JNIEXPORT jint JNICALL Java_io_simvec_NativeLib_nEngineInfo(JNIEnv *env, jclass cls,
+                                                             jlong handle, jobjectArray out) {
+    (void)cls;
+    char *s = NULL;
+    int rc = simvec_engine_info(to_engine(handle), &s);
     emit_bytes(env, out, s);
     return rc;
 }

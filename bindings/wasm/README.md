@@ -12,7 +12,7 @@ Built from the same crate with the `wasm` feature. Complex values cross
 as JSON text reusing the Rust serde shapes, vectors cross as
 single-precision arrays. Scores follow the crate-wide higher-is-better
 contract on every metric. Errors carry the same numeric codes as the
-native bindings with matching typed classes.
+native bindings with matching typed classes for all 13 non-zero status codes.
 
 ## Build
 
@@ -39,14 +39,23 @@ const hits = engine.searchVector("docs", [1, 0], 10);
 engine.close();
 ```
 
-Full chain coverage mirrors the native bindings: collection management,
-writes, deletes, filter deletes, transactions, payload merge, indexes,
-search, scroll, maintenance no-ops, metrics, and snapshot roundtrip.
-See `tests/smoke.mjs` for the reference flow.
+The in-memory engine accepts single-space Dense collections only. Named
+layouts, kind/named collections, sparse vectors, multi vectors, multi-target
+queries and fusion are not supported; `engineInfo()` reports
+`supported_kinds: ["Dense"]` and `supports_named_spaces: false`. This is an
+engine-level boundary, not a JS wrapper omission.
+
+The JS surface covers collection management, writes (including
+`upsertBatchRaw`), deletes, filter deletes, transactions, payload merge,
+indexes, `search`, `searchVector`, `searchVectorEx`, `searchVectorPacked`,
+scroll, maintenance no-ops, metrics, `health`/`engineInfo`, and snapshot
+roundtrip. See `tests/smoke.mjs` for the reference flow.
 
 Index building, quantization, compaction, and maintenance are compatible
-no-ops in this form and always report not-effective. Publish, backup,
-and engine-default configuration groups are not exposed here.
+no-ops in this form and always report not-effective; `setBulkLoading` is a
+validated no-op. Publish, backup, `updateIndexAndQuantization`,
+`updateNamedVectors`, and engine-default configuration groups are not
+exposed here.
 
 ## Persistence
 

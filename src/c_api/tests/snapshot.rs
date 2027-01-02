@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn snapshot_rejects_non_dense_collection_clearly() {
+    unsafe {
+        let handle = open_engine();
+        let name = cstr("named");
+        let config = cstr(
+            r#"{"vector_size":2,"distance":"Cosine","kind":"Dense","vectors":{"text":{"kind":"Dense","vector_size":2,"distance":"Cosine"}},"index":"Flat"}"#,
+        );
+        assert_eq!(
+            collections::simvec_create_collection(handle, name.as_ptr(), config.as_ptr()),
+            OK
+        );
+        let dest = cstr("/tmp/simvec-c-named-snapshot-should-not-exist");
+        let mut out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            crate::c_api::snapshots::simvec_snapshot_collection(
+                handle,
+                name.as_ptr(),
+                dest.as_ptr(),
+                &mut out,
+            ),
+            INVALID_CONFIG
+        );
+        assert_eq!(
+            crate::c_api::snapshots::simvec_snapshot_collection_incremental(
+                handle,
+                name.as_ptr(),
+                dest.as_ptr(),
+                dest.as_ptr(),
+                &mut out,
+            ),
+            INVALID_CONFIG
+        );
+        let missing = cstr("absent");
+        assert_eq!(
+            crate::c_api::snapshots::simvec_snapshot_collection(
+                handle,
+                missing.as_ptr(),
+                dest.as_ptr(),
+                &mut out,
+            ),
+            NOTFOUND
+        );
+        close_engine(handle);
+    }
+}
+
+#[test]
 fn snapshot_c_abi_roundtrip() {
     unsafe {
         let handle = open_engine();

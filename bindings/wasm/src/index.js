@@ -74,6 +74,16 @@ export class Engine {
     this.close();
   }
 
+  health() {
+    const handle = this._requireOpen();
+    return parseWasmJson(() => handle.health());
+  }
+
+  engineInfo() {
+    const handle = this._requireOpen();
+    return parseWasmJson(() => handle.engine_info());
+  }
+
   createCollection(name, config = null) {
     const handle = this._requireOpen();
     callWasm(() => handle.create_collection(String(name), encodeJson(config)));
@@ -113,6 +123,24 @@ export class Engine {
 
   upsertBatch(collection, points) {
     const handle = this._requireOpen();
+    callWasm(() => handle.upsert_batch(String(collection), JSON.stringify(points)));
+  }
+
+  upsertBatchRaw(collection, ids, vectors, dim) {
+    const handle = this._requireOpen();
+    const idList = Array.from(ids, (id) => String(id));
+    const flat = toArray(vectors);
+    const width = Number(dim);
+    if (!Number.isInteger(width) || width <= 0) {
+      throw new MisuseError("[simvec:20] dim must be a positive integer", 20);
+    }
+    if (flat.length !== idList.length * width) {
+      throw new MisuseError("[simvec:20] vector buffer length does not match ids * dim", 20);
+    }
+    const points = idList.map((id, index) => ({
+      id,
+      vector: flat.slice(index * width, (index + 1) * width),
+    }));
     callWasm(() => handle.upsert_batch(String(collection), JSON.stringify(points)));
   }
 
@@ -218,6 +246,72 @@ export class Engine {
     return this.search(collection, query);
   }
 
+  searchVectorEx(collection, vector, options = {}) {
+    const {
+      limit = 10,
+      offset = 0,
+      hasScoreThreshold = false,
+      scoreThreshold = 0,
+      maxResults = 0,
+      withPayload = true,
+      withVector = false,
+      filter = null,
+    } = options;
+    const query = {
+      vector: toArray(vector),
+      limit: Number(limit),
+      with_payload: Boolean(withPayload),
+      with_vector: Boolean(withVector),
+    };
+    if (Number(offset) > 0) {
+      query.offset = Number(offset);
+    }
+    if (filter !== null && filter !== undefined) {
+      query.filter = filter;
+    }
+    if (hasScoreThreshold) {
+      query.score_threshold = Number(scoreThreshold);
+    }
+    if (Number(maxResults) > 0) {
+      query.search_mode = hasScoreThreshold
+        ? { Range: { radius: Number(scoreThreshold), max_results: Number(maxResults) } }
+        : { TopK: Number(maxResults) };
+    }
+    return this.search(collection, query);
+  }
+
+  /** In-memory packed-shape search compatibility. Emits the same envelope as
+   *  the native packed channel without manufacturing a binary buffer. */
+  searchVectorPacked(collection, vector, options = {}) {
+    const {
+      limit = 10,
+      offset = 0,
+      hasScoreThreshold = false,
+      scoreThreshold = 0,
+      maxResults = 0,
+      withVector = false,
+      filter = null,
+    } = options;
+    const hits = this.searchVectorEx(collection, vector, {
+      limit,
+      offset,
+      hasScoreThreshold,
+      scoreThreshold,
+      maxResults,
+      withPayload: false,
+      withVector: Boolean(withVector),
+      filter,
+    });
+    const ids = hits.map((hit) => String(hit.id));
+    const scores = hits.map((hit) => Number(hit.score));
+    if (!withVector) {
+      return { ids, scores, vectors: null, dim: 0 };
+    }
+    const rows = hits.map((hit) => (hit.vector === undefined ? null : hit.vector));
+    const first = rows.find((row) => Array.isArray(row));
+    return { ids, scores, vectors: rows, dim: first ? first.length : 0 };
+  }
+
   get(collection, id) {
     const handle = this._requireOpen();
     return parseWasmJson(() => handle.get(String(collection), String(id)));
@@ -298,6 +392,12 @@ export class Engine {
   drainPending(collection) {
     const handle = this._requireOpen();
     callWasm(() => handle.drain_pending(String(collection)));
+  }
+
+  /** No-op in memory form; still validates that the collection exists. */
+  setBulkLoading(collection, enabled) {
+    const handle = this._requireOpen();
+    callWasm(() => handle.set_bulk_loading(String(collection), Boolean(enabled)));
   }
 
   collectionMetrics(collection) {

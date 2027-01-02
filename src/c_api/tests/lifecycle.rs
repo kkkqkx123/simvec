@@ -65,6 +65,50 @@ fn lifecycle_round_trip() {
 }
 
 #[test]
+fn health_and_engine_info_round_trip() {
+    unsafe {
+        let handle = open_engine();
+
+        let mut out: *mut c_char = ptr::null_mut();
+        assert_eq!(engine::simvec_health(handle, &mut out), OK);
+        let health: serde_json::Value =
+            serde_json::from_str(&take_string(out)).expect("health json");
+        assert_eq!(
+            health.get("is_healthy").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(health.get("engine_name").and_then(|v| v.as_str()).is_some());
+        assert!(health
+            .get("engine_version")
+            .and_then(|v| v.as_str())
+            .is_some());
+
+        let mut info_out: *mut c_char = ptr::null_mut();
+        assert_eq!(engine::simvec_engine_info(handle, &mut info_out), OK);
+        let info: serde_json::Value =
+            serde_json::from_str(&take_string(info_out)).expect("engine info json");
+        assert!(info.get("name").and_then(|v| v.as_str()).is_some());
+        assert!(info.get("version").and_then(|v| v.as_str()).is_some());
+        let kinds = info
+            .get("supported_kinds")
+            .and_then(|v| v.as_array())
+            .expect("supported_kinds array");
+        assert_eq!(kinds.len(), 3);
+        assert_eq!(
+            info.get("supports_named_spaces").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        assert_eq!(engine::simvec_health(handle, ptr::null_mut()), MISUSE);
+        assert_eq!(
+            engine::simvec_engine_info(handle, ptr::null_mut()),
+            MISUSE
+        );
+        close_engine(handle);
+    }
+}
+
+#[test]
 fn advanced_paths_round_trip() {
     unsafe {
         let handle = open_engine();

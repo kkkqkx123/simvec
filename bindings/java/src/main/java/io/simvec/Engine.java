@@ -9,6 +9,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.zip.CRC32C;
@@ -112,6 +113,22 @@ public final class Engine implements AutoCloseable {
             return "engine is closed";
         }
         return text(NativeLib.nLastError(handle));
+    }
+
+    /** Engine health snapshot. */
+    public synchronized Map<String, Object> health() {
+        long h = requireOpen();
+        byte[][] out = new byte[1][];
+        check(NativeLib.nHealth(h, out), h);
+        return readMap(out[0]);
+    }
+
+    /** Engine identity and capability information. */
+    public synchronized Map<String, Object> engineInfo() {
+        long h = requireOpen();
+        byte[][] out = new byte[1][];
+        check(NativeLib.nEngineInfo(h, out), h);
+        return readMap(out[0]);
     }
 
     // -- collections --
@@ -383,18 +400,75 @@ public final class Engine implements AutoCloseable {
                 scoreThreshold, maxResults, withPayload, withVector, filter);
     }
 
+    /** Named-space data search. Options are merged into the query document. */
+    public synchronized List<Map<String, Object>> searchNamed(String collection, String space,
+            Object data, long limit, Map<String, Object> options) {
+        Map<String, Object> vector = new LinkedHashMap<>();
+        vector.put("space", space);
+        vector.put("data", data);
+        Map<String, Object> query = new LinkedHashMap<>();
+        query.put("vectors", List.of(vector));
+        query.put("limit", limit);
+        if (options != null) {
+            query.putAll(options);
+        }
+        return search(collection, query);
+    }
+
+    /** Sparse single-space search convenience wrapper. */
+    public synchronized List<Map<String, Object>> searchSparse(String collection, long[] indices,
+            float[] values, long limit, Map<String, Object> options) {
+        List<Long> indexList = new ArrayList<>(indices.length);
+        for (long index : indices) {
+            indexList.add(index);
+        }
+        Map<String, Object> sparse = new LinkedHashMap<>();
+        sparse.put("indices", indexList);
+        sparse.put("values", values);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("Sparse", sparse);
+        Map<String, Object> vector = new LinkedHashMap<>();
+        vector.put("space", "");
+        vector.put("data", data);
+        Map<String, Object> query = new LinkedHashMap<>();
+        query.put("vectors", List.of(vector));
+        query.put("limit", limit);
+        if (options != null) {
+            query.putAll(options);
+        }
+        return search(collection, query);
+    }
+
     public synchronized PackedResult searchVectorPacked(String collection, float[] vector,
             long limit, Object filter, float scoreThreshold, boolean withVector) {
-        long h = requireOpen();
-        byte[][] out = new byte[1][];
-        check(NativeLib.nSearchPacked(h, utf8(collection), vector, limit, json(filter),
-                scoreThreshold, withVector, out), h);
-        return parsePacked(out[0]);
+        return searchVectorPackedEx(collection, vector, limit, 0, scoreThreshold >= 0,
+                scoreThreshold, 0, withVector, filter);
     }
 
     public synchronized PackedResult searchVectorPacked(String collection, double[] vector,
             long limit, Object filter, float scoreThreshold, boolean withVector) {
         return searchVectorPacked(collection, toFloat32(vector), limit, filter, scoreThreshold, withVector);
+    }
+
+    /**
+     * Packed binary search with full extended controls. Payloads are not
+     * returned by the packed channel regardless of options.
+     */
+    public synchronized PackedResult searchVectorPackedEx(String collection, float[] vector,
+            long limit, long offset, boolean hasScoreThreshold, float scoreThreshold,
+            long maxResults, boolean withVector, Object filter) {
+        long h = requireOpen();
+        byte[][] out = new byte[1][];
+        check(NativeLib.nSearchPacked(h, utf8(collection), vector, limit, offset,
+                hasScoreThreshold, scoreThreshold, maxResults, withVector, json(filter), out), h);
+        return parsePacked(out[0]);
+    }
+
+    public synchronized PackedResult searchVectorPackedEx(String collection, double[] vector,
+            long limit, long offset, boolean hasScoreThreshold, float scoreThreshold,
+            long maxResults, boolean withVector, Object filter) {
+        return searchVectorPackedEx(collection, toFloat32(vector), limit, offset,
+                hasScoreThreshold, scoreThreshold, maxResults, withVector, filter);
     }
 
     private static PackedResult parsePacked(byte[] raw) {

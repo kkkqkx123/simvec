@@ -152,7 +152,8 @@ final class NativeLib {
             boolean withPayload, boolean withVector, byte[] filterJson, byte[][] out);
 
     static native int nSearchPacked(long handle, byte[] collection, float[] vector, long limit,
-            byte[] filterJson, float scoreThreshold, boolean withVector, byte[][] out);
+            long offset, boolean hasScoreThreshold, float scoreThreshold, long maxResults,
+            boolean withVector, byte[] filterJson, byte[][] out);
 
     static native int nGet(long handle, byte[] collection, byte[] id, byte[][] out);
 
@@ -185,6 +186,10 @@ final class NativeLib {
     static native int nCollectionMetrics(long handle, byte[] collection, byte[][] out);
 
     static native int nMaintenanceStatus(long handle, byte[] collection, byte[][] out);
+
+    static native int nHealth(long handle, byte[][] out);
+
+    static native int nEngineInfo(long handle, byte[][] out);
 
     static native int nProcessMetrics(long handle, byte[][] out);
 
